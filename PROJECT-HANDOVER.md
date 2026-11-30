@@ -194,9 +194,9 @@ Tally was not opened or operated; no REA observation was executed; no research e
 |:--|:--|
 | Command bus | One transaction per command (`AD-05`); idempotency record in-transaction with 72-hour retention; authorisation before data access; denials audited |
 | Outbox | Events written in the command transaction, dispatched after commit, at-least-once, consumers idempotent by event id (`AD-06`) |
-| Audit | Append-only per-company hash chain with verification; `UPDATE`/`DELETE` refused by database trigger on both providers |
-| Identity | Argon2id with per-user PHC parameters, progressive lockout, signed short-lived access tokens carrying `user`, `company` and permissions |
-| Authorisation | `resource.action` vocabulary, company roles, grants and assignments, one evaluator, deny by default |
+| Audit | Append-only per-company hash chain with verification and periodic checkpoints that expose a deleted tail; `UPDATE`/`DELETE` refused by database trigger on both providers |
+| Identity | Argon2id with per-user PHC parameters, progressive lockout, signed short-lived access tokens, revocable sessions with rotating refresh tokens and device binding |
+| Authorisation | `resource.action` vocabulary, company roles, grants and assignments, one evaluator, deny by default, declarative field masking |
 | Company isolation | `company_id` NOT NULL, composite keys and foreign keys, global query filter that refuses an unset scope, SQLite company triggers, PostgreSQL RLS with `FORCE` |
 | Parameter store | Effective-dated statutory parameters, `draft`/`cited`/`active`/`superseded`, activation gate with the six stable refusal codes of `08` §7.4, resolution by transaction date with no fallback |
 | Precision | `Money4`, `Qty4`, `Rate6`, `FxRate8` over scaled integers; `INTEGER` on SQLite, `numeric` on PostgreSQL; canonical four- or six-decimal text |
@@ -208,7 +208,7 @@ Tally was not opened or operated; no REA observation was executed; no research e
 | Check | Result |
 |:--|:--|
 | `dotnet build -c Release` | succeeded, zero warnings |
-| `dotnet test` | 102 passed, 0 failed (36 unit, 32 integration, 26 architecture, 8 acceptance) |
+| `dotnet test` | 114 passed, 0 failed (41 unit, 38 integration, 26 architecture, 9 acceptance) |
 | Locked restore, vulnerability report, secret scan | clean |
 | PostgreSQL | migrations generated and reviewed; **not executed** — no instance available, the conformance test reports its skip explicitly |
 
