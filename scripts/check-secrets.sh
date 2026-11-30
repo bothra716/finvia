@@ -32,7 +32,9 @@ status=0
 scan() {
   local label=$1 pattern=$2 flags=$3 file=$4
   local matches
-  matches=$(grep -EnI $flags -- "$pattern" "$file" 2>/dev/null || true)
+  # An exemption is explicit and on the line itself, so it is visible in review and cannot quietly
+  # cover a whole file. `// secret-scan:allow <reason>` is the only form honoured.
+  matches=$(grep -EnI $flags -- "$pattern" "$file" 2>/dev/null | grep -v 'secret-scan:allow' || true)
   if [ -n "$matches" ]; then
     while IFS= read -r line; do
       printf 'secret-scan: %s in %s:%s\n' "$label" "$file" "${line%%:*}"

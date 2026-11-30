@@ -100,7 +100,10 @@
         }
       },
       "finvia.contracts": {
-        "type": "Project"
+        "type": "Project",
+        "dependencies": {
+          "Finvia.Kernel": "[1.0.0, )"
+        }
       },
       "finvia.kernel": {
         "type": "Project"

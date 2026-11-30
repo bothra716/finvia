@@ -2,7 +2,7 @@
 
 **Document Reference**: `PROJECT-HANDOVER`  
 **Date**: 29 November 2026  
-**Status**: **FROZEN — Approved for Phase 2 Closure** (amended §7: Phase 4 M0 implementation status, 30 November 2026)  
+**Status**: **FROZEN — Approved for Phase 2 Closure** (amended §7–§8: Phase 4 M0 and M1 implementation status, 30 November 2026)  
 **Target Entity**: Finvia Test Company 2 (`C:\Tally\100002`, GUID `100002`)  
 **Scope**: Complete architectural, statutory, and functional blueprint for building **Finvia** — the AI-native, multi-platform ERP platform achieving functional parity with TallyPrime 7.1.
 
@@ -183,3 +183,42 @@ No accounting logic, no physical schema or migrations, no command bus, no valuat
 ### 7.5 Boundaries preserved
 
 Tally was not opened or operated; no REA observation was executed; no research evidence or company data was accessed or modified; the `STOP` sentinel remains intact; no automation was restarted; no deployment or Tally command was issued.
+
+---
+
+## 8. Phase 4 M1 Implementation Status
+
+### 8.1 M1 — Platform Kernel: COMPLETE (30 November 2026)
+
+| Component | State |
+|:--|:--|
+| Command bus | One transaction per command (`AD-05`); idempotency record in-transaction with 72-hour retention; authorisation before data access; denials audited |
+| Outbox | Events written in the command transaction, dispatched after commit, at-least-once, consumers idempotent by event id (`AD-06`) |
+| Audit | Append-only per-company hash chain with verification; `UPDATE`/`DELETE` refused by database trigger on both providers |
+| Identity | Argon2id with per-user PHC parameters, progressive lockout, signed short-lived access tokens carrying `user`, `company` and permissions |
+| Authorisation | `resource.action` vocabulary, company roles, grants and assignments, one evaluator, deny by default |
+| Company isolation | `company_id` NOT NULL, composite keys and foreign keys, global query filter that refuses an unset scope, SQLite company triggers, PostgreSQL RLS with `FORCE` |
+| Parameter store | Effective-dated statutory parameters, `draft`/`cited`/`active`/`superseded`, activation gate with the six stable refusal codes of `08` §7.4, resolution by transaction date with no fallback |
+| Precision | `Money4`, `Qty4`, `Rate6`, `FxRate8` over scaled integers; `INTEGER` on SQLite, `numeric` on PostgreSQL; canonical four- or six-decimal text |
+| Period model | Fiscal periods, non-overlapping ranges, lock and `books_locked_until` refusal before posting |
+| Dual provider | Separate SQLite and PostgreSQL migration assemblies over one model, applied by the same pipeline, with a CI drift check |
+
+### 8.2 Verification
+
+| Check | Result |
+|:--|:--|
+| `dotnet build -c Release` | succeeded, zero warnings |
+| `dotnet test` | 96 passed, 0 failed (36 unit, 26 integration, 26 architecture, 8 acceptance) |
+| Locked restore, vulnerability report, secret scan | clean |
+| PostgreSQL | migrations generated and reviewed; **not executed** — no instance available, the conformance test reports its skip explicitly |
+
+### 8.3 M1 exit criteria
+
+Idempotent replay, a valid audit chain, permission denial, cross-company rejection at both the filter and the database, and parameter resolution by date are each proved by a named test. Provider-identical behaviour is implemented but only SQLite is executed; that is the single criterion carried forward.
+
+### 8.4 Carried into M2
+
+1. PostgreSQL execution of the conformance suite.
+2. An automated licence allowlist scan over the SBOM.
+3. A database-level money range check on the first table that carries posted amounts.
+4. Writing the applied schema decisions back into `03-DATABASE-DESIGN.md`.

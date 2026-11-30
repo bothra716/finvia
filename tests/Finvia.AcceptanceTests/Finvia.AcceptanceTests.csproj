@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
@@ -21,6 +21,9 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Finvia.Api\Finvia.Api.csproj" />
+    <ProjectReference Include="..\..\src\Finvia.Modules.Platform\Finvia.Modules.Platform.csproj" />
+    <ProjectReference Include="..\..\src\Finvia.Modules.Security\Finvia.Modules.Security.csproj" />
+    <ProjectReference Include="..\..\src\Finvia.Persistence\Finvia.Persistence.csproj" />
   </ItemGroup>
 
 </Project>

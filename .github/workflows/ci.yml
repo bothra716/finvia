@@ -54,6 +54,17 @@ jobs:
       - name: Dependency vulnerability report
         run: dotnet list Finvia.slnx package --vulnerable --include-transitive
 
+      - name: Install EF Core tools
+        run: dotnet tool install --global dotnet-ef --version 10.0.15
+
+      # The schema is the migration history: a model change without a migration fails the build rather
+      # than reaching a customer as a silent drift (NFR-DAT-04).
+      - name: Migration drift (SQLite)
+        run: dotnet ef migrations has-pending-model-changes -p src/Finvia.Persistence.Sqlite -s src/Finvia.Persistence.Sqlite
+
+      - name: Migration drift (PostgreSQL)
+        run: dotnet ef migrations has-pending-model-changes -p src/Finvia.Persistence.Postgres -s src/Finvia.Persistence.Postgres
+
       - name: Test
         run: >
           dotnet test Finvia.slnx --no-build --configuration Release

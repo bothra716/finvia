@@ -18,6 +18,8 @@
     <Project Path="src/Finvia.Modules.Security/Finvia.Modules.Security.csproj" />
     <Project Path="src/Finvia.Modules.Tax/Finvia.Modules.Tax.csproj" />
     <Project Path="src/Finvia.Persistence/Finvia.Persistence.csproj" />
+    <Project Path="src/Finvia.Persistence.Postgres/Finvia.Persistence.Postgres.csproj" />
+    <Project Path="src/Finvia.Persistence.Sqlite/Finvia.Persistence.Sqlite.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Finvia.AcceptanceTests/Finvia.AcceptanceTests.csproj" />

@@ -1,14 +1,9 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
-    <ProjectReference Include="..\Finvia.Kernel\Finvia.Kernel.csproj" />
     <ProjectReference Include="..\Finvia.Contracts\Finvia.Contracts.csproj" />
+    <ProjectReference Include="..\Finvia.Kernel\Finvia.Kernel.csproj" />
+    <ProjectReference Include="..\Finvia.Persistence\Finvia.Persistence.csproj" />
   </ItemGroup>
-
-  <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
-  </PropertyGroup>
 
 </Project>

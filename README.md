@@ -4,8 +4,10 @@ An independent, AI-native business management and ERP platform providing account
 statutory compliance, payroll and reporting parity with TallyPrime 7.1, with cloud collaboration, open
 APIs and document intelligence.
 
-**Current milestone: M0 — repository and engineering foundation. Complete.**
-No accounting, database schema or synchronisation code exists yet, by design.
+**Current milestone: M1 — platform kernel. Complete.**
+The command bus, audit chain, outbox, identity, authorisation, company isolation, parameter store,
+precision types and period model exist and are tested on SQLite. No accounting or synchronisation
+behaviour exists yet, by design.
 
 ## Approved stack
 
@@ -56,6 +58,11 @@ dotnet test    Finvia.slnx                  # unit, integration, architecture, a
 dotnet format  Finvia.slnx --verify-no-changes
 dotnet run --project src/Finvia.Api         # health at /health, /health/live, /health/ready
 
+# migrations: the schema is the migration history, on both providers
+dotnet ef migrations add <Name> -p src/Finvia.Persistence.Sqlite -s src/Finvia.Persistence.Sqlite -o Migrations
+dotnet ef migrations add <Name> -p src/Finvia.Persistence.Postgres -s src/Finvia.Persistence.Postgres -o Migrations
+dotnet ef migrations has-pending-model-changes -p src/Finvia.Persistence.Sqlite -s src/Finvia.Persistence.Sqlite
+
 cd web && npm ci && npm run dev             # http://127.0.0.1:5173
 cd web && npm run build
 cd mobile && npm install && npm start
@@ -72,6 +79,21 @@ cd mobile && npm install && npm start
 - **Test names carry the requirement**: `Requirement_Behaviour_Expectation` with the `REQ` id.
 - **Documentation contracts.** The requirement counts (210 functional, 3 constraint, 27 non-functional)
   and the gate register are asserted by tests, so prose cannot drift from the identifiers.
+
+## The platform kernel
+
+Every mutation is a command with a client-generated ULID. The bus authorises it, applies it in exactly
+one transaction spanning every module it touches, and writes three things inside that transaction: the
+audit entry, the outbox event, and the idempotency record. A replay returns the stored result instead of
+applying the command twice; a failure rolls all three back.
+
+| Guarantee | Mechanism |
+|:--|:--|
+| Money is exact | `Money4`/`Qty4`/`Rate6`/`FxRate8` over scaled integers; `INTEGER` on SQLite, `numeric` on PostgreSQL |
+| Companies cannot leak | Scope from the token, query filter that throws without a scope, composite keys and foreign keys, SQLite triggers, PostgreSQL `FORCE ROW LEVEL SECURITY` |
+| History cannot be rewritten | Per-company hash chain plus a database trigger that refuses `UPDATE`/`DELETE` on the audit table |
+| Statutory values cannot be invented | Effective-dated parameters resolved by transaction date; activation refused without a signed domain record, a closed `L-` item, a citation and a promoted fixture |
+| Periods cannot be posted into twice | Period rows with unique non-overlapping ranges and an explicit lock, checked before any command that posts |
 
 ## Security
 
