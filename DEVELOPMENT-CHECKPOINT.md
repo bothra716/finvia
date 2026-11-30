@@ -12,7 +12,7 @@ unexecuted, and exactly how to resume.
 | `2afdc39` | M1 — provider model conformance, CI drift gate, notices | Complete |
 | `538de9b` | M1 — sessions, audit checkpoints, field masking | Complete |
 | `566727b` | M1 — checkpoint and resume steps | Complete |
-| (this commit) | M1 finalisation — licence gate, financial range checks, skipped-not-passed, `03` amendments, PostgreSQL provisioning | Complete |
+| `1b66ec3` | M1 finalisation — licence gate, financial range checks, skipped-not-passed, `03` amendments, PostgreSQL provisioning | Complete |
 
 No remote is configured; nothing has been pushed.
 
