@@ -2,6 +2,8 @@ using Finvia.Contracts.Security;
 using Finvia.Kernel.Errors;
 using Finvia.Kernel.Primitives;
 using Finvia.Modules.Security.Identity;
+using Finvia.Persistence.Tenancy;
+using Microsoft.AspNetCore.Mvc;
 
 namespace Finvia.Api.Endpoints;
 
@@ -9,20 +11,33 @@ namespace Finvia.Api.Endpoints;
 /// <param name="Username">The login name.</param>
 /// <param name="Password">The password; never logged.</param>
 /// <param name="CompanyId">The company the session is scoped to.</param>
-public sealed record LoginRequest(string Username, string Password, string CompanyId);
+/// <param name="DeviceId">The device the session is bound to, when the client registers one.</param>
+public sealed record LoginRequest(string Username, string Password, string CompanyId, string? DeviceId = null);
+
+/// <summary>A renewal request.</summary>
+/// <param name="RefreshToken">The refresh token from the previous response.</param>
+/// <param name="DeviceId">The device presenting the token.</param>
+public sealed record RefreshRequest(string RefreshToken, string? DeviceId = null);
 
 /// <summary>A sign-in response.</summary>
 /// <param name="AccessToken">The bearer token, held in memory by the client.</param>
-/// <param name="ExpiresInSeconds">The token's lifetime.</param>
+/// <param name="ExpiresInSeconds">The access token's lifetime.</param>
 /// <param name="Permissions">The permission set the token carries.</param>
-public sealed record LoginResponse(string AccessToken, int ExpiresInSeconds, IReadOnlyList<string> Permissions);
+/// <param name="RefreshToken">The token that renews the session; only its hash is stored here.</param>
+/// <param name="RefreshExpiresAt">When the refresh token stops working.</param>
+public sealed record LoginResponse(
+    string AccessToken,
+    int ExpiresInSeconds,
+    IReadOnlyList<string> Permissions,
+    string RefreshToken,
+    DateTimeOffset RefreshExpiresAt);
 
-/// <summary>Session endpoints.</summary>
+/// <summary>Session endpoints: sign in, renew, sign out.</summary>
 public static class SessionEndpoints
 {
     private const int AccessTokenLifetimeSeconds = 900;
 
-    /// <summary>Maps the sign-in endpoint.</summary>
+    /// <summary>Maps the session endpoints.</summary>
     /// <param name="app">The application.</param>
     /// <returns>The same application, for chaining.</returns>
     public static WebApplication MapSessionEndpoints(this WebApplication app)
@@ -32,8 +47,10 @@ public static class SessionEndpoints
         app.MapPost("/api/session/login", async (
             LoginRequest request,
             UserAccountService users,
+            [FromServices] SessionService sessions,
             IAuthorizationPolicy policy,
             IAccessTokenService tokens,
+            [FromServices] CompanyScope scope,
             CancellationToken cancellationToken) =>
         {
             if (!Ulid.TryParse(request.CompanyId, out var companyId))
@@ -41,17 +58,17 @@ public static class SessionEndpoints
                 return Results.BadRequest(new { code = "COMPANY_SCOPE_REQUIRED", message = "Company id is not a ULID." });
             }
 
+            using var entered = scope.Enter(companyId);
+
             try
             {
                 var user = await users.AuthenticateAsync(request.Username, request.Password, cancellationToken);
-                var permissions = await policy.ResolveAsync(user.UserId, companyId, cancellationToken);
-                var lifetime = TimeSpan.FromSeconds(AccessTokenLifetimeSeconds);
-                var token = tokens.Issue(user.UserId, companyId, permissions, lifetime);
+                var ticket = await sessions.StartAsync(
+                    user.UserId,
+                    ParseDevice(request.DeviceId),
+                    cancellationToken: cancellationToken);
 
-                return Results.Ok(new LoginResponse(
-                    token,
-                    AccessTokenLifetimeSeconds,
-                    permissions.Order(StringComparer.Ordinal).ToList()));
+                return Results.Ok(await DescribeAsync(user.UserId, companyId, ticket, policy, tokens, cancellationToken));
             }
             catch (FinviaDomainException refusal)
             {
@@ -59,6 +76,78 @@ public static class SessionEndpoints
             }
         });
 
+        app.MapPost("/api/session/refresh", async (
+            RefreshRequest request,
+            [FromServices] SessionService sessions,
+            IAuthorizationPolicy policy,
+            IAccessTokenService tokens,
+            [FromServices] CompanyScope scope,
+            CancellationToken cancellationToken) =>
+        {
+            if (!SessionService.TryReadCompany(request.RefreshToken, out var companyId, out _))
+            {
+                return Results.Json(
+                    new { code = FinviaErrorCodes.SessionInvalid, message = "The session token is not valid." },
+                    statusCode: StatusCodes.Status401Unauthorized);
+            }
+
+            using var entered = scope.Enter(companyId);
+
+            try
+            {
+                var (ticket, userId) = await sessions.RefreshAsync(
+                    request.RefreshToken,
+                    ParseDevice(request.DeviceId),
+                    cancellationToken: cancellationToken);
+
+                return Results.Ok(await DescribeAsync(userId, companyId, ticket, policy, tokens, cancellationToken));
+            }
+            catch (FinviaDomainException refusal)
+            {
+                return ApiErrors.From(refusal);
+            }
+        });
+
+        app.MapPost("/api/session/logout", async (
+            RefreshRequest request,
+            [FromServices] SessionService sessions,
+            [FromServices] CompanyScope scope,
+            CancellationToken cancellationToken) =>
+        {
+            if (!SessionService.TryReadCompany(request.RefreshToken, out var companyId, out _))
+            {
+                return Results.NoContent();
+            }
+
+            using var entered = scope.Enter(companyId);
+            await sessions.RevokeAsync(request.RefreshToken, cancellationToken);
+
+            return Results.NoContent();
+        });
+
         return app;
+    }
+
+    private static Ulid? ParseDevice(string? deviceId) =>
+        Ulid.TryParse(deviceId, out var parsed) ? parsed : null;
+
+    private static async Task<LoginResponse> DescribeAsync(
+        Ulid userId,
+        Ulid companyId,
+        SessionTicket ticket,
+        IAuthorizationPolicy policy,
+        IAccessTokenService tokens,
+        CancellationToken cancellationToken)
+    {
+        var permissions = await policy.ResolveAsync(userId, companyId, cancellationToken);
+        var lifetime = TimeSpan.FromSeconds(AccessTokenLifetimeSeconds);
+        var token = tokens.Issue(userId, companyId, permissions, lifetime);
+
+        return new LoginResponse(
+            token,
+            AccessTokenLifetimeSeconds,
+            permissions.Order(StringComparer.Ordinal).ToList(),
+            ticket.RefreshToken,
+            ticket.ExpiresAt);
     }
 }

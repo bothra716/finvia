@@ -102,7 +102,39 @@ public sealed class AuditTrail
         return entry;
     }
 
-    /// <summary>Re-walks the scoped company's chain and compares it with the stored head.</summary>
+    /// <summary>Records a digest of the chain at its current head.</summary>
+    /// <param name="context">The command scope.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The checkpoint as written.</returns>
+    /// <remarks>
+    /// Without a checkpoint the chain cannot detect the removal of its newest entries: the stored head is
+    /// itself a row an attacker with write access could roll back. The digest is append-only, so rolling
+    /// it back too requires forging a hash the verifier recomputes.
+    /// </remarks>
+    public async Task<AuditCheckpoint> CreateCheckpointAsync(
+        CommandContext context,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+
+        var head = await LoadHeadAsync(cancellationToken).ConfigureAwait(false);
+        var checkpoint = new AuditCheckpoint
+        {
+            CompanyId = context.CompanyId,
+            CheckpointId = Ulid.New(),
+            CheckpointSeq = head.HeadSeq,
+            ChainHash = head.HeadHash,
+            EntryCount = head.HeadSeq,
+            CreatedAt = _clock.UtcNow,
+            CreatedBy = context.ActorUserId,
+        };
+
+        _db.Add(checkpoint);
+        await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        return checkpoint;
+    }
+
+    /// <summary>Re-walks the scoped company's chain and compares it with the stored head and checkpoints.</summary>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The verification result.</returns>
     public async Task<AuditVerificationResult> VerifyAsync(CancellationToken cancellationToken = default)
@@ -114,6 +146,11 @@ public sealed class AuditTrail
             .ConfigureAwait(false);
 
         var head = await _db.Set<AuditChainHead>().SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        var checkpoints = await _db
+            .Set<AuditCheckpoint>()
+            .OrderBy(checkpoint => checkpoint.CheckpointSeq)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
 
         var previous = Hashing.GenesisHash;
         long expected = 1;
@@ -142,6 +179,19 @@ public sealed class AuditTrail
 
             previous = entry.EntryHash;
             expected++;
+        }
+
+        // A checkpoint pins a hash to a position: an entry deleted from anywhere below it — including the
+        // newest entry, which the head alone cannot protect — no longer matches.
+        var byPosition = entries.ToDictionary(entry => entry.Seq);
+
+        foreach (var checkpoint in checkpoints)
+        {
+            if (!byPosition.TryGetValue(checkpoint.CheckpointSeq, out var atPosition)
+                || !HashesEqual(atPosition.EntryHash, checkpoint.ChainHash))
+            {
+                return new AuditVerificationResult(false, entries.Count, checkpoint.CheckpointSeq);
+            }
         }
 
         if (head is null)

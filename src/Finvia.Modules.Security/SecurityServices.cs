@@ -27,6 +27,8 @@ public static class SecurityServices
 
         services.AddScoped<UserAccountService>();
         services.AddScoped<RoleService>();
+        services.AddScoped<SessionService>();
+        services.AddSingleton<IFieldMasker, FieldMasker>();
 
         services.AddScoped<IModelContributor, SecurityModel>();
 

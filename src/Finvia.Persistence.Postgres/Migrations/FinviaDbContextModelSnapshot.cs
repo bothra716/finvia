@@ -48,6 +48,50 @@ namespace Finvia.Persistence.Postgres.Migrations
                     b.ToTable("plt_audit_chain", (string)null);
                 });
 
+            modelBuilder.Entity("Finvia.Modules.Platform.Infrastructure.AuditCheckpoint", b =>
+                {
+                    b.Property<string>("CompanyId")
+                        .HasMaxLength(26)
+                        .HasColumnType("character varying(26)")
+                        .HasColumnName("company_id");
+
+                    b.Property<string>("CheckpointId")
+                        .HasMaxLength(26)
+                        .HasColumnType("character varying(26)")
+                        .HasColumnName("checkpoint_id");
+
+                    b.Property<string>("ChainHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("chain_hash");
+
+                    b.Property<long>("CheckpointSeq")
+                        .HasColumnType("bigint")
+                        .HasColumnName("checkpoint_seq");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("CreatedBy")
+                        .IsRequired()
+                        .HasMaxLength(26)
+                        .HasColumnType("character varying(26)")
+                        .HasColumnName("created_by");
+
+                    b.Property<long>("EntryCount")
+                        .HasColumnType("bigint")
+                        .HasColumnName("entry_count");
+
+                    b.HasKey("CompanyId", "CheckpointId");
+
+                    b.HasIndex("CompanyId", "CheckpointSeq")
+                        .IsUnique();
+
+                    b.ToTable("plt_audit_checkpoint", (string)null);
+                });
+
             modelBuilder.Entity("Finvia.Modules.Platform.Infrastructure.AuditEvent", b =>
                 {
                     b.Property<string>("CompanyId")
@@ -718,6 +762,15 @@ namespace Finvia.Persistence.Postgres.Migrations
                 });
 
             modelBuilder.Entity("Finvia.Modules.Platform.Infrastructure.AuditChainHead", b =>
+                {
+                    b.HasOne("Finvia.Persistence.Model.Company", null)
+                        .WithMany()
+                        .HasForeignKey("CompanyId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Finvia.Modules.Platform.Infrastructure.AuditCheckpoint", b =>
                 {
                     b.HasOne("Finvia.Persistence.Model.Company", null)
                         .WithMany()

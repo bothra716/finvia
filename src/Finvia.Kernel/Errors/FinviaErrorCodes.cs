@@ -96,6 +96,9 @@ public static class FinviaErrorCodes
     /// <summary>The session is unknown, expired or revoked.</summary>
     public const string SessionInvalid = "AUTH_SESSION_INVALID";
 
+    /// <summary>The session is bound to another device (<c>06</c> §1.3).</summary>
+    public const string SessionDeviceMismatch = "AUTH_SESSION_DEVICE_MISMATCH";
+
     /// <summary>A company code, username or role name is already taken within its scope.</summary>
     public const string DuplicateKey = "DUPLICATE_KEY";
 

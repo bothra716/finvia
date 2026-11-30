@@ -98,6 +98,38 @@ public sealed class AuditChainHead : ICompanyOwned
     public DateTimeOffset UpdatedAt { get; set; }
 }
 
+/// <summary>
+/// A periodic digest of a company's audit chain (<c>06</c> §5.5).
+/// </summary>
+/// <remarks>
+/// The chain makes deletion visible only from the entry that follows the gap. A checkpoint records the
+/// chain hash at a position, so deleting entries from the <em>end</em> of the chain — the one edit the head
+/// alone cannot detect — is caught at the next verification.
+/// </remarks>
+public sealed class AuditCheckpoint : ICompanyOwned, IAppendOnly
+{
+    /// <summary>Gets or sets the owning company.</summary>
+    public Ulid CompanyId { get; set; }
+
+    /// <summary>Gets or sets the checkpoint identity.</summary>
+    public Ulid CheckpointId { get; set; }
+
+    /// <summary>Gets or sets the last entry position the digest covers.</summary>
+    public long CheckpointSeq { get; set; }
+
+    /// <summary>Gets or sets the chain hash at that position.</summary>
+    public string ChainHash { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets how many entries the digest covers.</summary>
+    public long EntryCount { get; set; }
+
+    /// <summary>Gets or sets the instant the digest was taken, in UTC.</summary>
+    public DateTimeOffset CreatedAt { get; set; }
+
+    /// <summary>Gets or sets who took the digest.</summary>
+    public Ulid CreatedBy { get; set; }
+}
+
 /// <summary>An event written in the command's transaction and dispatched after commit (<c>AD-06</c>).</summary>
 public sealed class OutboxEvent : ICompanyOwned
 {
@@ -321,6 +353,18 @@ public sealed class PlatformModel : IModelContributor
             entity.HasOne<Company>()
                 .WithMany()
                 .HasForeignKey(head => head.CompanyId)
+                .OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<AuditCheckpoint>(entity =>
+        {
+            entity.ToTable("plt_audit_checkpoint");
+            entity.HasKey(checkpoint => new { checkpoint.CompanyId, checkpoint.CheckpointId });
+            entity.Property(checkpoint => checkpoint.ChainHash).HasMaxLength(64).IsRequired();
+            entity.HasIndex(checkpoint => new { checkpoint.CompanyId, checkpoint.CheckpointSeq }).IsUnique();
+            entity.HasOne<Company>()
+                .WithMany()
+                .HasForeignKey(checkpoint => checkpoint.CompanyId)
                 .OnDelete(DeleteBehavior.Restrict);
         });
 

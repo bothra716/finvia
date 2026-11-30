@@ -143,6 +143,42 @@ public sealed class CommandApiTests : IClassFixture<FinviaApiFactory>, IAsyncLif
         Assert.Equal("PERIOD_NOT_FOUND", payload.Code);
     }
 
+    [Fact]
+    public async Task A_session_renews_and_the_previous_refresh_token_is_refused()
+    {
+        using var client = _factory.CreateClient();
+        var token = await SignInAsync(client);
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        using var login = await client.PostAsJsonAsync(
+            new Uri("/api/session/login", UriKind.Relative),
+            new { username = _username, password = "Owner!Passw0rd", companyId = _companyId.Value }); // secret-scan:allow fixture password for a throwaway account
+        var started = await login.Content.ReadFromJsonAsync<LoginPayload>();
+        Assert.NotNull(started);
+        Assert.NotEmpty(started.RefreshToken);
+
+        using var renewal = await client.PostAsJsonAsync(
+            new Uri("/api/session/refresh", UriKind.Relative),
+            new { refreshToken = started.RefreshToken });
+        Assert.Equal(HttpStatusCode.OK, renewal.StatusCode);
+
+        var renewed = await renewal.Content.ReadFromJsonAsync<LoginPayload>();
+        Assert.NotNull(renewed);
+        Assert.NotEqual(started.RefreshToken, renewed.RefreshToken);
+        Assert.NotEmpty(renewed.AccessToken);
+
+        using var replay = await client.PostAsJsonAsync(
+            new Uri("/api/session/refresh", UriKind.Relative),
+            new { refreshToken = started.RefreshToken });
+        Assert.Equal(HttpStatusCode.Unauthorized, replay.StatusCode);
+
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", renewed.AccessToken);
+        using var ping = await client.PostAsJsonAsync(
+            new Uri("/api/ping", UriKind.Relative),
+            new { commandId = Ulid.New().Value, message = "renewed", postingDate = "2026-05-01" });
+        Assert.Equal(HttpStatusCode.OK, ping.StatusCode);
+    }
+
     private async Task<string> SignInAsync(HttpClient client)
     {
         using var response = await client.PostAsJsonAsync(
@@ -157,7 +193,12 @@ public sealed class CommandApiTests : IClassFixture<FinviaApiFactory>, IAsyncLif
         return payload.AccessToken;
     }
 
-    internal sealed record LoginPayload(string AccessToken, int ExpiresInSeconds, IReadOnlyList<string> Permissions);
+    internal sealed record LoginPayload(
+        string AccessToken,
+        int ExpiresInSeconds,
+        IReadOnlyList<string> Permissions,
+        string RefreshToken,
+        DateTimeOffset RefreshExpiresAt);
 
     internal sealed record PingPayload(bool Replayed, string Message, string Period, DateTimeOffset AppliedAt);
 
