@@ -8,7 +8,7 @@ build proves, what is pending, and what is blocked.
 | Commit | Scope | State |
 |:--|:--|:--|
 | `9b777632c297ab2fa9e691087f65ab4e6366c104` | M0 — repository and engineering foundation | Complete, 41 tests |
-| (M1) | Platform kernel: command bus, audit, outbox, identity, authorisation, isolation, parameters, precision, periods, dual provider | Complete, 96 tests |
+| `e73034b` | M1 — platform kernel: command bus, audit, outbox, identity, authorisation, isolation, parameters, precision, periods, dual provider | Complete, 96 tests |
 
 Nothing is pushed: no remote is configured, and pushing has not been authorised.
 
@@ -39,7 +39,7 @@ Verified by a fresh clone: restore → Release build → format → test, all gr
 | Check | Result |
 |:--|:--|
 | `dotnet build Finvia.slnx -c Release` | succeeded, zero warnings |
-| `dotnet test Finvia.slnx` | **96 passed, 0 failed** (36 unit, 26 integration, 26 architecture, 8 acceptance) |
+| `dotnet test Finvia.slnx` | **102 passed, 0 failed** (36 unit, 32 integration, 26 architecture, 8 acceptance) |
 | `dotnet restore --locked-mode` with `CI=true` | succeeded |
 | `dotnet list package --vulnerable --include-transitive` | no vulnerable package |
 | Secret scan over tracked files | clean |
@@ -55,7 +55,7 @@ Verified by a fresh clone: restore → Release build → format → test, all gr
 | Permission denial | `A_command_without_its_permission_is_refused_and_the_denial_is_audited`, `CommandApiTests` 401/403 |
 | Cross-company rejection at the constraint and the filter | `IsolationTests` (filter, stamped write, raw insert, unset scope) |
 | Parameter resolution by date | `StatutoryParameterTests.Resolution_is_by_transaction_date_and_never_falls_back` |
-| Identical behaviour on both providers | **partly unproven**: the PostgreSQL suite exists but self-skips without `FINVIA_POSTGRES` |
+| Identical behaviour on both providers | model-level conformance proved by `ProviderModelConformanceTests` (same tables, columns, keys and foreign keys; scaled values only ever INTEGER/numeric; no floating-point column; every company-owned entity filtered); SQL execution still **unproven** — the PostgreSQL suite self-skips without `FINVIA_POSTGRES` |
 
 ## Pending
 

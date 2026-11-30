@@ -208,13 +208,13 @@ Tally was not opened or operated; no REA observation was executed; no research e
 | Check | Result |
 |:--|:--|
 | `dotnet build -c Release` | succeeded, zero warnings |
-| `dotnet test` | 96 passed, 0 failed (36 unit, 26 integration, 26 architecture, 8 acceptance) |
+| `dotnet test` | 102 passed, 0 failed (36 unit, 32 integration, 26 architecture, 8 acceptance) |
 | Locked restore, vulnerability report, secret scan | clean |
 | PostgreSQL | migrations generated and reviewed; **not executed** — no instance available, the conformance test reports its skip explicitly |
 
 ### 8.3 M1 exit criteria
 
-Idempotent replay, a valid audit chain, permission denial, cross-company rejection at both the filter and the database, and parameter resolution by date are each proved by a named test. Provider-identical behaviour is implemented but only SQLite is executed; that is the single criterion carried forward.
+Idempotent replay, a valid audit chain, permission denial, cross-company rejection at both the filter and the database, and parameter resolution by date are each proved by a named test. Provider-identical behaviour is proved at the model level — same tables, columns, keys and foreign keys, scaled values stored only as integer or numeric, no floating-point column, every company-owned entity filtered — but only SQLite is executed; PostgreSQL SQL execution is the single criterion carried forward.
 
 ### 8.4 Carried into M2
 
