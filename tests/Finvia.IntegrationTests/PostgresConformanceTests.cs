@@ -20,18 +20,17 @@ public sealed class PostgresConformanceTests
 
     public PostgresConformanceTests(ITestOutputHelper output) => _output = output;
 
-    [Fact]
+    [SkippableFact]
     public async Task The_ping_pipeline_behaves_identically_on_postgresql()
     {
         var connectionString = Environment.GetEnvironmentVariable("FINVIA_POSTGRES");
 
-        if (string.IsNullOrWhiteSpace(connectionString))
-        {
-            _output.WriteLine(
-                "SKIPPED: FINVIA_POSTGRES is not set. PostgreSQL conformance has NOT been executed; " +
-                "the SQLite suite is the only provider verified in this run.");
-            return;
-        }
+        // Reported as skipped by the test runner, never as passed: an unexecuted conformance check that
+        // shows green is a false statement about the second provider.
+        Skip.If(
+            string.IsNullOrWhiteSpace(connectionString),
+            "FINVIA_POSTGRES is not set, so PostgreSQL conformance was NOT executed; " +
+            "only the SQLite provider is verified in this run.");
 
         await using var harness = await PlatformHarness.CreateAsync(
             Finvia.Persistence.PersistenceProvider.PostgreSql,

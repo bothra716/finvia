@@ -71,6 +71,14 @@ jobs:
           --logger "trx;LogFileName=tests.trx"
           --results-directory artifacts/test-results
 
+      # The licence gate reads the committed lock files, so it needs no network and no scanner binary
+      # (AD-20, 08 §6.3). It also runs inside the test step; naming it here makes a licence failure
+      # legible in the job log rather than buried in test output.
+      - name: Dependency licence allowlist
+        run: >
+          dotnet test tests/Finvia.ArchitectureTests --no-build --configuration Release
+          --filter "FullyQualifiedName~LicenseAllowlistTests"
+
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
@@ -78,6 +86,48 @@ jobs:
           name: dotnet-test-results
           path: artifacts/test-results
           if-no-files-found: ignore
+
+  # The second provider is a product promise (A-3, AD-15). It cannot run in the Windows job, so it runs
+  # here against a real PostgreSQL: the suite self-skips without FINVIA_POSTGRES, and this job is what
+  # stops that skip from being the only outcome.
+  postgres-conformance:
+    name: postgresql conformance
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: finvia
+          POSTGRES_USER: finvia
+          POSTGRES_DB: finvia_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U finvia -d finvia_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      FINVIA_POSTGRES: "Host=127.0.0.1;Port=5432;Database=finvia_test;Username=finvia;Password=finvia"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Restore (locked)
+        run: dotnet restore tests/Finvia.IntegrationTests --locked-mode
+
+      - name: Build
+        run: dotnet build tests/Finvia.IntegrationTests --no-restore --configuration Release
+
+      - name: PostgreSQL conformance
+        run: >
+          dotnet test tests/Finvia.IntegrationTests --no-build --configuration Release
+          --filter "FullyQualifiedName~PostgresConformanceTests"
 
   web:
     name: typecheck · build

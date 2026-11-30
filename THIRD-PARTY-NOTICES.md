@@ -20,6 +20,7 @@ RPL or revenue-gated package.
 | Microsoft.AspNetCore.Mvc.Testing | 10.0.11 | MIT | Test only |
 | Microsoft.NET.Test.Sdk | 17.14.1 | MIT | Test only |
 | xunit, xunit.runner.visualstudio | 2.9.3 / 3.1.4 | Apache-2.0 | Notice + licence text |
+| Xunit.SkippableFact | 1.5.85 | MIT | Test only |
 | coverlet.collector | 6.0.4 | MIT | Test only |
 
 The password-hashing dependency is the one security-critical third-party choice. `Konscious
@@ -47,10 +48,11 @@ Security.Cryptography.Argon2` 1.3.1 was verified at M0/M1 as required by §6.3: 
 
 ## Obligations not yet discharged
 
-1. **An automated licence scan is not wired.** This file is maintained by hand and the build currently
-   enforces pinning, lock files and vulnerability advisories. A scanner over the SBOM is the M1+ gate
-   named in §6.4 and is not yet implemented; until it is, a licence regression would be caught by review
-   rather than by the build.
+1. **The NuGet side is now gated; the npm side is not.** `tests/Finvia.ArchitectureTests/LicenseAllowlistTests.cs`
+   reads every committed `packages.lock.json` and `build/licence-allowlist.json`, and fails the build when a
+   resolved package has no recorded licence, when a licence is outside `MIT`/`Apache-2.0`/`PostgreSQL`, when
+   an entry is stale, or when a denied package from §6.3 appears. The web and mobile dependencies in this
+   file are still verified by hand over their `package-lock.json` files.
 2. **The in-app `Licences` screen does not exist.** SQLCipher — the one dependency with a mandatory
    user-accessible notice obligation — is not referenced yet; when it is, the screen becomes a release
    blocker rather than a formality.

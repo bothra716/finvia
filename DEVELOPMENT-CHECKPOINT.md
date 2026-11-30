@@ -1,94 +1,105 @@
 # Development checkpoint
 
-Updated 30 November 2026 (end of session). Read this first: it says what is done, what the build proves,
-what is pending, and exactly how to resume.
+Updated 30 November 2026. Read this first: it states what is done, what the build proves, what is
+unexecuted, and exactly how to resume.
 
 ## Commits
 
 | Commit | Scope | State |
 |:--|:--|:--|
-| `9b77763` | M0 — repository and engineering foundation | Complete, 41 tests |
-| `e73034b` | M1 — platform kernel (command bus, audit, outbox, identity, authorisation, isolation, parameters, precision, periods, both providers) | Complete, 96 tests |
-| `2afdc39` | M1 — cross-provider model conformance, CI migration-drift gate, third-party notices, M1 checkpoint | Complete, 102 tests |
-| `538de9b` | M1 — sessions with refresh rotation, audit checkpoints, field masking | Complete, 114 tests |
+| `9b77763` | M0 — repository and engineering foundation | Complete |
+| `e73034b` | M1 — platform kernel | Complete |
+| `2afdc39` | M1 — provider model conformance, CI drift gate, notices | Complete |
+| `538de9b` | M1 — sessions, audit checkpoints, field masking | Complete |
+| `566727b` | M1 — checkpoint and resume steps | Complete |
+| (this commit) | M1 finalisation — licence gate, financial range checks, skipped-not-passed, `03` amendments, PostgreSQL provisioning | Complete |
 
-No remote is configured and nothing was pushed.
+No remote is configured; nothing has been pushed.
 
-## M1 — what exists now
+## M1 functionality
 
-| Component | What exists | Where |
-|:--|:--|:--|
-| Command bus | One entry point, one transaction per command, in-transaction idempotency record, denial audited | `src/Finvia.Modules.Platform/Infrastructure/CommandBus.cs` |
-| Outbox | Event written in-transaction, dispatched after commit, consumers dedupe by event id | `Infrastructure/Outbox.cs` |
-| Audit | Per-company hash chain with verification, append-only trigger, and **checkpoints** that expose entries deleted from the end of the chain | `Infrastructure/AuditTrail.cs`, both migrations |
-| Identity | Argon2id, progressive lockout, signed access tokens, **sessions with rotating refresh tokens and device binding** | `src/Finvia.Modules.Security/Identity/` |
-| Authorisation | `resource.action` permissions, roles/grants/assignments, one evaluator, deny by default, **field masking** (`[SensitiveField]`) | `Authorization/PermissionPolicy.cs`, `Authorization/FieldMasking.cs` |
-| Company isolation | `company_id` NOT NULL, composite keys and FKs, query filter that throws when unset, SQLite company triggers, PostgreSQL RLS with `FORCE` | `Finvia.Persistence/`, migrations |
-| Parameter store | Effective-dated rows, `draft`/`cited`/`active`, activation gate with the six stable codes, resolution by transaction date with no fallback | `Infrastructure/StatutoryParameterStore.cs` |
-| Precision | `Money4`, `Qty4`, `Rate6`, `FxRate8` over scaled integers; INTEGER on SQLite, `numeric` on PostgreSQL | `src/Finvia.Kernel/Primitives/` |
-| Period model | Fiscal periods, non-overlapping ranges, lock and `books_locked_until` refusal | `Infrastructure/CompanyContext.cs` |
-| Dual provider | Separate migration assemblies, one model, drift check in CI, model-level conformance tests | `src/Finvia.Persistence.{Sqlite,Postgres}` |
-| HTTP surface | `/health`, `/health/live`, `/health/ready`, `/api/session/login`, `/api/session/refresh`, `/api/session/logout`, `/api/ping` | `src/Finvia.Api/` |
+Command bus with one transaction per command and in-transaction idempotency; outbox; per-company audit
+hash chain with append-only checkpoints; Argon2id identity with revocable, device-bound sessions and
+rotating refresh tokens; permissions, roles and declarative field masking; company isolation at filter,
+key, trigger and RLS level; effective-dated statutory parameters with the activation gate; exact
+`Money4`/`Qty4`/`Rate6`/`FxRate8` over scaled integers; fiscal periods with locking; two providers over
+one model.
 
-## Verification at this checkpoint (run locally, all green)
+## Verification — actual results
 
 | Check | Result |
 |:--|:--|
-| `dotnet build Finvia.slnx -c Release` | succeeded, **zero warnings** |
-| `dotnet test Finvia.slnx -c Release` | **114 passed, 0 failed** (41 unit, 38 integration, 26 architecture, 9 acceptance) |
-| `dotnet format Finvia.slnx --verify-no-changes` | clean |
-| `dotnet ef migrations has-pending-model-changes` (both providers) | no pending changes |
-| `bash scripts/check-secrets.sh --all` | clean |
-| SQLite migrations applied in every integration run | `InitialCreate` + `AddAuditCheckpoint` |
+| `dotnet format --verify-no-changes` | clean |
+| `dotnet restore --locked-mode` (CI=true) | succeeded |
+| `dotnet build -c Release` | succeeded, **0 warnings** |
+| `dotnet test -c Release` | **119 passed, 0 failed, 1 skipped** |
+| · Finvia.UnitTests | 41 passed |
+| · Finvia.ArchitectureTests | 30 passed (includes the new licence gate) |
+| · Finvia.IntegrationTests | 39 passed, **1 skipped** (PostgreSQL conformance) |
+| · Finvia.AcceptanceTests | 9 passed |
+| Migration drift, SQLite and PostgreSQL | no pending changes |
+| SQLite `database update` on a scratch file | `InitialCreate`, `AddAuditCheckpoint`, `AddStatutoryParameterRangeChecks` applied |
+| `dotnet list package --vulnerable --include-transitive` | no vulnerable package in any project |
+| `scripts/check-secrets.sh --all` | clean |
 
-### M1 exit criteria
+### The single skipped test
 
-| Criterion | Evidence |
+`PostgresConformanceTests.The_ping_pipeline_behaves_identically_on_postgresql` is reported by the runner
+as **skipped**, not passed, because `FINVIA_POSTGRES` is unset. It runs the full pipeline — idempotent
+replay, audit chain verification — against a real PostgreSQL and fails the suite if any of it diverges.
+
+## PostgreSQL on this machine
+
+| Fact | Value |
 |:--|:--|
-| Idempotent replay | `CommandPipelineTests.Ping_is_applied_once_and_its_replay_returns_the_stored_result` |
-| Audit entry with a valid chain | same test, plus `AuditTrail.VerifyAsync` and checkpoint tests |
-| Permission denial | `A_command_without_its_permission_is_refused_and_the_denial_is_audited`; HTTP 401 refusal |
-| Cross-company rejection at constraint **and** filter | `IsolationTests` (filter, stamped write, raw insert across companies, unset scope) |
-| Parameter resolution by date | `StatutoryParameterTests.Resolution_is_by_transaction_date_and_never_falls_back` |
-| Identical behaviour on both providers | model conformance proved (`ProviderModelConformanceTests`); SQL execution **not executed** — see below |
+| Installed | PostgreSQL 17.6 (`C:\Program Files\PostgreSQL\17`) and 18.6 (`...\18`) |
+| Running | **18.6**, service `postgresql-x64-18`, listening `0.0.0.0:5432` (PID 4732) |
+| 17.6 | installed, service `postgresql-x64-17` **stopped** |
+| Requirement | PostgreSQL 15+ — **met** (18.6) |
+| Authentication | `pg_hba.conf` requires **scram-sha-256** on every local and host line, so a password is required; no password is stored in the repository and none was guessed or reset |
 
-## Failed or unexecuted tests — read before claiming M1 complete
+### Owner action required (once)
 
-1. **PostgreSQL conformance is skipped, not passed.** `PostgresConformanceTests` self-skips with an
-   explicit message when `FINVIA_POSTGRES` is unset; no PostgreSQL server exists on this machine. The
-   PostgreSQL migrations are generated, reviewed and drift-checked, and the model is proved identical to
-   SQLite by `ProviderModelConformanceTests`, but **no PostgreSQL SQL has been executed**. The M1 exit
-   criterion "identical behaviour on both providers" is therefore only half verified.
-   To close it: provision any PostgreSQL 15+ instance, then
-   `FINVIA_POSTGRES="Host=...;Database=...;Username=...;Password=..." dotnet test tests/Finvia.IntegrationTests --filter FullyQualifiedName~Postgres`.
-2. Nothing else failed. No test was disabled, skipped or weakened to reach green.
+```powershell
+& "C:\Program Files\PostgreSQL\18\bin\psql.exe" -h 127.0.0.1 -p 5432 -U postgres `
+  -v ON_ERROR_STOP=1 -v pw='<choose-a-password>' -f scripts/provision-postgres-test.sql
+```
 
-## Pending (carried, not started)
+That script creates only `finvia_test` (role, non-superuser) and `finvia_test` (database), grants the
+role ownership of `public` inside that database, and touches nothing else — every statement is guarded
+by an existence check. Then, without writing the password into any file:
 
-1. PostgreSQL execution of the conformance suite (above).
-2. An automated licence allowlist scan over the SBOM; `THIRD-PARTY-NOTICES.md` is still maintained by hand.
-3. A database-level money-range `CHECK` on the first table that carries posted amounts (AD-15 §1.4); the
-   value types enforce the domain today.
-4. Writing the applied schema decisions (ULID keys, scaled money, checkpoint table, RLS) back into
-   `03-DATABASE-DESIGN.md`.
-5. Field masking is implemented and unit-tested but not yet consumed by any read path, because no module
-   exposes a read model yet — M2's master screens are where it first applies.
+```bash
+FINVIA_POSTGRES="Host=127.0.0.1;Port=5432;Database=finvia_test;Username=finvia_test;Password=<the-password>" \
+  dotnet test tests/Finvia.IntegrationTests --filter FullyQualifiedName~PostgresConformanceTests
+```
+
+Expected: the skip disappears and the test runs. The migrations apply from
+`Finvia.Persistence.Postgres` on first run.
+
+## Not executed, and why
+
+1. **PostgreSQL conformance and RLS verification.** Correctly reported as skipped. Blocked only on the
+   one-time provisioning above; the suite and the migrations are ready.
+2. **PostgreSQL row-level-security behaviour under a second role.** Cannot be proved until 1 is done.
+
+## Carried forward (not started)
+
+1. npm-side licence gate (the NuGet side is now automated by `LicenseAllowlistTests`).
+2. `CHECK` bounds for posted voucher amounts — no table carries an amount until M3.
+3. Extending `03-DATABASE-DESIGN.md` §22 as later modules create their tables.
 
 **M2 has not been started.** No M2 code, schema or document change exists.
 
-## Resume tomorrow
+## Resume
 
 ```bash
 cd ~/OneDrive/Desktop/finvia
-git log --oneline -3                 # expect 538de9b at the top, tree clean
-dotnet restore Finvia.slnx --locked-mode
+git log --oneline -3
 dotnet build Finvia.slnx -c Release
-dotnet test Finvia.slnx -c Release   # expect 114 passed, 0 failed
+dotnet test Finvia.slnx -c Release      # expect 119 passed, 0 failed, 1 skipped
 bash scripts/check-secrets.sh --all
-dotnet ef migrations has-pending-model-changes -p src/Finvia.Persistence.Sqlite -s src/Finvia.Persistence.Sqlite
-dotnet ef migrations has-pending-model-changes -p src/Finvia.Persistence.Postgres -s src/Finvia.Persistence.Postgres
 ```
 
-Then either (a) close the PostgreSQL gap by pointing `FINVIA_POSTGRES` at an instance and running the
-filtered integration suite, or (b) obtain owner approval to begin M2 and start with masters and
-configuration. Do not begin M2 without that approval.
+Then run the two commands in "Owner action required", record the PostgreSQL result, and only after that
+criterion passes consider M1 closed. Do not begin M2 without owner approval.
