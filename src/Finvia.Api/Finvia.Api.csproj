@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <ItemGroup>
+    <ProjectReference Include="..\Finvia.Kernel\Finvia.Kernel.csproj" />
+    <ProjectReference Include="..\Finvia.Contracts\Finvia.Contracts.csproj" />
+    <ProjectReference Include="..\Finvia.Persistence\Finvia.Persistence.csproj" />
+    <ProjectReference Include="..\Finvia.Modules.Accounting\Finvia.Modules.Accounting.csproj" />
+    <ProjectReference Include="..\Finvia.Modules.Banking\Finvia.Modules.Banking.csproj" />
+    <ProjectReference Include="..\Finvia.Modules.DataManagement\Finvia.Modules.DataManagement.csproj" />
+    <ProjectReference Include="..\Finvia.Modules.Documents\Finvia.Modules.Documents.csproj" />
+    <ProjectReference Include="..\Finvia.Modules.Interop\Finvia.Modules.Interop.csproj" />
+    <ProjectReference Include="..\Finvia.Modules.Inventory\Finvia.Modules.Inventory.csproj" />
+    <ProjectReference Include="..\Finvia.Modules.Manufacturing\Finvia.Modules.Manufacturing.csproj" />
+    <ProjectReference Include="..\Finvia.Modules.Orders\Finvia.Modules.Orders.csproj" />
+    <ProjectReference Include="..\Finvia.Modules.Payroll\Finvia.Modules.Payroll.csproj" />
+    <ProjectReference Include="..\Finvia.Modules.Platform\Finvia.Modules.Platform.csproj" />
+    <ProjectReference Include="..\Finvia.Modules.Reporting\Finvia.Modules.Reporting.csproj" />
+    <ProjectReference Include="..\Finvia.Modules.Security\Finvia.Modules.Security.csproj" />
+    <ProjectReference Include="..\Finvia.Modules.Tax\Finvia.Modules.Tax.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+</Project>

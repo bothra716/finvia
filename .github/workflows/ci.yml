@@ -1,0 +1,118 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI: "true"
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+
+jobs:
+  dotnet:
+    name: restore · build · format · test
+    # WPF (Finvia.Desktop) is part of the solution, so the job runs on Windows.
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Secret scan
+        shell: bash
+        run: bash scripts/check-secrets.sh --all
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      # Locked restore: a dependency that would change version fails the build
+      # (08-ARCHITECTURE-DECISIONS-ADDENDUM §6.1).
+      - name: Restore (locked)
+        run: dotnet restore Finvia.slnx --locked-mode
+
+      - name: Build (warnings are errors)
+        run: dotnet build Finvia.slnx --no-restore --configuration Release
+
+      - name: Formatting
+        run: dotnet format Finvia.slnx --verify-no-changes --no-restore
+
+      # Vulnerability advisories at high or critical already fail the build through NuGetAudit
+      # in Directory.Build.props; this step reports the full transitive picture.
+      - name: Dependency vulnerability report
+        run: dotnet list Finvia.slnx package --vulnerable --include-transitive
+
+      - name: Test
+        run: >
+          dotnet test Finvia.slnx --no-build --configuration Release
+          --logger "trx;LogFileName=tests.trx"
+          --results-directory artifacts/test-results
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dotnet-test-results
+          path: artifacts/test-results
+          if-no-files-found: ignore
+
+  web:
+    name: typecheck · build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install (lock file is authoritative)
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+  mobile:
+    name: typecheck
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Install (lock file is authoritative)
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck

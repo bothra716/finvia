@@ -1,0 +1,17 @@
+{
+  "expo": {
+    "name": "Finvia",
+    "slug": "finvia",
+    "version": "0.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.finvia.mobile"
+    },
+    "android": {
+      "package": "com.finvia.mobile"
+    }
+  }
+}

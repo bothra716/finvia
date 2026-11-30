@@ -1,0 +1,101 @@
+## ---------------------------------------------------------------------------
+## Finvia — what is never committed
+## Research evidence, company backups and Tally automation are preserved on
+## disk but excluded from version control. Ignoring a file never deletes it.
+## ---------------------------------------------------------------------------
+
+## Build output
+bin/
+obj/
+artifacts/
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+TestResults/
+coverage/
+*.trx
+*.binlog
+*.coverage
+*.nupkg
+*.snupkg
+*.user
+*.suo
+*.cache
+.vs/
+.idea/
+
+## Node / front end
+node_modules/
+dist/
+build/
+.next/
+.expo/
+.expo-shared/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+## Secrets and credentials — never committed, never printed
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+*.p12
+*.jks
+*.keystore
+secrets.json
+appsettings.*.local.json
+appsettings.Local.json
+.dev.vars
+*.secret
+
+## Databases and company data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.mdf
+*.ldf
+*.bak
+
+## Research and company backups (preserved on disk, never committed)
+backups/
+docs/phase2-research/backups/
+docs/phase2-research/**/logs/
+*.zip
+*.7z
+*.rar
+*.tbk
+*.tsf
+
+## Captured research artefacts. The markdown reports under docs/phase2-research index these;
+## the captures themselves are UI screenshots, raw tool responses and test-company exports, and
+## they stay on disk. Versioning 1 300 screenshots and a ledger dump is not version control.
+docs/phase2-research/**/*.png
+docs/phase2-research/**/*.json
+docs/phase2-research/**/*.xml
+docs/phase2-research/**/*.log
+docs/phase2-research/**/*.ps1
+
+## Temporary research scripts, automation and scratch work
+scratch/
+tools/
+/*.ps1
+/test_fix*.py
+/test_script.ps1
+
+## Agent tooling configuration (not product source)
+.agents/
+.freebuff/
+skills-lock.json
+
+## OS noise
+Thumbs.db
+desktop.ini
+.DS_Store

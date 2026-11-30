@@ -1,0 +1,185 @@
+# Finvia: Project Handover & Phase 3 Transition Blueprint
+
+**Document Reference**: `PROJECT-HANDOVER`  
+**Date**: 29 November 2026  
+**Status**: **FROZEN — Approved for Phase 2 Closure** (amended §7: Phase 4 M0 implementation status, 30 November 2026)  
+**Target Entity**: Finvia Test Company 2 (`C:\Tally\100002`, GUID `100002`)  
+**Scope**: Complete architectural, statutory, and functional blueprint for building **Finvia** — the AI-native, multi-platform ERP platform achieving functional parity with TallyPrime 7.1.
+
+---
+
+## 1. Project Objectives & Target Technology Stack
+
+### 1.1 Project Objective
+Build **Finvia**, an independent, modern, high-performance, and AI-native business management and ERP system providing complete accounting, inventory, statutory compliance, payroll, and reporting parity with TallyPrime 7.1, while delivering superior cloud collaboration, open APIs, and automated multi-modal document intelligence.
+
+### 1.2 Approved Technology Stack
+- **Backend Core**: C# / .NET 10
+- **API**: ASP.NET Core
+- **Desktop**: WPF + WebView2
+- **Frontend**: React + TypeScript
+- **Web**: React
+- **Mobile**: React Native / Expo
+- **Offline Database**: SQLite
+- **Multi-User Database**: PostgreSQL
+- **Architecture**: Modular monolith
+- **Integration**: XML, ODBC and documented APIs (GSTN GSP, NIC e-Invoice/e-Way Bill, Bank Open APIs)
+
+---
+
+## 2. Completed Research & Document Locations
+
+All research artifacts, test evidence, schemas, and completion reports are structured in `docs/`:
+
+| Canonical Workstream | Focus Domain | Key Documentation & Deliverables |
+|:---|:---|:---|
+| **Phase 1 Baseline** | Observation methods & inventory | [01-observation-methods-and-capabilities.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase1-research/01-observation-methods-and-capabilities.md)<br>[02-tallyprime-7.1-feature-inventory.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase1-research/02-tallyprime-7.1-feature-inventory.md)<br>[03-educational-edition-limitations.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase1-research/03-educational-edition-limitations.md)<br>[04-research-and-testing-plan.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase1-research/04-research-and-testing-plan.md) |
+| **W1** | Company, Security & F11/F12 Baseline | [W1-company-security-f11-f12-findings.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase2-research/W1/W1-company-security-f11-f12-findings.md)<br>[W1-feature-parity-matrix.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase2-research/W1/W1-feature-parity-matrix.md) |
+| **W2** | Accounting Masters & Voucher Engine | [W2-feature-parity-matrix.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase2-research/W2/W2-feature-parity-matrix.md) |
+| **W3** | Inventory, Batches, Godowns, Orders & BOM | [W3-summary.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase2-research/W3/W3-summary.md) |
+| **W4** | GST, IMS, TDS & TCS | [W4-completion-report.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase2-research/W4/W4-completion-report.md)<br>[W4-pending-validation.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase2-research/W4/W4-pending-validation.md)<br>[W4_regression_suite_results.log](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase2-research/W4/logs/W4_regression_suite_results.log) |
+| **W5** | Banking & Bank Reconciliation | [W5-completion-report.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase2-research/W5/W5-completion-report.md)<br>[W5-feature-parity-matrix.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase2-research/W5/W5-feature-parity-matrix.md) |
+| **W6** | Payroll & Statutory | [W6-completion-report.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase2-research/W6/W6-completion-report.md) |
+| **W7** | Reporting, Drill-Down & Keyboard Navigation | [W7-completion-report.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase2-research/W7/W7-completion-report.md) |
+| **W8** | XML-over-HTTP, ODBC & Import/Export | [W8-completion-report.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase2-research/W8/W8-completion-report.md) |
+| **W9** | EDU-Restricted & Remaining Gaps | [W9-completion-report.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase2-research/W9/W9-completion-report.md) |
+| **Consolidated Blueprint** | Master Blueprint (W1–W9) | [PHASE2-CONSOLIDATED-RESEARCH-REPORT.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase2-research/PHASE2-CONSOLIDATED-RESEARCH-REPORT.md) |
+| **Practical Verification (W5–W9)** | Controlled XML Import & Verification (2026-11-30) | [VERIFICATION-REPORT.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase2-research/evidence_xml_verification_20261130/VERIFICATION-REPORT.md)<br>[FEATURE-REGISTRY-SUPPLEMENT.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase2-research/evidence_xml_verification_20261130/FEATURE-REGISTRY-SUPPLEMENT.md)<br>[RESEARCH-CHECKPOINT-FINAL.md](file:///C:/Users/mukes/OneDrive/Desktop/finvia/docs/phase2-research/RESEARCH-CHECKPOINT-FINAL.md) |
+
+---
+
+## 3. Feature Coverage & Pending Validation
+
+### 3.1 138-Feature Master Coverage Summary
+- **Total Features Documented**: 138 (100% of Phase 1 inventory).
+- **Functionally Verified (Live Tested)**: 58 (42.0%) — Double-entry accounting, GST calculations, BRS, Master creation, voucher posting.
+- **Observed (UI Captured)**: 24 (17.4%) — Menus, sub-forms, dialog states, registers.
+- **Documented (Official Specifications)**: 50 (36.2%) — Statutory acts, payroll calculation formulas, XML schemas, ODBC layouts.
+- **Restricted (EDU Edition / Cloud APIs)**: 6 (4.4%) — Live GSTN/e-Way portal upload, live bank API payments, arbitrary date saving in EDU edition.
+
+### 3.2 Preserved Pending Validation Gaps
+- **GAP-W4-01**: Verification of historical April GST vouchers under Composition registration before Regular transition.
+- **GAP-W4-02**: Cross-workstream full automated regression across all historical vouchers.
+- **GAP-W5-01**: Live bank statement auto-reconciliation engine with real MT940/CSV feeds.
+- **GAP-W6-01**: Live multi-employee payroll processing run on licensed date with dynamic salary slips.
+- **GAP-W8-01 / W9-01**: Live external XML/ODBC socket connectivity on host port 9000.
+
+---
+
+## 4. Key Architectural Discoveries & Requirements
+
+1. **Double-Entry Invariant & Deemed Positive**:
+   - In Tally's ledger model, debits and credits are represented as signed amounts combined with `IsDeemedPositive` flags. Finvia's balance engine enforces $\sum \text{Debits} \equiv \sum \text{Credits}$ at the atomic transaction commit boundary.
+2. **Taxable Value Base & GST Pop-up Discipline**:
+   - Invoices require clean separation between rate exclusive of tax and rate inclusive of tax. GST Rate and Related Details must resolve to "As per Masters/Company" to maintain automatic CGST/SGST/IGST computation.
+3. **Banking BRS State & Session Independence**:
+   - Bank Reconciliation value dates in Tally are stored per transaction without altering General Ledger balances. The reconciliation formula must maintain:
+     $$\text{Balance as per Bank} = \text{Balance as per Books} + \text{Unpresented Cheques (Withdrawals)} - \text{Uncredited Cheques (Deposits)}$$
+4. **Statutory Transition (Finance Act 2025 & Income-tax Act, 2025)**:
+   - **Section 206C(1H)** was **omitted effective 1-April-2025**. Finvia disables 206C(1H) TCS for FY 2025-26 and FY 2026-27 onward, relying exclusively on Section 194Q TDS on purchase of goods.
+   - **Income-tax Act, 2025** takes effect on **1-April-2026**. Finvia's tax schema provides dual-mapping (legacy 1961 Act sections for historical books; new 2025 Act taxonomy for FY 2026-27 onward).
+5. **Invoice Management System (IMS)**:
+   - Recipient ITC eligibility depends on IMS action state (`Accepted`, `Rejected`, `Pending`).
+6. **Immutable MCA Audit Trail**:
+   - Mandatory field-level JSON delta logging for every creation, alteration, and cancellation. Cannot be disabled.
+
+---
+
+## 5. Current Project State
+
+- **TallyPrime Environment**: Preserved in `C:\tallynew\tally.exe`.
+- **Test Company Backups**:
+  - Baseline: `docs/phase2-research/backups/100002_post_W5_closure.zip` (verified 100% integrity).
+  - Pre-Payroll Import: `docs/phase2-research/backups/FTC2_100002_pre_payroll_import_20261130.zip` (24 files SHA-256 verified).
+- **Final Research Checkpoint**: Formalized in `docs/phase2-research/RESEARCH-CHECKPOINT-FINAL.md`.
+- **Persisted State & Boundaries**:
+  - July Payroll Voucher No. 2 persists with `Cash` payout of ₹56,451.62.
+  - Finvia Bank reflects ₹1,000 timing discrepancy between opening ledger balance and statement view.
+  - `<ALTERID>` classified as internal local counter, not guaranteed authoritative CDC watermark.
+- **Automation Status**: All automation background watchers, runners, and queue pollers are **permanently disabled**. Sentinel file `docs/phase2-research/STOP` is active (`True`).
+- **All Research Deliverables**: Formally complete, validated with practical XML imports, and frozen.
+
+---
+
+## 6. Recommended Phase 3 Development Sequence
+
+When development is authorized by the user, the recommended implementation phases are:
+
+1. **Phase 3.1: Core Domain Engine & Persistence**:
+   - Establish ASP.NET Core / .NET 10 modular monolith solution structure with C# domain entities.
+   - Configure Entity Framework Core with dual database support: SQLite for local/offline mode, PostgreSQL for multi-user deployment.
+   - Implement append-only `audit_trail_events` table for MCA compliance.
+   - Implement Double-Entry verification engine with strict transactional balance invariant.
+2. **Phase 3.2: Accounting & Inventory Vouchers (W2/W3)**:
+   - Voucher processing pipelines for Sales, Purchase, Payment, Receipt, Contra, Journal, Debit Note, Credit Note, and Stock Journal.
+   - Bill-by-bill receivables/payables tracking with FIFO/Specific bill allocation.
+   - Inventory valuation engine (Average Cost, FIFO, Standard Cost).
+3. **Phase 3.3: Statutory Tax Engine (W4/W7/W9)**:
+   - Automated GST engine (IGST for interstate, CGST+SGST for intrastate, Reverse Charge RCM).
+   - TDS engine (Sections 192, 194C, 194J, 194Q) with threshold tracking.
+   - TCS engine (Sections 206C(1), 206C(1F); with 206C(1H) omitted for FY 2025-26+; Income-tax Act, 2025 dual mapping).
+   - GSTR-1, GSTR-3B, Form 26Q, Form 27EQ JSON/summary generators.
+4. **Phase 3.4: Banking & Cash Management (W5)**:
+   - Cheque book management and digital cheque registers.
+   - Bank Reconciliation Statement (BRS) engine with manual and statement-import matching rules.
+   - Payment advice and e-payment export generators.
+5. **Phase 3.5: Payroll & HR Module (W6)**:
+   - Employee masters, attendance/production types, and pay head calculation hierarchy.
+   - Automated monthly salary processing (`Payroll Auto Fill`) calculating EPF (12%), ESI (0.75%), PT, and TDS.
+   - Form 24Q quarterly return generator and payslip rendering engine.
+6. **Phase 3.6: Dynamic Reporting & Keyboard UI (W7)**:
+   - WPF + WebView2 Windows desktop shell hosting React + TypeScript frontend.
+   - 100% keyboard-navigable desktop/web interface matching Tally shortcuts (`Ctrl+A`, `Ctrl+Q`, `Esc`, `Alt+G`, `F1`–`F12`).
+   - Dynamic hierarchical Balance Sheet, Profit & Loss, Stock Summary, and Day Book with instant drill-down.
+7. **Phase 3.7: Interoperability, Open APIs & Mobile (W8)**:
+   - XML-over-HTTP listener on port 9000 accepting Tally-compatible import envelopes.
+   - Read-only ODBC/SQL adapter for Excel and Power BI reporting.
+   - React Native / Expo mobile app for outstandings and approvals.
+
+---
+
+## 7. Phase 4 Implementation Status
+
+**Architecture approval**: Phase 3 approved on 30 November 2026 after independent review (`08-ARCHITECTURE-DECISIONS-ADDENDUM` is authoritative where documents disagree).
+
+### 7.1 M0 — Repository and engineering foundation: COMPLETE
+
+| Deliverable | State |
+|:--|:--|
+| Version control | Git initialised on `main`. **No remote configured and nothing pushed.** |
+| Ignore and style policy | `.gitignore` excludes secrets, company databases, `backups/`, research backups and scratch automation; `.editorconfig` sets C#/TypeScript/Markdown formatting, naming rules and analyzer severities |
+| Solution | `Finvia.slnx` (SDK 10 native format); SDK pinned to `10.0.400` with `latestPatch` roll-forward in `global.json` |
+| Projects | 24: Kernel, Contracts, Persistence, 13 domain modules, Api host, WPF desktop shell (18 source), four test projects and two deliberate-violation fixtures (6 test-side) |
+| Dependencies | Central management (`Directory.Packages.props`), exact versions, `packages.lock.json` per project, locked restore in CI; `NuGetAudit` fails the build on high or critical advisories |
+| API host | ASP.NET Core minimal host composing all 13 modules in the architecture order; `/health`, `/health/live`, `/health/ready` |
+| Clients | WPF shell window; React 19 + TypeScript + Vite application; Expo React Native application |
+| CI | `.github/workflows/ci.yml`: secret scan → locked restore → Release build → format verification → vulnerability report → tests; separate web and mobile typecheck jobs |
+| Architecture guards | 19 tests: module boundaries (proved by a fixture that deliberately violates them), 13-module registry, API composition completeness, central/exact pinning, lock files, SDK pin, no binary floating point, requirement counts (210 / 3 / 27) and gate-register coverage |
+| Secrets | `scripts/check-secrets.sh` with a `.githooks/pre-commit` hook and a CI step |
+| Documentation | `README.md`, `docs/adr/` with one record per accepted decision (`AD-01`…`AD-27`), issue template requiring `REQ` ids |
+
+### 7.2 Verification run (local, 30 November 2026)
+
+| Check | Result |
+|:--|:--|
+| `dotnet restore Finvia.slnx --locked-mode` (with `CI=true`) | exit 0 |
+| `dotnet build Finvia.slnx -c Release` | exit 0, zero warnings (warnings are errors) |
+| `dotnet format Finvia.slnx --verify-no-changes` | exit 0 |
+| `dotnet test Finvia.slnx -c Release` | 41 passed, 0 failed (14 unit, 4 integration, 19 architecture, 4 acceptance) |
+| `web`: `npm run build` (tsc + vite) | success |
+| `mobile`: `npm ci` then `tsc --noEmit` | success |
+
+### 7.3 What M0 deliberately does not contain
+
+No accounting logic, no physical schema or migrations, no command bus, no valuation and no synchronisation. Those belong to M1 and later, and the schema depends on the `03` amendments listed in `08` §14.2.
+
+### 7.4 Outstanding items before M1
+
+1. **CI has not run on a hosted runner.** No remote is configured and pushing is not authorised; every pipeline step was executed locally instead.
+2. **Licence allowlist tooling is not wired.** The dependency gate currently enforces exact pinning, lock files and vulnerability advisories. A licence scanner over the SBOM is required by `08` §6.4 and is scheduled with M1.
+3. **`03-DATABASE-DESIGN.md` amendments pending.** The clauses superseded by `08` §14.1 — ULID keys, scaled-integer money, company-level checkout, import batch ownership, forced RLS, change log — must be applied by the database workstream before any schema is written.
+4. **Owner items unchanged**: `DG-02` fixture, `DG-05` escrow policy, `L-01`…`L-10` statutory review. None blocks M0.
+
+### 7.5 Boundaries preserved
+
+Tally was not opened or operated; no REA observation was executed; no research evidence or company data was accessed or modified; the `STOP` sentinel remains intact; no automation was restarted; no deployment or Tally command was issued.

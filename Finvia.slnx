@@ -1,0 +1,32 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Finvia.Api/Finvia.Api.csproj" />
+    <Project Path="src/Finvia.Contracts/Finvia.Contracts.csproj" />
+    <Project Path="src/Finvia.Desktop/Finvia.Desktop.csproj" />
+    <Project Path="src/Finvia.Kernel/Finvia.Kernel.csproj" />
+    <Project Path="src/Finvia.Modules.Accounting/Finvia.Modules.Accounting.csproj" />
+    <Project Path="src/Finvia.Modules.Banking/Finvia.Modules.Banking.csproj" />
+    <Project Path="src/Finvia.Modules.DataManagement/Finvia.Modules.DataManagement.csproj" />
+    <Project Path="src/Finvia.Modules.Documents/Finvia.Modules.Documents.csproj" />
+    <Project Path="src/Finvia.Modules.Interop/Finvia.Modules.Interop.csproj" />
+    <Project Path="src/Finvia.Modules.Inventory/Finvia.Modules.Inventory.csproj" />
+    <Project Path="src/Finvia.Modules.Manufacturing/Finvia.Modules.Manufacturing.csproj" />
+    <Project Path="src/Finvia.Modules.Orders/Finvia.Modules.Orders.csproj" />
+    <Project Path="src/Finvia.Modules.Payroll/Finvia.Modules.Payroll.csproj" />
+    <Project Path="src/Finvia.Modules.Platform/Finvia.Modules.Platform.csproj" />
+    <Project Path="src/Finvia.Modules.Reporting/Finvia.Modules.Reporting.csproj" />
+    <Project Path="src/Finvia.Modules.Security/Finvia.Modules.Security.csproj" />
+    <Project Path="src/Finvia.Modules.Tax/Finvia.Modules.Tax.csproj" />
+    <Project Path="src/Finvia.Persistence/Finvia.Persistence.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Finvia.AcceptanceTests/Finvia.AcceptanceTests.csproj" />
+    <Project Path="tests/Finvia.ArchitectureTests/Finvia.ArchitectureTests.csproj" />
+    <Project Path="tests/Finvia.IntegrationTests/Finvia.IntegrationTests.csproj" />
+    <Project Path="tests/Finvia.UnitTests/Finvia.UnitTests.csproj" />
+  </Folder>
+  <Folder Name="/tests/Fixtures/">
+    <Project Path="tests/Fixtures/Finvia.Modules.FixtureAlpha/Finvia.Modules.FixtureAlpha.csproj" />
+    <Project Path="tests/Fixtures/Finvia.Modules.FixtureBeta/Finvia.Modules.FixtureBeta.csproj" />
+  </Folder>
+</Solution>
