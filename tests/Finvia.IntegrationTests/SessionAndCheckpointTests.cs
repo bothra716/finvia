@@ -245,4 +245,94 @@ public sealed class SessionAndCheckpointTests
         var verification = await trail.VerifyAsync();
         Assert.True(verification.IsValid);
     }
+
+    [Fact]
+    public async Task Verify_detects_tampered_audit_payload_even_when_stored_hashes_are_untouched()
+    {
+        await using var harness = await PlatformHarness.CreateAsync();
+        using var scope = harness.EnterCompanyScope();
+
+        var trail = harness.Get<AuditTrail>();
+        var bus = harness.Get<Finvia.Kernel.Commands.ICommandBus>();
+        await bus.SendAsync(new PingCommand(Ulid.New(), "original", new DateOnly(2026, 5, 1)), harness.OwnerContext);
+
+        var db = harness.Get<FinviaDbContext>();
+        await db.Database.ExecuteSqlRawAsync("DROP TRIGGER trg_plt_audit_event_no_update");
+        var tamperedPayload = "{\"tampered\":true}";
+        await db.Database.ExecuteSqlAsync(
+            $"UPDATE plt_audit_event SET field_delta_json = {tamperedPayload} WHERE seq = 1");
+
+        var verification = await trail.VerifyAsync();
+        Assert.False(verification.IsValid);
+        Assert.Equal(1, verification.FirstBrokenSeq);
+    }
+
+    [Fact]
+    public async Task Verify_accepts_sequence_zero_checkpoint_on_empty_chain()
+    {
+        await using var harness = await PlatformHarness.CreateAsync();
+        using var scope = harness.EnterCompanyScope();
+
+        var trail = harness.Get<AuditTrail>();
+        var checkpoint = await trail.CreateCheckpointAsync(harness.OwnerContext);
+        Assert.Equal(0, checkpoint.CheckpointSeq);
+
+        var verification = await trail.VerifyAsync();
+        Assert.True(verification.IsValid);
+        Assert.Equal(0, verification.Entries);
+        Assert.Null(verification.FirstBrokenSeq);
+
+        var db = harness.Get<FinviaDbContext>();
+        await db.Database.ExecuteSqlRawAsync("DROP TRIGGER trg_plt_audit_checkpoint_no_update");
+        await db.Database.ExecuteSqlRawAsync(
+            "UPDATE plt_audit_checkpoint SET chain_hash = 'forged' WHERE checkpoint_seq = 0");
+
+        var forged = await trail.VerifyAsync();
+        Assert.False(forged.IsValid);
+        Assert.Equal(0, forged.FirstBrokenSeq);
+    }
+
+    [Fact]
+    public async Task VerifyHistoricalCompatibility_accepts_pre_59baa5b_submicrosecond_entry_read_only_without_mutating_db()
+    {
+        await using var harness = await PlatformHarness.CreateAsync();
+        using var scope = harness.EnterCompanyScope();
+
+        var trail = harness.Get<AuditTrail>();
+        var bus = harness.Get<Finvia.Kernel.Commands.ICommandBus>();
+        await bus.SendAsync(new PingCommand(Ulid.New(), "legacy", new DateOnly(2026, 5, 1)), harness.OwnerContext);
+
+        var db = harness.Get<FinviaDbContext>();
+        var entry = await db.Set<AuditEvent>().SingleAsync();
+        var subMicroOccurredAt = entry.OccurredAt.AddTicks(7);
+        var legacyEntryHash = Finvia.Kernel.Integrity.Hashing.Sha256Hex(
+            entry.PrevHash,
+            entry.Seq.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            Finvia.Kernel.Integrity.Hashing.Canonical(subMicroOccurredAt),
+            entry.ActorUserId.Value,
+            entry.CommandId.Value,
+            entry.EntityType,
+            entry.EntityId,
+            entry.AfterHash);
+
+        await db.Database.ExecuteSqlRawAsync("DROP TRIGGER trg_plt_audit_event_no_update");
+        await db.Database.ExecuteSqlAsync(
+            $"UPDATE plt_audit_event SET entry_hash = {legacyEntryHash} WHERE seq = 1");
+        await db.Database.ExecuteSqlAsync(
+            $"UPDATE plt_audit_chain SET head_hash = {legacyEntryHash} WHERE company_id = {harness.CompanyId.Value}");
+
+        var strict = await trail.VerifyAsync();
+        Assert.False(strict.IsValid);
+        Assert.Equal(1, strict.FirstBrokenSeq);
+
+        var historical = await trail.VerifyHistoricalCompatibilityAsync();
+        Assert.True(historical.IsValid);
+        Assert.Equal(1, historical.Entries);
+        Assert.Null(historical.FirstBrokenSeq);
+        Assert.Equal(1, historical.LegacySubMicrosecondMatches);
+
+        // Read-only guarantee: the stored hash in the database must remain untouched.
+        var afterEntryHash = await db.Set<AuditEvent>().AsNoTracking().Select(e => e.EntryHash).SingleAsync();
+        Assert.Equal(legacyEntryHash, afterEntryHash);
+    }
 }

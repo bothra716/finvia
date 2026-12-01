@@ -16,6 +16,23 @@ namespace Finvia.Modules.Platform.Infrastructure;
 public sealed record AuditVerificationResult(bool IsValid, long Entries, long? FirstBrokenSeq);
 
 /// <summary>
+/// The result of a read-only audit chain verification that also checks pre-59baa5b PostgreSQL
+/// sub-microsecond timestamp compatibility without modifying any persisted record.
+/// </summary>
+/// <param name="IsValid">Whether every link, payload hash, checkpoint and head agree.</param>
+/// <param name="Entries">How many entries were walked.</param>
+/// <param name="FirstBrokenSeq">The first position that failed, when the chain is broken.</param>
+/// <param name="LegacySubMicrosecondMatches">
+/// Count of entries whose <c>EntryHash</c> matched a <c>+1..+9</c> tick (<c>100 ns</c>) offset of the
+/// microsecond-truncated PostgreSQL <c>timestamptz</c> value.
+/// </param>
+public sealed record HistoricalAuditVerificationResult(
+    bool IsValid,
+    long Entries,
+    long? FirstBrokenSeq,
+    int LegacySubMicrosecondMatches);
+
+/// <summary>
 /// Writes and verifies the per-company audit chain (<c>06</c> §5.4).
 /// </summary>
 /// <remarks>
@@ -74,7 +91,7 @@ public sealed class AuditTrail
         // PostgreSQL timestamptz stores microsecond precision (10 ticks = 1 us); truncating here keeps
         // EntryHash identical before and after a database round-trip.
         var occurredAt = TruncateToMicroseconds(_clock.UtcNow);
-        var afterHash = Hashing.Sha256Hex(string.Concat(entityType, "|", entityId, "|", operation, "|", fieldDeltaJson));
+        var afterHash = ComputeAfterHash(entityType, entityId, operation, fieldDeltaJson);
 
         var entry = new AuditEvent
         {
@@ -141,6 +158,27 @@ public sealed class AuditTrail
     /// <returns>The verification result.</returns>
     public async Task<AuditVerificationResult> VerifyAsync(CancellationToken cancellationToken = default)
     {
+        var result = await VerifyCoreAsync(allowPre59baa5bSubMicrosecondFallback: false, cancellationToken)
+            .ConfigureAwait(false);
+
+        return new AuditVerificationResult(result.IsValid, result.Entries, result.FirstBrokenSeq);
+    }
+
+    /// <summary>
+    /// Read-only verification procedure that also tolerates pre-59baa5b PostgreSQL entries whose
+    /// <c>EntryHash</c> was computed before <c>timestamptz</c> microsecond truncation (<c>+1..+9</c>
+    /// ticks). Never rewrites historical hashes, deletes audit records, or resets chains.
+    /// </summary>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The verification result including the count of legacy sub-microsecond matches.</returns>
+    public Task<HistoricalAuditVerificationResult> VerifyHistoricalCompatibilityAsync(
+        CancellationToken cancellationToken = default) =>
+        VerifyCoreAsync(allowPre59baa5bSubMicrosecondFallback: true, cancellationToken);
+
+    private async Task<HistoricalAuditVerificationResult> VerifyCoreAsync(
+        bool allowPre59baa5bSubMicrosecondFallback,
+        CancellationToken cancellationToken)
+    {
         var entries = await _db
             .Set<AuditEvent>()
             .AsNoTracking()
@@ -158,12 +196,24 @@ public sealed class AuditTrail
 
         var previous = Hashing.GenesisHash;
         long expected = 1;
+        var legacyMatches = 0;
 
         foreach (var entry in entries)
         {
             if (entry.Seq != expected)
             {
-                return new AuditVerificationResult(false, entries.Count, entry.Seq);
+                return new HistoricalAuditVerificationResult(false, entries.Count, entry.Seq, legacyMatches);
+            }
+
+            var expectedAfterHash = ComputeAfterHash(
+                entry.EntityType,
+                entry.EntityId,
+                entry.Operation,
+                entry.FieldDeltaJson);
+
+            if (!HashesEqual(expectedAfterHash, entry.AfterHash) || !HashesEqual(previous, entry.PrevHash))
+            {
+                return new HistoricalAuditVerificationResult(false, entries.Count, entry.Seq, legacyMatches);
             }
 
             var recomputed = ComputeEntryHash(
@@ -174,11 +224,17 @@ public sealed class AuditTrail
                 entry.CommandId,
                 entry.EntityType,
                 entry.EntityId,
-                entry.AfterHash);
+                expectedAfterHash);
 
-            if (!HashesEqual(recomputed, entry.EntryHash) || !HashesEqual(previous, entry.PrevHash))
+            if (!HashesEqual(recomputed, entry.EntryHash))
             {
-                return new AuditVerificationResult(false, entries.Count, entry.Seq);
+                if (!allowPre59baa5bSubMicrosecondFallback
+                    || !TryMatchPre59baa5bSubMicrosecond(entry, previous, expectedAfterHash))
+                {
+                    return new HistoricalAuditVerificationResult(false, entries.Count, entry.Seq, legacyMatches);
+                }
+
+                legacyMatches++;
             }
 
             previous = entry.EntryHash;
@@ -191,23 +247,73 @@ public sealed class AuditTrail
 
         foreach (var checkpoint in checkpoints)
         {
+            if (checkpoint.CheckpointSeq == 0)
+            {
+                if (checkpoint.EntryCount != 0 || !HashesEqual(Hashing.GenesisHash, checkpoint.ChainHash))
+                {
+                    return new HistoricalAuditVerificationResult(false, entries.Count, 0, legacyMatches);
+                }
+
+                continue;
+            }
+
             if (!byPosition.TryGetValue(checkpoint.CheckpointSeq, out var atPosition)
+                || checkpoint.EntryCount != checkpoint.CheckpointSeq
                 || !HashesEqual(atPosition.EntryHash, checkpoint.ChainHash))
             {
-                return new AuditVerificationResult(false, entries.Count, checkpoint.CheckpointSeq);
+                return new HistoricalAuditVerificationResult(false, entries.Count, checkpoint.CheckpointSeq, legacyMatches);
             }
         }
 
         if (head is null)
         {
             return entries.Count == 0
-                ? new AuditVerificationResult(true, 0, null)
-                : new AuditVerificationResult(false, entries.Count, 1);
+                ? new HistoricalAuditVerificationResult(true, 0, null, legacyMatches)
+                : new HistoricalAuditVerificationResult(false, entries.Count, 1, legacyMatches);
         }
 
         var headAgrees = head.HeadSeq == expected - 1 && HashesEqual(head.HeadHash, previous);
-        return new AuditVerificationResult(headAgrees, entries.Count, headAgrees ? null : expected - 1);
+        return new HistoricalAuditVerificationResult(headAgrees, entries.Count, headAgrees ? null : expected - 1, legacyMatches);
     }
+
+    private static bool TryMatchPre59baa5bSubMicrosecond(
+        AuditEvent entry,
+        string previous,
+        string expectedAfterHash)
+    {
+        var utc = entry.OccurredAt.ToUniversalTime();
+        if (utc.Ticks % TimeSpan.TicksPerMicrosecond != 0)
+        {
+            return false;
+        }
+
+        for (var ticks = 1; ticks < TimeSpan.TicksPerMicrosecond; ticks++)
+        {
+            var candidate = ComputeEntryHash(
+                previous,
+                entry.Seq,
+                utc.AddTicks(ticks),
+                entry.ActorUserId,
+                entry.CommandId,
+                entry.EntityType,
+                entry.EntityId,
+                expectedAfterHash);
+
+            if (HashesEqual(candidate, entry.EntryHash))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string ComputeAfterHash(
+        string entityType,
+        string entityId,
+        string operation,
+        string fieldDeltaJson) =>
+        Hashing.Sha256Hex(string.Concat(entityType, "|", entityId, "|", operation, "|", fieldDeltaJson));
 
     private static DateTimeOffset TruncateToMicroseconds(DateTimeOffset instant)
     {

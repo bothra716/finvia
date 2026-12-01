@@ -129,7 +129,7 @@ public sealed class CommandBus : ICommandBus
             throw;
         }
 
-        var replay = await TryReplayAsync<TResult>(command.CommandId, cancellationToken).ConfigureAwait(false);
+        var replay = await TryReplayAsync(command, context, cancellationToken).ConfigureAwait(false);
         if (replay is not null)
         {
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -217,11 +217,18 @@ public sealed class CommandBus : ICommandBus
         }
     }
 
-    private async Task<CommandOutcome<TResult>?> TryReplayAsync<TResult>(Ulid commandId, CancellationToken cancellationToken)
+    private async Task<CommandOutcome<TResult>?> TryReplayAsync<TResult>(
+        ICommand<TResult> command,
+        CommandContext context,
+        CancellationToken cancellationToken)
     {
+        var commandType = command.GetType().Name;
         var existing = await _db
             .Set<CommandIdempotency>()
-            .SingleOrDefaultAsync(record => record.CommandId == commandId, cancellationToken)
+            .AsNoTracking()
+            .SingleOrDefaultAsync(
+                record => record.CompanyId == context.CompanyId && record.CommandId == command.CommandId,
+                cancellationToken)
             .ConfigureAwait(false);
 
         if (existing is null)
@@ -229,11 +236,21 @@ public sealed class CommandBus : ICommandBus
             return null;
         }
 
+        if (existing.CompanyId != context.CompanyId
+            || !string.Equals(existing.CommandType, commandType, StringComparison.Ordinal)
+            || existing.ActorUserId != context.ActorUserId
+            || existing.CommandId != command.CommandId)
+        {
+            throw new FinviaDomainException(
+                FinviaErrorCodes.IdempotencyConflict,
+                $"{command.CommandId} is already bound to another command, actor or company.");
+        }
+
         if (existing.Status != "completed" || existing.ResultJson is null)
         {
             throw new FinviaDomainException(
                 FinviaErrorCodes.IdempotencyConflict,
-                $"{commandId} is recorded but has not completed; retry after it settles.");
+                $"{command.CommandId} is recorded but has not completed; retry after it settles.");
         }
 
         var replayed = JsonSerializer.Deserialize<TResult>(existing.ResultJson, Json);

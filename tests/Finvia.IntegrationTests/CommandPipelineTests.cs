@@ -173,4 +173,49 @@ public sealed class CommandPipelineTests
         Assert.NotNull(stored.ProcessedAt);
         Assert.Equal(1, stored.Attempts);
     }
+
+    [Fact]
+    public async Task Idempotency_replay_rejects_different_actor_and_different_command_type()
+    {
+        await using var harness = await PlatformHarness.CreateAsync();
+        using var scope = harness.EnterCompanyScope();
+
+        var db = harness.Get<FinviaDbContext>();
+        var bus = new CommandBus(
+            db,
+            harness.Get<IEnumerable<ICommandHandler>>().Append(new AlternateCommandHandler()),
+            harness.Get<Finvia.Contracts.Security.IAuthorizationPolicy>(),
+            harness.Get<Finvia.Persistence.Tenancy.CompanyScope>(),
+            harness.Get<AuditTrail>(),
+            harness.Get<OutboxWriter>(),
+            harness.Get<Finvia.Kernel.Time.IClock>());
+
+        var commandId = Ulid.New();
+        var first = await bus.SendAsync(new PingCommand(commandId, "hello", new DateOnly(2026, 5, 1)), harness.OwnerContext);
+        Assert.False(first.Replayed);
+
+        // Different actor with the same commandId must be refused.
+        var otherActor = new CommandContext(harness.CompanyId, Ulid.New(), harness.OwnerContext.Permissions);
+        var actorConflict = await Assert.ThrowsAsync<FinviaDomainException>(
+            () => bus.SendAsync(new PingCommand(commandId, "hello", new DateOnly(2026, 5, 1)), otherActor));
+        Assert.Equal(FinviaErrorCodes.IdempotencyConflict, actorConflict.Code);
+
+        // Different command type with the same commandId and same actor must be refused.
+        var typeConflict = await Assert.ThrowsAsync<FinviaDomainException>(
+            () => bus.SendAsync(new AlternateCommand(commandId), harness.OwnerContext));
+        Assert.Equal(FinviaErrorCodes.IdempotencyConflict, typeConflict.Code);
+    }
+
+    private sealed record AlternateCommand(Ulid CommandId) : ICommand<string>
+    {
+        public string Permission => Finvia.Kernel.Security.Permissions.PlatformPing;
+    }
+
+    private sealed class AlternateCommandHandler : ICommandHandler
+    {
+        public Type CommandType => typeof(AlternateCommand);
+
+        public Task<object?> HandleAsync(object command, CommandContext context, CancellationToken cancellationToken) =>
+            Task.FromResult<object?>("alt");
+    }
 }
