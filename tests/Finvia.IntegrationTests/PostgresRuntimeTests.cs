@@ -79,13 +79,21 @@ public sealed class PostgresRuntimeTests
         var db = owner.Db;
 
         var pending = await db.Database.GetPendingMigrationsAsync();
+        var defined = db.Database.GetMigrations().ToList();
         var applied = (await db.Database.GetAppliedMigrationsAsync()).ToList();
 
+        var expected = new[]
+        {
+            "20261130122056_InitialCreate",
+            "20261130130343_AddAuditCheckpoint",
+            "20261130134050_AddStatutoryParameterRangeChecks",
+            "20261201131502_AddSessionFamilyId",
+            "20261201134444_AddCommandIdempotencyRequestHash",
+        };
+
         Assert.Empty(pending);
-        Assert.Equal(3, applied.Count);
-        Assert.Contains(applied, name => name.EndsWith("_InitialCreate", StringComparison.Ordinal));
-        Assert.Contains(applied, name => name.EndsWith("_AddAuditCheckpoint", StringComparison.Ordinal));
-        Assert.Contains(applied, name => name.EndsWith("_AddStatutoryParameterRangeChecks", StringComparison.Ordinal));
+        Assert.Equal(expected, defined);
+        Assert.Equal(defined, applied);
         Assert.False(db.Database.HasPendingModelChanges());
     }
 
@@ -675,15 +683,26 @@ public sealed class PostgresRuntimeTests
             Assert.Equal(harness.OwnerId, userId);
             Assert.NotEqual(started.RefreshToken, renewed.RefreshToken);
 
-            var replay = await Assert.ThrowsAsync<FinviaDomainException>(
-                () => sessions.RefreshAsync(started.RefreshToken));
-            Assert.Equal(FinviaErrorCodes.SessionInvalid, replay.Code);
-
+            // Explicit revocation of a live rotated session succeeds once and refuses further refresh.
             Assert.True(await sessions.RevokeAsync(renewed.RefreshToken));
+            Assert.False(await sessions.RevokeAsync(renewed.RefreshToken));
 
             var revoked = await Assert.ThrowsAsync<FinviaDomainException>(
                 () => sessions.RefreshAsync(renewed.RefreshToken));
             Assert.Equal(FinviaErrorCodes.SessionInvalid, revoked.Code);
+
+            // Replaying a rotated token revokes the entire token family (including its live descendant).
+            var familyStart = await sessions.StartAsync(harness.OwnerId);
+            var (familyRenewed, _) = await sessions.RefreshAsync(familyStart.RefreshToken);
+
+            var replay = await Assert.ThrowsAsync<FinviaDomainException>(
+                () => sessions.RefreshAsync(familyStart.RefreshToken));
+            Assert.Equal(FinviaErrorCodes.SessionInvalid, replay.Code);
+
+            Assert.False(await sessions.RevokeAsync(familyRenewed.RefreshToken));
+            var familyRevoked = await Assert.ThrowsAsync<FinviaDomainException>(
+                () => sessions.RefreshAsync(familyRenewed.RefreshToken));
+            Assert.Equal(FinviaErrorCodes.SessionInvalid, familyRevoked.Code);
         });
     }
 
