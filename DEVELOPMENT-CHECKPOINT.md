@@ -159,6 +159,34 @@ the sequence grant and follow the table's owner on `ALTER TABLE … OWNER TO`. E
 LEVEL SECURITY` with one policy, so the owner is not exempt either — which is why the tamper tests run on
 the owner connection and behave the same as before.
 
+### Before provisioning: the restore point
+
+The script changes ownership and privileges, not rows, but a privileged change deserves a way back.
+
+```powershell
+New-Item -ItemType Directory -Path artifacts\backup -Force | Out-Null
+$stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+& "C:\Program Files\PostgreSQL\18\bin\pg_dump.exe" -h 127.0.0.1 -p 5432 -U postgres `
+  -Fc --no-owner --no-acl -d finvia_test -f "artifacts\backup\finvia_test-$stamp.dump"
+```
+
+`-Fc` is restorable selectively; `--no-owner --no-acl` keeps the dump free of the roles it is about to
+change, so it restores into any database without dragging `finvia_owner` along. `artifacts/` is already
+git-ignored.
+
+Verify the dump before trusting it, into a **new** database rather than over the live one:
+
+```powershell
+& "...\createdb.exe" -h 127.0.0.1 -U postgres finvia_restore_check
+& "...\pg_restore.exe" -h 127.0.0.1 -U postgres --no-owner --no-acl -d finvia_restore_check "artifacts\backup\finvia_test-$stamp.dump"
+& "...\psql.exe" -h 127.0.0.1 -U postgres -d finvia_restore_check -c "SELECT count(*) FROM plt_audit_event;"
+& "...\dropdb.exe" -h 127.0.0.1 -U postgres finvia_restore_check
+```
+
+If a restore is ever needed into `finvia_test` itself, restore as an administrator and then re-run
+`scripts/provision-postgres-roles.sql`, because `--no-acl` means the dump carries no runtime grants. The
+script refuses while the two roles exist, so run `scripts/revert-postgres-roles.sql` first.
+
 ### If a new role cannot authenticate
 
 In order, stopping at the first that explains the failure:
