@@ -5,11 +5,9 @@ using Finvia.Kernel.Commands;
 using Finvia.Kernel.Errors;
 using Finvia.Kernel.Integrity;
 using Finvia.Kernel.Primitives;
-using Finvia.Kernel.Security;
 using Finvia.Modules.Platform.Infrastructure;
 using Finvia.Modules.Security.Identity;
 using Finvia.Persistence;
-using Finvia.Persistence.Tenancy;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
@@ -74,7 +72,12 @@ public sealed class PostgresRuntimeTests
     {
         await using var harness = await CreateAsync();
 
-        var db = harness.Get<FinviaDbContext>();
+        // Migration state is a migration-role concern. The runtime role holds no grant on
+        // __EFMigrationsHistory — deliberately, so it cannot read or rewrite the applied set — and this
+        // assertion therefore runs on the owner connection in both postures.
+        await using var owner = harness.CreateMigrationOwnerSession();
+        var db = owner.Db;
+
         var pending = await db.Database.GetPendingMigrationsAsync();
         var applied = (await db.Database.GetAppliedMigrationsAsync()).ToList();
 
@@ -495,7 +498,13 @@ public sealed class PostgresRuntimeTests
                 harness.OwnerContext);
         }
 
-        var db = harness.Get<FinviaDbContext>();
+        // Repairing a trigger and the blocked writes both need table ownership, so this runs on the
+        // migration-owner connection. The runtime role cannot even attempt the repair, which is asserted
+        // separately in PostgresRoleSeparationTests.
+        await using var owner = harness.CreateMigrationOwnerSession();
+        var db = owner.Db;
+
+        using var ownerScope = owner.EnterCompanyScope(harness.CompanyId);
 
         // The triggers are part of the migrated schema. The checkpoint tamper test drops one of them to
         // model a privileged attacker and restores it in finally, but a run interrupted between those two
@@ -600,37 +609,55 @@ public sealed class PostgresRuntimeTests
         Assert.NotNull(checkpoint);
         Assert.Equal(2, checkpoint!.CheckpointSeq);
 
-        var db = harness.Get<FinviaDbContext>();
-
         AuditVerificationResult? intact = null;
         await harness.InCompanyAsync(harness.CompanyId, async () =>
             intact = await harness.Get<AuditTrail>().VerifyAsync());
 
         Assert.True(intact!.IsValid);
 
+        // The tamper runs on the migration-owner connection, because that is the only role that could
+        // attempt it: dropping a trigger requires table ownership, which the runtime role does not have.
+        // Running it as the runtime role would prove nothing about the guard and everything about the
+        // grant, and the grant is asserted separately in PostgresRoleSeparationTests.
+        await using var owner = harness.CreateMigrationOwnerSession();
+
         // Audit protection must hold before the tamper, and still hold afterwards.
-        await AssertAuditGuardsAsync(db);
+        await AssertAuditGuardsAsync(owner.Db);
 
         AuditVerificationResult? broken = null;
 
-        // This models a privileged attacker, not the application: dropping the trigger requires table
-        // ownership. DDL is transactional in PostgreSQL, so the whole tamper runs inside a transaction
-        // that is rolled back. The trigger is therefore never actually removed: an assertion failure, a
-        // cancelled run, a process kill or a power loss cannot leave the audit table unprotected, which a
-        // finally block alone could not guarantee.
-        await InRolledBackCompanyAsync(harness, async () =>
+        // This models a privileged attacker, not the application. DDL is transactional in PostgreSQL, so
+        // the whole tamper runs inside a transaction that is rolled back. The trigger is therefore never
+        // actually removed: an assertion failure, a cancelled run, a process kill or a power loss cannot
+        // leave the audit table unprotected, which a finally block alone could not guarantee.
+        using (owner.EnterCompanyScope(harness.CompanyId))
         {
-            await ExecuteRawAsync(db, "DROP TRIGGER trg_plt_audit_event_no_delete ON plt_audit_event");
-            await ExecuteRawAsync(db, "DELETE FROM plt_audit_event WHERE seq = 2");
-            await ExecuteRawAsync(db, "UPDATE plt_audit_chain SET head_seq = 1");
+            var ownerDb = owner.Db;
+            await ownerDb.Database.OpenConnectionAsync();
 
-            broken = await harness.Get<AuditTrail>().VerifyAsync();
-        });
+            try
+            {
+                await using var transaction = await ownerDb.Database.BeginTransactionAsync();
+                await SetScopeAsync(ownerDb, harness.CompanyId);
+
+                await ExecuteRawAsync(ownerDb, "DROP TRIGGER trg_plt_audit_event_no_delete ON plt_audit_event");
+                await ExecuteRawAsync(ownerDb, "DELETE FROM plt_audit_event WHERE seq = 2");
+                await ExecuteRawAsync(ownerDb, "UPDATE plt_audit_chain SET head_seq = 1");
+
+                broken = await owner.Get<AuditTrail>().VerifyAsync();
+
+                await transaction.RollbackAsync();
+            }
+            finally
+            {
+                await ownerDb.Database.CloseConnectionAsync();
+            }
+        }
 
         Assert.False(broken!.IsValid);
         Assert.Equal(checkpoint.CheckpointSeq, broken.FirstBrokenSeq);
 
-        await AssertAuditGuardsAsync(db);
+        await AssertAuditGuardsAsync(owner.Db);
     }
 
     [SkippableFact]
@@ -878,35 +905,6 @@ public sealed class PostgresRuntimeTests
             await command.ExecuteNonQueryAsync();
 
             await transaction.CommitAsync();
-        }
-        finally
-        {
-            await db.Database.CloseConnectionAsync();
-        }
-    }
-
-    /// <summary>Runs work as one company inside a transaction that is always rolled back.</summary>
-    /// <remarks>
-    /// Both scopes are set: the ambient <see cref="CompanyScope"/> that the query filters read, and the
-    /// transaction-local <c>app.company_id</c> that the row policies read. Setting only the second leaves
-    /// every query filter refusing to run.
-    /// </remarks>
-    /// <param name="harness">The harness, for the company and the scope accessor.</param>
-    /// <param name="action">The work, which must not depend on committing.</param>
-    /// <returns>A task that completes when the transaction has been rolled back.</returns>
-    private static async Task InRolledBackCompanyAsync(PlatformHarness harness, Func<Task> action)
-    {
-        var db = harness.Get<FinviaDbContext>();
-        using var scope = harness.Get<CompanyScope>().Enter(harness.CompanyId);
-
-        await db.Database.OpenConnectionAsync();
-
-        try
-        {
-            await using var transaction = await db.Database.BeginTransactionAsync();
-            await SetScopeAsync(db, harness.CompanyId);
-            await action();
-            await transaction.RollbackAsync();
         }
         finally
         {

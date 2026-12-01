@@ -91,7 +91,7 @@ jobs:
   # here against a real PostgreSQL: the suite self-skips without FINVIA_POSTGRES, and this job is what
   # stops that skip from being the only outcome.
   postgres-conformance:
-    name: postgresql conformance
+    name: postgresql conformance (single role, then separated roles)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -107,8 +107,6 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 10
-    env:
-      FINVIA_POSTGRES: "Host=127.0.0.1;Port=5432;Database=finvia_test;Username=finvia_test;Password=finvia_test"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -121,7 +119,7 @@ jobs:
       # The runtime tests assert that the connected role cannot bypass row-level security, so the job
       # must not test as the image's superuser. This mirrors the local posture: a login role that owns
       # the schema and is therefore subject to FORCE ROW LEVEL SECURITY, with no elevated privilege.
-      - name: Create the restricted runtime role
+      - name: Create the pre-separation role
         env:
           PGPASSWORD: finvia
         run: |
@@ -136,10 +134,44 @@ jobs:
       - name: Build
         run: dotnet build tests/Finvia.IntegrationTests --no-restore --configuration Release
 
-      - name: PostgreSQL conformance
+      # The suite first runs in the posture it has always been verified in: one role that owns the schema.
+      # This is also what creates the schema, so the provisioning script starts from a real installation
+      # rather than an empty database it would correctly refuse.
+      - name: PostgreSQL (single role)
+        env:
+          FINVIA_POSTGRES: "Host=127.0.0.1;Port=5432;Database=finvia_test;Username=finvia_test;Password=finvia_test"
         run: >
           dotnet test tests/Finvia.IntegrationTests --no-build --configuration Release
-          --filter "FullyQualifiedName~PostgresConformanceTests"
+          --filter "FullyQualifiedName~Postgres"
+
+      # The same script the owner runs locally, run here in a throwaway container: one transaction, with
+      # every guarantee asserted rather than printed. If it stops working, CI stops here.
+      - name: Separate the owner from the runtime role
+        env:
+          PGPASSWORD: finvia
+        run: >
+          psql -h 127.0.0.1 -U finvia -d finvia_test -v ON_ERROR_STOP=1
+          -f scripts/provision-postgres-roles.sql
+
+      # CI only. The container is throwaway and these passwords guard nothing; locally the two passwords
+      # are set with psql \password, because a workflow cannot type into a prompt and a password on a
+      # command line is exactly what the local procedure forbids.
+      - name: Set the two role passwords
+        env:
+          PGPASSWORD: finvia
+        run: |
+          psql -h 127.0.0.1 -U finvia -d finvia_test -v ON_ERROR_STOP=1 -c \
+            "ALTER ROLE finvia_owner PASSWORD 'finvia_owner';"
+          psql -h 127.0.0.1 -U finvia -d finvia_test -v ON_ERROR_STOP=1 -c \
+            "ALTER ROLE finvia_app PASSWORD 'finvia_app';"
+
+      - name: PostgreSQL (separated roles)
+        env:
+          FINVIA_POSTGRES: "Host=127.0.0.1;Port=5432;Database=finvia_test;Username=finvia_app;Password=finvia_app"
+          FINVIA_POSTGRES_OWNER: "Host=127.0.0.1;Port=5432;Database=finvia_test;Username=finvia_owner;Password=finvia_owner"
+        run: >
+          dotnet test tests/Finvia.IntegrationTests --no-build --configuration Release
+          --filter "FullyQualifiedName~Postgres"
 
   web:
     name: typecheck · build

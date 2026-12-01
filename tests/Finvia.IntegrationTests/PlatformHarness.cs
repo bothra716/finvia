@@ -26,20 +26,41 @@ public sealed class PlatformHarness : IAsyncDisposable
 {
     private readonly string? _databasePath;
     private readonly PersistenceProvider _provider;
+    private readonly string _runtimeConnectionString;
+    private readonly string? _migrationOwnerConnectionString;
     private readonly ServiceProvider _root;
     private readonly IServiceScope _scope;
 
     private PlatformHarness(
         string? databasePath,
         PersistenceProvider provider,
+        string runtimeConnectionString,
+        string? migrationOwnerConnectionString,
         ServiceProvider root,
         IServiceScope scope)
     {
         _databasePath = databasePath;
         _provider = provider;
+        _runtimeConnectionString = runtimeConnectionString;
+        _migrationOwnerConnectionString = migrationOwnerConnectionString;
         _root = root;
         _scope = scope;
     }
+
+    /// <summary>Gets the connection string the application runs on.</summary>
+    public string RuntimeConnectionString => _runtimeConnectionString;
+
+    /// <summary>Gets the connection string the migration owner runs on, when roles are separated.</summary>
+    public string? MigrationOwnerConnectionString => _migrationOwnerConnectionString;
+
+    /// <summary>
+    /// Gets a value indicating whether the schema owner and the runtime role are different roles.
+    /// </summary>
+    /// <remarks>
+    /// Only the separated posture can prove anything about privilege boundaries: when one role does both
+    /// jobs there is no boundary to test.
+    /// </remarks>
+    public bool HasSeparatedRoles => _migrationOwnerConnectionString is not null;
 
     /// <summary>Gets the company the harness acts for.</summary>
     public Ulid CompanyId { get; private set; }
@@ -85,22 +106,30 @@ public sealed class PlatformHarness : IAsyncDisposable
         services.AddPlatformModule();
         services.AddSecurityModule();
 
+        var migrationConnectionString = MigrationConnectionString(provider, effectiveConnectionString);
+        var separated = !string.Equals(migrationConnectionString, effectiveConnectionString, StringComparison.Ordinal);
+
         var root = services.BuildServiceProvider();
         var scope = root.CreateScope();
-        var harness = new PlatformHarness(databasePath, provider, root, scope);
+        var harness = new PlatformHarness(
+            databasePath,
+            provider,
+            effectiveConnectionString,
+            separated ? migrationConnectionString : null,
+            root,
+            scope);
 
         var db = harness.Get<FinviaDbContext>();
-        var migrationConnectionString = MigrationConnectionString(provider, effectiveConnectionString);
 
-        if (string.Equals(migrationConnectionString, effectiveConnectionString, StringComparison.Ordinal))
-        {
-            await db.Database.MigrateAsync(cancellationToken);
-        }
-        else
+        if (harness.HasSeparatedRoles)
         {
             // Schema changes belong to the migration role; everything after this point runs as the
             // runtime role, which owns nothing (08 §2.3 layer 5).
             await MigrateWithRoleAsync(provider, migrationConnectionString, cancellationToken);
+        }
+        else
+        {
+            await db.Database.MigrateAsync(cancellationToken);
         }
 
         harness.OwnerId = Ulid.New();
@@ -247,6 +276,27 @@ public sealed class PlatformHarness : IAsyncDisposable
         await db.Database.MigrateAsync(cancellationToken);
     }
 
+    /// <summary>Opens a session on the migration-owner connection.</summary>
+    /// <remarks>
+    /// Used only by tests that model a privileged attacker: dropping a trigger or disabling a policy
+    /// requires object ownership, which the runtime role does not have by design. In the single-role
+    /// posture this is the runtime connection, so the same test runs either way.
+    /// </remarks>
+    /// <returns>The session, which must be disposed.</returns>
+    public MigrationOwnerSession CreateMigrationOwnerSession()
+    {
+        var connectionString = _migrationOwnerConnectionString ?? _runtimeConnectionString;
+
+        var services = new ServiceCollection();
+        services.AddLogging(builder => builder.SetMinimumLevel(LogLevel.Warning));
+        services.AddFinviaPersistence(_provider, connectionString);
+        services.AddPlatformModule();
+        services.AddSecurityModule();
+
+        var root = services.BuildServiceProvider();
+        return new MigrationOwnerSession(root, root.CreateScope());
+    }
+
     /// <summary>
     /// Runs work as one company, inside the transaction that carries the company context.
     /// </summary>
@@ -287,5 +337,39 @@ public sealed class PlatformHarness : IAsyncDisposable
 
         await action();
         await transaction.CommitAsync(cancellationToken);
+    }
+}
+
+/// <summary>A session on the migration-owner connection, used by privileged-attacker tests.</summary>
+public sealed class MigrationOwnerSession : IAsyncDisposable
+{
+    private readonly ServiceProvider _root;
+    private readonly IServiceScope _scope;
+
+    internal MigrationOwnerSession(ServiceProvider root, IServiceScope scope)
+    {
+        _root = root;
+        _scope = scope;
+    }
+
+    /// <summary>Gets the context, which runs as the migration owner.</summary>
+    public FinviaDbContext Db => _scope.ServiceProvider.GetRequiredService<FinviaDbContext>();
+
+    /// <summary>Resolves a service from the owner scope.</summary>
+    /// <typeparam name="T">The service type.</typeparam>
+    /// <returns>The service.</returns>
+    public T Get<T>()
+        where T : notnull => _scope.ServiceProvider.GetRequiredService<T>();
+
+    /// <summary>Enters the company's scope until the handle is disposed.</summary>
+    /// <param name="companyId">The company to act as.</param>
+    /// <returns>The scope handle.</returns>
+    public IDisposable EnterCompanyScope(Ulid companyId) => Get<CompanyScope>().Enter(companyId);
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        _scope.Dispose();
+        await _root.DisposeAsync();
     }
 }

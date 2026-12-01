@@ -14,6 +14,7 @@ unexecuted, and exactly how to resume.
 | `566727b` | M1 — checkpoint and resume steps | Complete |
 | `1b66ec3` | M1 finalisation — licence gate, financial range checks, skipped-not-passed, `03` amendments, PostgreSQL provisioning | Complete |
 | `cf6b3c1` | M1 — PostgreSQL runtime conformance verified; `SET LOCAL` parameterisation, replay ordering and denial-audit commit fixed | Complete |
+| _this commit_ | M1 — role separation: privileged tests on the owner connection, nine separation tests, dual-role CI, prepared revert | Complete, provisioning **not executed** |
 
 No remote is configured; nothing has been pushed.
 
@@ -36,10 +37,10 @@ the PostgreSQL tests report as skipped rather than passing):
 | `dotnet format --verify-no-changes` | clean |
 | `dotnet restore --locked-mode` (CI=true) | succeeded |
 | `dotnet build -c Release` | succeeded, **0 warnings, 0 errors** |
-| `dotnet test -c Release` | **119 passed, 0 failed, 20 skipped** |
+| `dotnet test -c Release` | **119 passed, 0 failed, 29 skipped** |
 | · Finvia.UnitTests | 41 passed |
 | · Finvia.ArchitectureTests | 30 passed (includes the licence gate) |
-| · Finvia.IntegrationTests | 39 passed, **20 skipped** (the PostgreSQL tests) |
+| · Finvia.IntegrationTests | 39 passed, **29 skipped** (20 PostgreSQL, 9 role separation) |
 | · Finvia.AcceptanceTests | 9 passed |
 | Migration drift, SQLite and PostgreSQL | no pending changes |
 | SQLite `database update` on a scratch file | `InitialCreate`, `AddAuditCheckpoint`, `AddStatutoryParameterRangeChecks` applied |
@@ -93,7 +94,7 @@ any transaction, so on PostgreSQL it was lost.
 | Authentication | `pg_hba.conf` requires **scram-sha-256** on every local and host line, so a password is required; no password is stored in the repository and none was guessed or reset |
 | Current role | `finvia_test` — non-superuser, owns schema `public` in database `finvia_test` |
 
-### Role separation — written, reviewed, **not executed**
+### Role separation — tests written, provisioning **not executed**
 
 `08-ARCHITECTURE-DECISIONS-ADDENDUM` §2.3 requires the schema owner and the application runtime role to
 be different. `scripts/provision-postgres-roles.sql` implements that and has **not been run**: it is
@@ -121,17 +122,70 @@ from `finvia_test`.
 
 **After it runs, `finvia_test` can no longer connect**, so the suite must be run with `-SeparatedRoles`
 from then on: `finvia_owner` applies migrations through `FINVIA_POSTGRES_OWNER` and `finvia_app` runs
-everything else. That wiring exists in `PlatformHarness` and in the runner and is exercised by nothing
-yet.
+everything else.
+
+### What the separation is meant to prove, and where it is asserted
+
+The two tests that need table ownership — the checkpoint-truncation tamper and the trigger repair in the
+append-only test — now run on the migration-owner connection (`CreateMigrationOwnerSession`). They model
+a privileged attacker, so running them as the runtime role would prove nothing about the guard and
+everything about the grant. The migration-state assertion moved there too: the runtime role holds no
+grant on `__EFMigrationsHistory`, so it cannot read the applied set.
+
+`PostgresRoleSeparationTests` adds nine tests, skipped unless `FINVIA_POSTGRES_OWNER` is set:
+
+| Test | Proves |
+|:--|:--|
+| `The_runtime_role_owns_nothing_in_schema_public` | no table, function or schema in `public` is owned by the runtime role |
+| `The_runtime_role_cannot_create_alter_or_drop_tables` | `CREATE`, `ALTER`, `DROP`, `TRUNCATE` all refused with 42501 |
+| `The_runtime_role_cannot_disable_row_level_security` | `DISABLE` and `NO FORCE ROW LEVEL SECURITY` refused |
+| `The_runtime_role_cannot_change_a_row_policy` | `CREATE`, `DROP` and `ALTER POLICY` refused; the policy name is read from the catalogue, so renaming one cannot cause a silent pass |
+| `The_runtime_role_cannot_assume_the_migration_owner` | no membership row, and `SET ROLE` refused |
+| `The_runtime_role_cannot_write_migration_history` | `INSERT` and `DELETE` on `__EFMigrationsHistory` refused |
+| `The_runtime_role_cannot_delete_or_update_audit_records` | refused with **42501**, not `AUDIT_APPEND_ONLY`: the grant is the first barrier, the trigger the second |
+| `The_runtime_role_holds_exactly_the_approved_grants` | the grant matrix is exactly `SELECT/INSERT/UPDATE` on 13 tables and `SELECT/INSERT` on the two append-only tables, and every table in `public` carries a grant — a future migration that forgets one fails here by table name |
+| `Application_operations_succeed_with_the_granted_privileges` | a command, a session start/refresh/revoke and scoped reads all succeed with those grants alone |
+
+CI runs both postures: the single role first (which creates the schema), then the provisioning script,
+then the same suite as `finvia_app` with `FINVIA_POSTGRES_OWNER`. A script that stops asserting, or a
+grant that stops being sufficient, fails the build rather than a customer's first command.
+
+### Review of the script against the schema
+
+Checked against `src/Finvia.Persistence.Postgres/Migrations` rather than against memory: 15 application
+tables plus `__EFMigrationsHistory`, one trigger function `plt_audit_event_append_only`, and no
+`SECURITY DEFINER` function. The script's approved list matches exactly. Identity sequences are covered by
+the sequence grant and follow the table's owner on `ALTER TABLE … OWNER TO`. Every table is `FORCE ROW
+LEVEL SECURITY` with one policy, so the owner is not exempt either — which is why the tamper tests run on
+the owner connection and behave the same as before.
+
+### If a new role cannot authenticate
+
+In order, stopping at the first that explains the failure:
+
+1. **Was the password ever set?** The script creates both roles without one, so until `\password` runs they
+   cannot log in. `SELECT rolname, rolcanlogin FROM pg_roles WHERE rolname LIKE 'finvia%';` — `rolcanlogin`
+   is true but authentication fails means the password is missing or wrong, not that the role is broken.
+2. **Re-set it**, as the administrator, in psql: `\password finvia_app` (twice, without echo).
+3. **Check `CONNECT`**: `SELECT has_database_privilege('finvia_app', 'finvia_test', 'CONNECT');` must be
+   true. A `FATAL: permission denied for database` is this and nothing else.
+4. **Check the connection string actually used**: a stale `FINVIA_POSTGRES` still pointing at
+   `finvia_test`, or a password containing `;` that was pasted unquoted.
+5. **Check `pg_hba.conf`** still requires `scram-sha-256` for the host line; a role with no password cannot
+   satisfy it.
+
+If the separation itself must be undone — not the password — `scripts/revert-postgres-roles.sql` moves
+ownership back to `finvia_test`, restores its `CONNECT` and its schema rights, revokes everything the two
+roles held, drops them, and asserts the result. It is one transaction with the same guards as the forward
+script. It has not been executed either.
 
 ## Not executed, and why
 
-1. **Role separation.** Script complete, deliberately not run: it changes privileges on a shared local
-   server and needs the owner's approval first.
-2. **The tamper tests under separated roles.** They drop a trigger, which requires table ownership. Under
-   separation the runtime role does not own the tables, so those two tests must run on the owner
-   connection. This is the first thing to fix when the roles are approved — before the first
-   `-SeparatedRoles` run, not after a failure.
+1. **Role separation.** Script and revert complete, deliberately unrun: provisioning changes privileges on
+   a shared local server and needs the owner's approval first.
+2. **The separated-role run itself.** Nine tests and the dual-role path through the harness and runner are
+   written and compile; none has executed against real roles, because the roles do not exist until
+   provisioning runs. Treat the first `-SeparatedRoles` run as the real proof, not as a formality.
 
 ## Carried forward (not started)
 
