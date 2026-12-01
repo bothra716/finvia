@@ -257,6 +257,23 @@ public sealed class PostgresRoleSeparationTests
         }
 
         Assert.DoesNotContain("__EFMigrationsHistory", actual.Keys);
+
+        var explicitColumnAcls = await ReadAsync(
+            db,
+            "SELECT c.relname || '.' || a.attname FROM pg_attribute a " +
+            "JOIN pg_class c ON c.oid = a.attrelid " +
+            "JOIN pg_namespace n ON n.oid = c.relnamespace " +
+            "WHERE n.nspname = 'public' AND c.relkind = 'r' " +
+            "AND a.attnum > 0 AND NOT a.attisdropped AND a.attacl IS NOT NULL");
+
+        Assert.Empty(explicitColumnAcls);
+
+        var grantableRuntimePrivileges = await ReadAsync(
+            db,
+            "SELECT table_name || ':' || privilege_type FROM information_schema.role_table_grants " +
+            "WHERE grantee = current_user AND table_schema = 'public' AND is_grantable = 'YES'");
+
+        Assert.Empty(grantableRuntimePrivileges);
     }
 
     [SkippableFact]

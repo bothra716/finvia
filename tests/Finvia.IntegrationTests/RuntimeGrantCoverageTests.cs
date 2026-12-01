@@ -84,6 +84,28 @@ public sealed class RuntimeGrantCoverageTests
             reverted.Except(Ungranted, StringComparer.Ordinal).OrderBy(name => name, StringComparer.Ordinal));
     }
 
+    [Fact]
+    public void The_provisioning_script_checks_column_acls_and_grant_options_without_catalogue_false_positives()
+    {
+        var script = string.Join(
+            '\n',
+            ReadProvisioningScript()
+                .Split('\n')
+                .Where(line => !line.TrimStart().StartsWith("--", StringComparison.Ordinal)));
+
+        // information_schema.column_privileges expands table-level grants to every column; the script
+        // must inspect pg_attribute.attacl for explicit column ACLs and has_column_privilege for effective
+        // column rights instead.
+        Assert.DoesNotContain("information_schema.column_privileges", script, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("attacl", script, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("has_column_privilege", script, StringComparison.OrdinalIgnoreCase);
+
+        // information_schema.role_table_grants reports is_grantable = 'YES' for the table owner's own
+        // inherent rights; grant options must be checked on finvia_app and delegated relacl entries.
+        Assert.DoesNotContain("information_schema.role_table_grants", script, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("WITH GRANT OPTION", script, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static string[] MappedTables()
     {
         var services = new ServiceCollection();

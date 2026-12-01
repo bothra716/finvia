@@ -560,6 +560,10 @@ BEGIN
         RAISE EXCEPTION USING MESSAGE = 'assertion failed: the migration role cannot connect to the dedicated database';
     END IF;
 
+    IF (SELECT d.datacl IS NULL FROM pg_database d WHERE d.datname = 'finvia_test') THEN
+        RAISE EXCEPTION USING MESSAGE = 'assertion failed: database ACL is still the default, so PUBLIC retains CONNECT/TEMPORARY';
+    END IF;
+
     SELECT count(*) INTO bad
     FROM pg_database d, aclexplode(d.datacl) a
     WHERE d.datname = 'finvia_test'
@@ -691,37 +695,128 @@ BEGIN
 END
 $assert_privileges$;
 
--- 7.6 The privileges that are easy to leave behind by accident: column-level grants, database CREATE,
---     membership, and grant options. Each is asserted absent rather than assumed absent.
+-- 7.6 The privileges that are easy to leave behind by accident: explicit column-level ACLs,
+--     effective column privilege drift, database CREATE, membership, and grant options. Each is
+--     asserted rather than assumed.
 DO $assert_residual$
 DECLARE
-    offender text;
+    amendable constant text[] := ARRAY[
+        'plt_company', 'plt_company_period', 'plt_statutory_parameter', 'plt_statutory_domain_record',
+        'sec_role', 'sec_role_permission', 'sec_user', 'sec_user_role', 'sec_session',
+        'plt_sequence', 'plt_command_idempotency', 'plt_outbox', 'plt_audit_chain'
+    ];
+    append_only constant text[] := ARRAY['plt_audit_event', 'plt_audit_checkpoint'];
+    col_privileges constant text[] := ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES'];
+    table_privileges constant text[] := ARRAY[
+        'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'MAINTAIN'
+    ];
+    offender text := '';
+    expected boolean;
+    rec record;
+    p text;
 BEGIN
     IF has_database_privilege('finvia_app', 'finvia_test', 'CREATE') THEN
         RAISE EXCEPTION USING MESSAGE = 'assertion failed: the runtime role can create schemas in the database';
     END IF;
 
-    -- A column-level grant bypasses the table matrix above, so there must be none at all.
-    SELECT string_agg(format('%s.%s:%s', table_name, column_name, privilege_type), ', ')
+    -- Explicit column-level ACLs live on pg_attribute.attacl (information_schema.column_privileges
+    -- expands table-level grants to every column and would false-positive here). Any non-null attacl
+    -- on a public table means an explicit column grant exists.
+    SELECT string_agg(
+               format('%s.%s->%s:%s(grantable=%s)',
+                      c.relname, a.attname,
+                      CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END,
+                      acl.privilege_type, acl.is_grantable),
+               ', ')
     INTO offender
-    FROM information_schema.column_privileges
-    WHERE grantee IN ('finvia_app', 'finvia_owner')
-      AND table_schema = 'public';
+    FROM pg_attribute a
+    JOIN pg_class c ON c.oid = a.attrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    CROSS JOIN LATERAL aclexplode(a.attacl) acl
+    WHERE n.nspname = 'public'
+      AND c.relkind = 'r'
+      AND a.attnum > 0
+      AND NOT a.attisdropped
+      AND a.attacl IS NOT NULL;
 
     IF offender IS NOT NULL THEN
-        RAISE EXCEPTION USING MESSAGE = format('assertion failed: column-level grants exist (%s)', offender);
+        RAISE EXCEPTION USING MESSAGE = format('assertion failed: explicit column-level ACLs exist (%s)', offender);
     END IF;
 
-    -- Neither role may be granted the right to pass its own privileges on.
-    SELECT string_agg(format('%s:%s:%s', table_name, grantee, privilege_type), ', ')
+    -- Effective column permissions for finvia_app must still match the approved table privilege matrix.
+    offender := '';
+    FOR rec IN
+        SELECT c.relname AS table_name, a.attname AS column_name
+        FROM pg_attribute a
+        JOIN pg_class c ON c.oid = a.attrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relkind = 'r'
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+        ORDER BY c.relname, a.attnum
+    LOOP
+        FOREACH p IN ARRAY col_privileges
+        LOOP
+            expected := (rec.table_name = ANY (amendable) AND p IN ('SELECT', 'INSERT', 'UPDATE'))
+                     OR (rec.table_name = ANY (append_only) AND p IN ('SELECT', 'INSERT'));
+
+            IF has_column_privilege(
+                   'finvia_app',
+                   format('public.%I', rec.table_name),
+                   rec.column_name,
+                   p) IS DISTINCT FROM expected THEN
+                offender := offender || format('%s.%s/%s expected %s for finvia_app; ',
+                                               rec.table_name, rec.column_name, p, expected);
+            END IF;
+        END LOOP;
+    END LOOP;
+
+    IF offender <> '' THEN
+        RAISE EXCEPTION USING MESSAGE = format('assertion failed: effective column privilege matrix: %s', offender);
+    END IF;
+
+    -- The runtime role must never hold WITH GRANT OPTION on any table (owner finvia_owner inherently
+    -- holds grantable rights on objects it owns, so we check finvia_app directly and check relacl
+    -- for any non-owner grant option).
+    offender := '';
+    FOR rec IN
+        SELECT c.relname AS table_name
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relkind = 'r'
+        ORDER BY c.relname
+    LOOP
+        FOREACH p IN ARRAY table_privileges
+        LOOP
+            IF has_table_privilege('finvia_app', format('public.%I', rec.table_name), p || ' WITH GRANT OPTION') THEN
+                offender := offender || format('%s:finvia_app:%s; ', rec.table_name, p);
+            END IF;
+        END LOOP;
+    END LOOP;
+
+    IF offender <> '' THEN
+        RAISE EXCEPTION USING MESSAGE = format('assertion failed: runtime grant options exist (%s)', offender);
+    END IF;
+
+    SELECT string_agg(
+               format('%s:%s->%s:%s',
+                      c.relname,
+                      pg_get_userbyid(acl.grantor),
+                      CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END,
+                      acl.privilege_type),
+               ', ')
     INTO offender
-    FROM information_schema.role_table_grants
-    WHERE grantee IN ('finvia_app', 'finvia_owner')
-      AND table_schema = 'public'
-      AND is_grantable = 'YES';
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    CROSS JOIN LATERAL aclexplode(c.relacl) acl
+    WHERE n.nspname = 'public'
+      AND c.relkind = 'r'
+      AND acl.is_grantable
+      AND acl.grantor <> acl.grantee;
 
     IF offender IS NOT NULL THEN
-        RAISE EXCEPTION USING MESSAGE = format('assertion failed: grant options exist (%s)', offender);
+        RAISE EXCEPTION USING MESSAGE = format('assertion failed: delegated grant options exist (%s)', offender);
     END IF;
 
     -- No membership in either direction: not members of anything, and nothing is a member of them.
