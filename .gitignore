@@ -59,6 +59,7 @@ appsettings.Local.json
 *.db-wal
 *.db-shm
 *.sqlite
+!Finvia.Persistence.Sqlite/
 *.sqlite3
 *.mdf
 *.ldf

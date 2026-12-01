@@ -1,7 +1,10 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Finvia.Contracts.Security;
 using Finvia.Kernel.Commands;
 using Finvia.Kernel.Errors;
+using Finvia.Kernel.Integrity;
 using Finvia.Kernel.Primitives;
 using Finvia.Kernel.Time;
 using Finvia.Persistence;
@@ -129,7 +132,8 @@ public sealed class CommandBus : ICommandBus
             throw;
         }
 
-        var replay = await TryReplayAsync(command, context, cancellationToken).ConfigureAwait(false);
+        var requestHash = ComputeRequestHash(command);
+        var replay = await TryReplayAsync(command, context, requestHash, cancellationToken).ConfigureAwait(false);
         if (replay is not null)
         {
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -142,6 +146,7 @@ public sealed class CommandBus : ICommandBus
             CommandId = command.CommandId,
             CommandType = command.GetType().Name,
             ActorUserId = context.ActorUserId,
+            RequestHash = requestHash,
             Status = "in_progress",
             CreatedAt = _clock.UtcNow,
             ExpiresAt = _clock.UtcNow.AddHours(72),
@@ -220,6 +225,7 @@ public sealed class CommandBus : ICommandBus
     private async Task<CommandOutcome<TResult>?> TryReplayAsync<TResult>(
         ICommand<TResult> command,
         CommandContext context,
+        string requestHash,
         CancellationToken cancellationToken)
     {
         var commandType = command.GetType().Name;
@@ -239,11 +245,13 @@ public sealed class CommandBus : ICommandBus
         if (existing.CompanyId != context.CompanyId
             || !string.Equals(existing.CommandType, commandType, StringComparison.Ordinal)
             || existing.ActorUserId != context.ActorUserId
-            || existing.CommandId != command.CommandId)
+            || existing.CommandId != command.CommandId
+            || string.IsNullOrEmpty(existing.RequestHash)
+            || !HashesEqual(existing.RequestHash, requestHash))
         {
             throw new FinviaDomainException(
                 FinviaErrorCodes.IdempotencyConflict,
-                $"{command.CommandId} is already bound to another command, actor or company.");
+                $"{command.CommandId} is already bound to another command, actor, company or request payload.");
         }
 
         if (existing.Status != "completed" || existing.ResultJson is null)
@@ -256,4 +264,10 @@ public sealed class CommandBus : ICommandBus
         var replayed = JsonSerializer.Deserialize<TResult>(existing.ResultJson, Json);
         return new CommandOutcome<TResult>(replayed!, true);
     }
+
+    private static string ComputeRequestHash(ICommand command) =>
+        Hashing.Sha256Hex(JsonSerializer.Serialize(command, command.GetType(), Json));
+
+    private static bool HashesEqual(string left, string right) =>
+        CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(left), Encoding.UTF8.GetBytes(right));
 }

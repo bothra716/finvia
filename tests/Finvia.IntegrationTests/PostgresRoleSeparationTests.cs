@@ -445,28 +445,62 @@ public sealed class PostgresRoleSeparationTests
             ],
             Finvia.Persistence.PersistenceProvider.PostgreSql);
 
+        // Non-destructive verification on finvia_test: never roll back or drop the shared test schema.
+        var pending = await ownerDb.Database.GetPendingMigrationsAsync();
+        Assert.Empty(pending);
+
+        var functionOwners = await ReadAsync(
+            ownerDb,
+            "SELECT pg_get_userbyid(p.proowner) FROM pg_proc p " +
+            "JOIN pg_namespace n ON n.oid = p.pronamespace " +
+            "WHERE n.nspname = 'public' AND p.proname = 'plt_audit_event_append_only'");
+        Assert.Equal("finvia_owner", Assert.Single(functionOwners));
+
         var migrator = ownerDb.GetService<IMigrator>();
-        await migrator.MigrateAsync();
+        var downScript = migrator.GenerateScript(fromMigration: "20261130122056_InitialCreate", toMigration: "0");
+        var upScript = migrator.GenerateScript(fromMigration: "0", toMigration: "20261130122056_InitialCreate");
 
-        // Roll back all migrations to 0; the append-only trigger function must be removed too.
-        await migrator.MigrateAsync("0");
+        Assert.Contains("DROP FUNCTION IF EXISTS plt_audit_event_append_only();", downScript, StringComparison.Ordinal);
+        Assert.Contains("CREATE FUNCTION plt_audit_event_append_only()", upScript, StringComparison.Ordinal);
 
-        var remainingFunctions = await ReadAsync(
-            ownerDb,
-            "SELECT p.proname FROM pg_proc p " +
-            "JOIN pg_namespace n ON n.oid = p.pronamespace " +
-            "WHERE n.nspname = 'public' AND p.proname = 'plt_audit_event_append_only'");
-        Assert.Empty(remainingFunctions);
+        // When an isolated disposable database is configured, also execute the live rollback + reapplication.
+        var disposableConnectionString = Environment.GetEnvironmentVariable("FINVIA_POSTGRES_DISPOSABLE");
+        if (!string.IsNullOrWhiteSpace(disposableConnectionString))
+        {
+            var disposableOptions = Finvia.Persistence.Providers.FinviaDbContextOptions.Build(
+                Finvia.Persistence.PersistenceProvider.PostgreSql,
+                disposableConnectionString);
 
-        // Reapplying migrations from 0 must succeed cleanly without duplicate-function errors.
-        await migrator.MigrateAsync();
+            await using var disposableDb = new FinviaDbContext(
+                disposableOptions,
+                new Finvia.Persistence.Tenancy.CompanyScope(),
+                [
+                    new Finvia.Persistence.Model.CompanyModel(),
+                    new Finvia.Modules.Platform.Infrastructure.PlatformModel(),
+                    new Finvia.Modules.Security.Infrastructure.SecurityModel(),
+                ],
+                Finvia.Persistence.PersistenceProvider.PostgreSql);
 
-        var restoredFunctions = await ReadAsync(
-            ownerDb,
-            "SELECT p.proname FROM pg_proc p " +
-            "JOIN pg_namespace n ON n.oid = p.pronamespace " +
-            "WHERE n.nspname = 'public' AND p.proname = 'plt_audit_event_append_only'");
-        Assert.Single(restoredFunctions);
+            var disposableMigrator = disposableDb.GetService<IMigrator>();
+            await disposableMigrator.MigrateAsync();
+            await disposableMigrator.MigrateAsync("0");
+
+            var remaining = await ReadAsync(
+                disposableDb,
+                "SELECT p.proname FROM pg_proc p " +
+                "JOIN pg_namespace n ON n.oid = p.pronamespace " +
+                "WHERE n.nspname = 'public' AND p.proname = 'plt_audit_event_append_only'");
+            Assert.Empty(remaining);
+
+            await disposableMigrator.MigrateAsync();
+
+            var restored = await ReadAsync(
+                disposableDb,
+                "SELECT p.proname FROM pg_proc p " +
+                "JOIN pg_namespace n ON n.oid = p.pronamespace " +
+                "WHERE n.nspname = 'public' AND p.proname = 'plt_audit_event_append_only'");
+            Assert.Single(restored);
+        }
     }
 
     private static void RequireSeparatedRoles()

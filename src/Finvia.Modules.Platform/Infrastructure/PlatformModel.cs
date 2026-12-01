@@ -176,6 +176,9 @@ public sealed class CommandIdempotency : ICompanyOwned
     /// <summary>Gets or sets the acting user.</summary>
     public Ulid ActorUserId { get; set; }
 
+    /// <summary>Gets or sets the SHA-256 hex digest of the canonical command payload.</summary>
+    public string RequestHash { get; set; } = string.Empty;
+
     /// <summary>Gets or sets the state: <c>in_progress</c> or <c>completed</c>.</summary>
     public string Status { get; set; } = "in_progress";
 
@@ -386,6 +389,7 @@ public sealed class PlatformModel : IModelContributor
             entity.ToTable("plt_command_idempotency");
             entity.HasKey(record => new { record.CompanyId, record.CommandId });
             entity.Property(record => record.CommandType).HasMaxLength(200).IsRequired();
+            entity.Property(record => record.RequestHash).HasMaxLength(64).IsRequired();
             entity.Property(record => record.Status).HasMaxLength(20).IsRequired();
             entity.HasIndex(record => record.ExpiresAt);
             entity.HasOne<Company>()

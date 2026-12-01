@@ -5,6 +5,7 @@ using Finvia.Kernel.Primitives;
 using Finvia.Modules.Platform.Infrastructure;
 using Finvia.Persistence;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Finvia.IntegrationTests;
 
@@ -204,6 +205,44 @@ public sealed class CommandPipelineTests
         var typeConflict = await Assert.ThrowsAsync<FinviaDomainException>(
             () => bus.SendAsync(new AlternateCommand(commandId), harness.OwnerContext));
         Assert.Equal(FinviaErrorCodes.IdempotencyConflict, typeConflict.Code);
+
+        // Same company, actor, command type and commandId with a different request payload must be refused.
+        var payloadConflict = await Assert.ThrowsAsync<FinviaDomainException>(
+            () => bus.SendAsync(new PingCommand(commandId, "tampered-payload", new DateOnly(2026, 5, 1)), harness.OwnerContext));
+        Assert.Equal(FinviaErrorCodes.IdempotencyConflict, payloadConflict.Code);
+    }
+
+    [Fact]
+    public async Task Concurrent_conflicting_replay_allows_at_most_one_execution_and_refuses_conflict()
+    {
+        await using var harness = await PlatformHarness.CreateAsync();
+        var commandId = Ulid.New();
+        var barrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        async Task<(bool Succeeded, string? Code)> SendAsync(string message)
+        {
+            await barrier.Task;
+            using var scope = harness.Services.GetRequiredService<Microsoft.Extensions.DependencyInjection.IServiceScopeFactory>().CreateScope();
+            var bus = scope.ServiceProvider.GetRequiredService<ICommandBus>();
+
+            try
+            {
+                await bus.SendAsync(new PingCommand(commandId, message, new DateOnly(2026, 5, 1)), harness.OwnerContext);
+                return (true, null);
+            }
+            catch (FinviaDomainException ex) when (ex.Code == FinviaErrorCodes.IdempotencyConflict)
+            {
+                return (false, ex.Code);
+            }
+        }
+
+        var tasks = new[] { SendAsync("payload-alpha"), SendAsync("payload-beta") };
+        barrier.SetResult();
+        var results = await Task.WhenAll(tasks);
+
+        Assert.Single(results, r => r.Succeeded);
+        var conflict = Assert.Single(results, r => !r.Succeeded);
+        Assert.Equal(FinviaErrorCodes.IdempotencyConflict, conflict.Code);
     }
 
     private sealed record AlternateCommand(Ulid CommandId) : ICommand<string>

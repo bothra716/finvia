@@ -211,6 +211,51 @@ public sealed class CommandApiTests : IClassFixture<FinviaApiFactory>, IAsyncLif
         Assert.Equal(HttpStatusCode.Unauthorized, descendant.StatusCode);
     }
 
+    [Fact]
+    public async Task Concurrent_refresh_over_http_allows_at_most_one_winner_and_revokes_family()
+    {
+        using var client = _factory.CreateClient();
+
+        using var login = await client.PostAsJsonAsync(
+            new Uri("/api/session/login", UriKind.Relative),
+            new { username = _username, password = "Owner!Passw0rd", companyId = _companyId.Value }); // secret-scan:allow fixture password for a throwaway account
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        var started = await login.Content.ReadFromJsonAsync<LoginPayload>();
+        Assert.NotNull(started);
+
+        var barrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        async Task<(HttpStatusCode Status, LoginPayload? Body)> TryRefreshAsync()
+        {
+            await barrier.Task;
+            using var concurrentClient = _factory.CreateClient();
+            using var response = await concurrentClient.PostAsJsonAsync(
+                new Uri("/api/session/refresh", UriKind.Relative),
+                new { refreshToken = started.RefreshToken });
+
+            var body = response.StatusCode == HttpStatusCode.OK
+                ? await response.Content.ReadFromJsonAsync<LoginPayload>()
+                : null;
+
+            return (response.StatusCode, body);
+        }
+
+        var tasks = new[] { TryRefreshAsync(), TryRefreshAsync(), TryRefreshAsync() };
+        barrier.SetResult();
+        var results = await Task.WhenAll(tasks);
+
+        var winners = results.Where(r => r.Status == HttpStatusCode.OK).ToList();
+        var losers = results.Where(r => r.Status == HttpStatusCode.Unauthorized).ToList();
+
+        Assert.Single(winners);
+        Assert.Equal(2, losers.Count);
+
+        using var descendant = await client.PostAsJsonAsync(
+            new Uri("/api/session/refresh", UriKind.Relative),
+            new { refreshToken = winners[0].Body!.RefreshToken });
+        Assert.Equal(HttpStatusCode.Unauthorized, descendant.StatusCode);
+    }
+
     private async Task<string> SignInAsync(HttpClient client)
     {
         using var response = await client.PostAsJsonAsync(

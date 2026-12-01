@@ -249,10 +249,10 @@ function Assert-TrxEvidence {
 
     if ($ProjectName -eq 'Finvia.IntegrationTests') {
         $expectedMinPassed = if ($SeparatedRolesMode) {
-            if ($FullSuiteMode) { 87 } else { 35 }
+            if ($FullSuiteMode) { 88 } else { 35 }
         }
         else {
-            if ($FullSuiteMode) { 74 } else { 22 }
+            if ($FullSuiteMode) { 75 } else { 22 }
         }
 
         if ($SeparatedRolesMode -and $notExecuted -ne 0) {
