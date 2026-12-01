@@ -226,16 +226,22 @@ BEGIN
         END IF;
     END LOOP;
 
-    IF has_table_privilege('finvia_app', 'public."__EFMigrationsHistory"', 'SELECT')
-       OR has_table_privilege('finvia_app', 'public."__EFMigrationsHistory"', 'INSERT') THEN
+    IF has_table_privilege('finvia_app', format('%I.%I', 'public', '__EFMigrationsHistory'), 'SELECT')
+       OR has_table_privilege('finvia_app', format('%I.%I', 'public', '__EFMigrationsHistory'), 'INSERT')
+       OR has_table_privilege('finvia_app', format('%I.%I', 'public', '__EFMigrationsHistory'), 'UPDATE')
+       OR has_table_privilege('finvia_app', format('%I.%I', 'public', '__EFMigrationsHistory'), 'DELETE')
+       OR has_table_privilege('finvia_app', format('%I.%I', 'public', '__EFMigrationsHistory'), 'TRUNCATE')
+       OR has_table_privilege('finvia_app', format('%I.%I', 'public', '__EFMigrationsHistory'), 'REFERENCES')
+       OR has_table_privilege('finvia_app', format('%I.%I', 'public', '__EFMigrationsHistory'), 'TRIGGER')
+       OR has_table_privilege('finvia_app', format('%I.%I', 'public', '__EFMigrationsHistory'), 'MAINTAIN') THEN
         RAISE EXCEPTION 'Preflight failed: finvia_app must have no access to __EFMigrationsHistory';
     END IF;
 END
 `$preflight`$;
 "@
 
-    & $PsqlPath -X -q -t -A -w -h 127.0.0.1 -p 5432 -U finvia_app -d finvia_test `
-        -v ON_ERROR_STOP=1 -c $sql 2> $stderrFile
+    $sql | & $PsqlPath -X -q -t -A -w -h 127.0.0.1 -p 5432 -U finvia_app -d finvia_test `
+        -v ON_ERROR_STOP=1 2> $stderrFile
 
     if ($LASTEXITCODE -ne 0) {
         $diagnostic = if (Test-Path -LiteralPath $stderrFile) { Get-Content -LiteralPath $stderrFile -Raw } else { '' }

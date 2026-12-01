@@ -21,6 +21,19 @@ public sealed class ConformanceRunnerTests
     }
 
     [Fact]
+    public void Preflight_quotes_mixed_case_identifiers_with_format_and_avoids_cli_quote_stripping()
+    {
+        var scriptPath = FindRunnerPath();
+        var script = File.ReadAllText(scriptPath);
+
+        // Windows PowerShell strips embedded double quotes when passing -c $sql to native psql.exe,
+        // which would fold "public.\"__EFMigrationsHistory\"" to lowercase public.__efmigrationshistory.
+        Assert.DoesNotContain("public.\"__EFMigrationsHistory\"", script, StringComparison.Ordinal);
+        Assert.Contains("format('%I.%I', 'public', '__EFMigrationsHistory')", script, StringComparison.Ordinal);
+        Assert.Contains("$sql | & $PsqlPath", script, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Assert_TrxEvidence_rejects_missing_incomplete_skipped_and_undercount_trx_files()
     {
         if (!OperatingSystem.IsWindows())
