@@ -85,7 +85,7 @@ function ConvertFrom-SecureStringToPlain {
 function New-ConnectionString {
     param(
         [Parameter(Mandatory)][string]$User,
-        [Parameter(Mandatory)][string]$Password
+        [Parameter(Mandatory)][System.Security.SecureString]$Password
     )
 
     # DbConnectionStringBuilder quotes and escapes the value, so a password containing a semicolon or a
@@ -95,7 +95,7 @@ function New-ConnectionString {
     $builder['Port'] = 5432
     $builder['Database'] = 'finvia_test'
     $builder['Username'] = $User
-    $builder['Password'] = $Password
+    $builder['Password'] = ConvertFrom-SecureStringToPlain -Secret $Password
 
     return $builder.ConnectionString
 }
@@ -103,11 +103,11 @@ function New-ConnectionString {
 function Assert-DatabaseIdentity {
     param(
         [Parameter(Mandatory)][string]$User,
-        [Parameter(Mandatory)][string]$Password,
+        [Parameter(Mandatory)][System.Security.SecureString]$Password,
         [Parameter(Mandatory)][string]$ExpectedRole
     )
 
-    $env:PGPASSWORD = $Password
+    $env:PGPASSWORD = ConvertFrom-SecureStringToPlain -Secret $Password
 
     $sql = "SELECT current_database() || '|' || current_user || '|' || rolsuper::text || '|' || " +
         "rolcreatedb::text || '|' || rolcreaterole::text || '|' || rolbypassrls::text " +
@@ -282,14 +282,11 @@ try {
             throw 'A password was empty.'
         }
 
-        $ownerPassword = ConvertFrom-SecureStringToPlain -Secret $ownerSecret
-        $appPassword = ConvertFrom-SecureStringToPlain -Secret $appSecret
+        $ownerConnectionString = New-ConnectionString -User 'finvia_owner' -Password $ownerSecret
+        $appConnectionString = New-ConnectionString -User 'finvia_app' -Password $appSecret
 
-        $ownerConnectionString = New-ConnectionString -User 'finvia_owner' -Password $ownerPassword
-        $appConnectionString = New-ConnectionString -User 'finvia_app' -Password $appPassword
-
-        Assert-DatabaseIdentity -User 'finvia_owner' -Password $ownerPassword -ExpectedRole 'finvia_owner'
-        Assert-DatabaseIdentity -User 'finvia_app' -Password $appPassword -ExpectedRole 'finvia_app'
+        Assert-DatabaseIdentity -User 'finvia_owner' -Password $ownerSecret -ExpectedRole 'finvia_owner'
+        Assert-DatabaseIdentity -User 'finvia_app' -Password $appSecret -ExpectedRole 'finvia_app'
 
         # Process-scoped only: the tests see both, and neither survives this script.
         $env:FINVIA_POSTGRES_OWNER = $ownerConnectionString
@@ -305,10 +302,9 @@ try {
             throw 'No password was entered.'
         }
 
-        $plainPassword = ConvertFrom-SecureStringToPlain -Secret $securePassword
-        $connectionString = New-ConnectionString -User 'finvia_test' -Password $plainPassword
+        $connectionString = New-ConnectionString -User 'finvia_test' -Password $securePassword
 
-        Assert-DatabaseIdentity -User 'finvia_test' -Password $plainPassword -ExpectedRole 'finvia_test'
+        Assert-DatabaseIdentity -User 'finvia_test' -Password $securePassword -ExpectedRole 'finvia_test'
 
         $env:FINVIA_POSTGRES = $connectionString
 
