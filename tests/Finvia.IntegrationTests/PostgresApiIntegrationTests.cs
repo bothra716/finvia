@@ -4,13 +4,11 @@ using System.Net.Http.Json;
 using Finvia.Api.Startup;
 using Finvia.Kernel.Primitives;
 using Finvia.Kernel.Security;
-using Finvia.Modules.Platform.Infrastructure;
 using Finvia.Modules.Security.Identity;
 using Finvia.Persistence;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 

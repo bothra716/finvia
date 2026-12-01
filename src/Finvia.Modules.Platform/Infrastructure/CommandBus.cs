@@ -5,7 +5,6 @@ using Finvia.Contracts.Security;
 using Finvia.Kernel.Commands;
 using Finvia.Kernel.Errors;
 using Finvia.Kernel.Integrity;
-using Finvia.Kernel.Primitives;
 using Finvia.Kernel.Time;
 using Finvia.Persistence;
 using Finvia.Persistence.Tenancy;
