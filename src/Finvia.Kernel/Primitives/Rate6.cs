@@ -18,6 +18,12 @@ public readonly struct Rate6 : IComparable<Rate6>, IEquatable<Rate6>
     /// <summary>Largest value the type represents, identical on both providers.</summary>
     public const decimal MaxValue = 999.999999m;
 
+    /// <summary>Smallest permitted micro-unit integer.</summary>
+    public const long MinMicroUnits = -999_999_999L;
+
+    /// <summary>Largest permitted micro-unit integer.</summary>
+    public const long MaxMicroUnits = 999_999_999L;
+
     private readonly long _minorUnits;
 
     private Rate6(long minorUnits) => _minorUnits = minorUnits;
@@ -37,7 +43,16 @@ public readonly struct Rate6 : IComparable<Rate6>, IEquatable<Rate6>
     /// <summary>Wraps an already-scaled integer.</summary>
     /// <param name="microUnits">The scaled integer at 10^6.</param>
     /// <returns>The rate.</returns>
-    public static Rate6 FromMicroUnits(long microUnits) => new(microUnits);
+    /// <exception cref="FinviaDomainException">Thrown when <paramref name="microUnits"/> is outside the portable domain.</exception>
+    public static Rate6 FromMicroUnits(long microUnits) =>
+        new(ScaledDecimal.EnsureInRange(
+            microUnits,
+            MinMicroUnits,
+            MaxMicroUnits,
+            MaxValue,
+            Scale,
+            FinviaErrorCodes.RateOutOfRange,
+            "rate"));
 
     /// <summary>Creates a rate from a decimal, rounding to six places.</summary>
     /// <param name="value">The percentage value, for example <c>18</c> for 18%.</param>

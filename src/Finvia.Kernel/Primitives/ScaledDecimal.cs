@@ -37,6 +37,36 @@ internal static class ScaledDecimal
         return checked((long)(rounded * PowerOfTen(scale)));
     }
 
+    /// <summary>Validates that raw scaled units lie within the symmetric portable domain.</summary>
+    /// <param name="units">The scaled integer.</param>
+    /// <param name="minUnits">Smallest permitted scaled integer.</param>
+    /// <param name="maxUnits">Largest permitted scaled integer.</param>
+    /// <param name="maxMagnitude">Largest permitted decimal magnitude.</param>
+    /// <param name="scale">Number of decimal places encoded.</param>
+    /// <param name="code">Stable error code used when the value is out of domain.</param>
+    /// <param name="field">Field name reported in the error.</param>
+    /// <returns>The validated scaled integer.</returns>
+    /// <exception cref="FinviaDomainException">Thrown when the value is outside the portable domain.</exception>
+    public static long EnsureInRange(
+        long units,
+        long minUnits,
+        long maxUnits,
+        decimal maxMagnitude,
+        int scale,
+        string code,
+        string field)
+    {
+        if (units < minUnits || units > maxUnits)
+        {
+            throw new FinviaDomainException(
+                code,
+                $"{field} = {Format(units, scale)} is outside the portable domain " +
+                $"±{maxMagnitude.ToString(CultureInfo.InvariantCulture)}.");
+        }
+
+        return units;
+    }
+
     /// <summary>Expands a scaled integer back into its decimal value.</summary>
     /// <param name="minorUnits">The scaled integer.</param>
     /// <param name="scale">Number of decimal places encoded.</param>

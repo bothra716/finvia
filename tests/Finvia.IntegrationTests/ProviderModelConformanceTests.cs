@@ -6,6 +6,8 @@ using Finvia.Persistence.Model;
 using Finvia.Persistence.Providers;
 using Finvia.Persistence.Tenancy;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 
 namespace Finvia.IntegrationTests;
 
@@ -194,5 +196,17 @@ public sealed class ProviderModelConformanceTests
         }
 
         return shape;
+    }
+
+    [Fact]
+    public void Postgres_InitialCreate_rollback_script_drops_append_only_trigger_function()
+    {
+        using var postgres = CreateContext(PersistenceProvider.PostgreSql);
+        var migrator = postgres.GetService<IMigrator>();
+        var downScript = migrator.GenerateScript(
+            fromMigration: "20261130122056_InitialCreate",
+            toMigration: "0");
+
+        Assert.Contains("DROP FUNCTION IF EXISTS plt_audit_event_append_only();", downScript, StringComparison.Ordinal);
     }
 }

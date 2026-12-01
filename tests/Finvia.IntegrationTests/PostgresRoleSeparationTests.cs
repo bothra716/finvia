@@ -6,6 +6,8 @@ using Finvia.Modules.Platform.Infrastructure;
 using Finvia.Modules.Security.Identity;
 using Finvia.Persistence;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 using Xunit.Abstractions;
@@ -422,5 +424,55 @@ public sealed class PostgresRoleSeparationTests
         command.Parameters.Add(parameter);
 
         await command.ExecuteNonQueryAsync();
+    }
+
+    [SkippableFact]
+    public async Task InitialCreate_rollback_drops_append_only_function_and_reapplication_succeeds()
+    {
+        RequireSeparatedRoles();
+
+        var ownerOptions = Finvia.Persistence.Providers.FinviaDbContextOptions.Build(
+            Finvia.Persistence.PersistenceProvider.PostgreSql,
+            OwnerConnectionString);
+
+        await using var ownerDb = new FinviaDbContext(
+            ownerOptions,
+            new Finvia.Persistence.Tenancy.CompanyScope(),
+            [
+                new Finvia.Persistence.Model.CompanyModel(),
+                new Finvia.Modules.Platform.Infrastructure.PlatformModel(),
+                new Finvia.Modules.Security.Infrastructure.SecurityModel(),
+            ],
+            Finvia.Persistence.PersistenceProvider.PostgreSql);
+
+        var migrator = ownerDb.GetService<IMigrator>();
+        await migrator.MigrateAsync();
+
+        // Roll back all migrations to 0; the append-only trigger function must be removed too.
+        await migrator.MigrateAsync("0");
+
+        var remainingFunctions = await ReadAsync(
+            ownerDb,
+            "SELECT p.proname FROM pg_proc p " +
+            "JOIN pg_namespace n ON n.oid = p.pronamespace " +
+            "WHERE n.nspname = 'public' AND p.proname = 'plt_audit_event_append_only'");
+        Assert.Empty(remainingFunctions);
+
+        // Reapplying migrations from 0 must succeed cleanly without duplicate-function errors.
+        await migrator.MigrateAsync();
+
+        var restoredFunctions = await ReadAsync(
+            ownerDb,
+            "SELECT p.proname FROM pg_proc p " +
+            "JOIN pg_namespace n ON n.oid = p.pronamespace " +
+            "WHERE n.nspname = 'public' AND p.proname = 'plt_audit_event_append_only'");
+        Assert.Single(restoredFunctions);
+    }
+
+    private static void RequireSeparatedRoles()
+    {
+        Skip.If(
+            string.IsNullOrWhiteSpace(RuntimeConnectionString) || string.IsNullOrWhiteSpace(OwnerConnectionString),
+            "FINVIA_POSTGRES and FINVIA_POSTGRES_OWNER must both be set.");
     }
 }

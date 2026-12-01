@@ -17,6 +17,12 @@ public readonly struct FxRate8 : IComparable<FxRate8>, IEquatable<FxRate8>
     /// <summary>Largest value the type represents, identical on both providers.</summary>
     public const decimal MaxValue = 92_233_720_368.54775807m;
 
+    /// <summary>Smallest permitted nano-unit integer, symmetric with <see cref="MaxNanoUnits"/>.</summary>
+    public const long MinNanoUnits = -long.MaxValue;
+
+    /// <summary>Largest permitted nano-unit integer.</summary>
+    public const long MaxNanoUnits = long.MaxValue;
+
     private readonly long _minorUnits;
 
     private FxRate8(long minorUnits) => _minorUnits = minorUnits;
@@ -30,7 +36,16 @@ public readonly struct FxRate8 : IComparable<FxRate8>, IEquatable<FxRate8>
     /// <summary>Wraps an already-scaled integer.</summary>
     /// <param name="nanoUnits">The scaled integer at 10^8.</param>
     /// <returns>The rate.</returns>
-    public static FxRate8 FromNanoUnits(long nanoUnits) => new(nanoUnits);
+    /// <exception cref="FinviaDomainException">Thrown when <paramref name="nanoUnits"/> is outside the portable domain.</exception>
+    public static FxRate8 FromNanoUnits(long nanoUnits) =>
+        new(ScaledDecimal.EnsureInRange(
+            nanoUnits,
+            MinNanoUnits,
+            MaxNanoUnits,
+            MaxValue,
+            Scale,
+            FinviaErrorCodes.FxRateOutOfRange,
+            "fxRate"));
 
     /// <summary>Creates a rate from a decimal, rounding to eight places.</summary>
     /// <param name="value">The rate, for example <c>83.125</c> rupees per dollar.</param>

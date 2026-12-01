@@ -18,6 +18,12 @@ public readonly struct Qty4 : IComparable<Qty4>, IEquatable<Qty4>
     /// <summary>Largest value the type represents, identical on both providers.</summary>
     public const decimal MaxValue = 922_337_203_685_477.5807m;
 
+    /// <summary>Smallest permitted minor-unit integer, symmetric with <see cref="MaxMinorUnits"/>.</summary>
+    public const long MinMinorUnits = -long.MaxValue;
+
+    /// <summary>Largest permitted minor-unit integer.</summary>
+    public const long MaxMinorUnits = long.MaxValue;
+
     private readonly long _minorUnits;
 
     private Qty4(long minorUnits) => _minorUnits = minorUnits;
@@ -40,7 +46,16 @@ public readonly struct Qty4 : IComparable<Qty4>, IEquatable<Qty4>
     /// <summary>Wraps an already-scaled integer.</summary>
     /// <param name="minorUnits">The scaled integer.</param>
     /// <returns>The quantity.</returns>
-    public static Qty4 FromMinorUnits(long minorUnits) => new(minorUnits);
+    /// <exception cref="FinviaDomainException">Thrown when <paramref name="minorUnits"/> is outside the portable domain.</exception>
+    public static Qty4 FromMinorUnits(long minorUnits) =>
+        new(ScaledDecimal.EnsureInRange(
+            minorUnits,
+            MinMinorUnits,
+            MaxMinorUnits,
+            MaxValue,
+            Scale,
+            FinviaErrorCodes.QuantityOutOfRange,
+            "quantity"));
 
     /// <summary>Creates a quantity from a decimal, rounding to four places.</summary>
     /// <param name="quantity">The value; rounding is away from zero at the fifth place.</param>
@@ -69,18 +84,18 @@ public readonly struct Qty4 : IComparable<Qty4>, IEquatable<Qty4>
     /// <param name="left">The left operand.</param>
     /// <param name="right">The right operand.</param>
     /// <returns>The sum.</returns>
-    public static Qty4 operator +(Qty4 left, Qty4 right) => new(checked(left._minorUnits + right._minorUnits));
+    public static Qty4 operator +(Qty4 left, Qty4 right) => FromMinorUnits(checked(left._minorUnits + right._minorUnits));
 
     /// <summary>Subtracts one quantity from another.</summary>
     /// <param name="left">The left operand.</param>
     /// <param name="right">The right operand.</param>
     /// <returns>The difference.</returns>
-    public static Qty4 operator -(Qty4 left, Qty4 right) => new(checked(left._minorUnits - right._minorUnits));
+    public static Qty4 operator -(Qty4 left, Qty4 right) => FromMinorUnits(checked(left._minorUnits - right._minorUnits));
 
     /// <summary>Negates a quantity.</summary>
     /// <param name="value">The value to negate.</param>
     /// <returns>The negated quantity.</returns>
-    public static Qty4 operator -(Qty4 value) => new(checked(-value._minorUnits));
+    public static Qty4 operator -(Qty4 value) => FromMinorUnits(checked(-value._minorUnits));
 
     /// <summary>Compares two quantities.</summary>
     /// <param name="left">The left operand.</param>

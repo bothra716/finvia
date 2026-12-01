@@ -507,5 +507,7 @@ public partial class InitialCreate : Migration
 
         migrationBuilder.DropTable(
             name: "plt_company");
+
+        migrationBuilder.Sql("DROP FUNCTION IF EXISTS plt_audit_event_append_only();");
     }
 }
