@@ -5,8 +5,9 @@
 
 .DESCRIPTION
     Connects ONLY to 127.0.0.1:5432/finvia_restore_check, prefers the existing non-superuser
-    finvia_test role, enforces read-only transactions, and runs Finvia.Api --verify-audit
-    --historical for every company in the database.
+    finvia_test role, enforces read-only transactions, validates all 112 unique company ULIDs,
+    reconciles total verified audit entries against 47, and runs Finvia.Api --verify-audit
+    --historical for every company.
 
     Reports strict-valid, historical-compatible, invalid, and execution-error counts separately
     and preserves full logs under artifacts/audit-verification/<UTC run stamp>/.
@@ -21,6 +22,10 @@ param(
     [string]$Role = 'finvia_test',
 
     [string]$CompanyIdsFile = '',
+
+    [int]$ExpectedCompanyCount = 112,
+
+    [int]$ExpectedAuditEntries = 47,
 
     [string]$PsqlPath = 'C:\Program Files\PostgreSQL\18\bin\psql.exe'
 )
@@ -77,6 +82,44 @@ function New-ConnectionString {
     return $builder.ConnectionString
 }
 
+function Import-ValidatedCompanyIds {
+    param(
+        [Parameter(Mandatory)][string[]]$RawLines,
+        [Parameter(Mandatory)][int]$ExpectedCount
+    )
+
+    $cleaned = @()
+    $lineNumber = 0
+    foreach ($line in $RawLines) {
+        $lineNumber++
+        $trimmed = $line.Trim()
+        if ([string]::IsNullOrWhiteSpace($trimmed)) {
+            continue
+        }
+
+        if ($trimmed -notmatch '^[0-9A-HJKMNP-TV-Z]{26}$') {
+            throw "Malformed company ULID at line ${lineNumber}: '$trimmed'."
+        }
+
+        $cleaned += $trimmed
+    }
+
+    if ($cleaned.Count -eq 0) {
+        throw 'Company ID list is empty.'
+    }
+
+    $unique = @($cleaned | Select-Object -Unique)
+    if ($unique.Count -ne $cleaned.Count) {
+        throw "Duplicate company ULID(s) detected (total=$($cleaned.Count), unique=$($unique.Count))."
+    }
+
+    if ($unique.Count -ne $ExpectedCount) {
+        throw "Expected exactly $ExpectedCount unique company ULID(s), found $($unique.Count)."
+    }
+
+    return $unique
+}
+
 try {
     Write-Host '=== Finvia Read-Only Historical Audit Verification ===' -ForegroundColor Cyan
     Write-Host "Target:   127.0.0.1:5432/finvia_restore_check (role: $Role)"
@@ -118,13 +161,13 @@ try {
         throw "Role '$Role' is SUPERUSER. Refusing superuser execution."
     }
 
-    $companyIds = @()
+    $rawCompanyLines = @()
     if (-not [string]::IsNullOrWhiteSpace($CompanyIdsFile)) {
         if (-not (Test-Path -LiteralPath $CompanyIdsFile)) {
             throw "CompanyIdsFile not found at '$CompanyIdsFile'."
         }
 
-        $companyIds = @(Get-Content -LiteralPath $CompanyIdsFile | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $rawCompanyLines = @(Get-Content -LiteralPath $CompanyIdsFile)
     }
     else {
         $listSql = "BEGIN READ ONLY; SELECT company_id FROM public.plt_company ORDER BY company_id; COMMIT;"
@@ -134,9 +177,8 @@ try {
             throw ("Company enumeration failed (exit {0}): {1}" -f $LASTEXITCODE, $diag)
         }
 
-        $companyIds = @($listOut | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[0-9A-HJKMNP-TV-Z]{26}$' })
-
-        if ($companyIds.Count -eq 0) {
+        $rawCompanyLines = @($listOut)
+        if (@($rawCompanyLines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -eq 0) {
             $estSql = "BEGIN READ ONLY; SELECT coalesce(n_live_tup, 0) FROM pg_stat_user_tables WHERE schemaname = 'public' AND relname = 'plt_company'; COMMIT;"
             $estOut = ($estSql | & $PsqlPath -X -q -t -A -w -h 127.0.0.1 -p 5432 -U $Role -d finvia_restore_check -v ON_ERROR_STOP=1 2> $stderrFile) | Select-Object -First 1
             if ($LASTEXITCODE -ne 0) {
@@ -144,14 +186,13 @@ try {
             }
 
             if ([int]$estOut -gt 0 -and $fields[3] -eq 'false') {
-                throw ("Role '$Role' has rolbypassrls=false, so FORCE ROW LEVEL SECURITY returned 0 company_id rows from plt_company (estimated live rows: $estOut). Export company IDs to a file and pass -CompanyIdsFile <path>.")
+                throw ("Role '$Role' has rolbypassrls=false, so FORCE ROW LEVEL SECURITY returned 0 company_id rows from plt_company (estimated live rows: $estOut). Export all $ExpectedCompanyCount company IDs read-only and pass -CompanyIdsFile <path>.")
             }
-
-            throw 'No companies found in finvia_restore_check.plt_company.'
         }
     }
 
-    Write-Host ("Discovered {0} company record(s) to verify." -f $companyIds.Count) -ForegroundColor Green
+    $companyIds = Import-ValidatedCompanyIds -RawLines $rawCompanyLines -ExpectedCount $ExpectedCompanyCount
+    Write-Host ("Validated {0} unique company ULID(s)." -f $companyIds.Count) -ForegroundColor Green
 
     & dotnet build $apiProject --configuration $Configuration --no-restore -m:1 -p:UseSharedCompilation=false
     if ($LASTEXITCODE -ne 0) {
@@ -173,6 +214,7 @@ try {
     $historicalCompat = 0
     $invalid = 0
     $executionErrors = 0
+    $totalVerifiedEntries = 0
 
     foreach ($cid in $companyIds) {
         $stdoutFile = Join-Path $evidenceDir ("verify-{0}.out" -f $cid)
@@ -190,32 +232,42 @@ try {
 
         Add-Content -LiteralPath $detailsLog -Value ("[{0}] exit={1}`n{2}{3}" -f $cid, $proc.ExitCode, $outText, $errText)
 
-        if ($proc.ExitCode -notin @(0, 1)) {
+        $connMatch = [regex]::Match($outText, 'CONNECTION:\s*Database=([^,]+),\s*User=([^,]+),\s*ReadOnly=([^\r\n]+)')
+        $strictMatch = [regex]::Match($outText, 'STRICT:\s*IsValid=(True|False),\s*Entries=(\d+),\s*FirstBrokenSeq=([^\r\n]+)')
+        $histMatch = [regex]::Match($outText, 'HISTORICAL_COMPAT:\s*IsValid=(True|False),\s*Entries=(\d+),\s*FirstBrokenSeq=([^,]+),\s*LegacySubMicrosecondMatches=(\d+)')
+
+        if ($proc.ExitCode -notin @(0, 1) -or -not $connMatch.Success -or -not $strictMatch.Success -or -not $histMatch.Success) {
             $executionErrors++
             Add-Content -LiteralPath $summaryLog -Value ("{0}`tEXECUTION_ERROR`texit={1}" -f $cid, $proc.ExitCode)
             continue
         }
 
-        $strictMatch = [regex]::Match($outText, 'STRICT:\s*IsValid=(True|False),\s*Entries=(\d+),\s*FirstBrokenSeq=([^\r\n]+)')
-        $histMatch = [regex]::Match($outText, 'HISTORICAL_COMPAT:\s*IsValid=(True|False),\s*Entries=(\d+),\s*FirstBrokenSeq=([^,]+),\s*LegacySubMicrosecondMatches=(\d+)')
-
-        if (-not $strictMatch.Success -or -not $histMatch.Success) {
+        if ($connMatch.Groups[1].Value -ne 'finvia_restore_check' -or $connMatch.Groups[2].Value -ne $Role -or $connMatch.Groups[3].Value -ne 'on') {
             $executionErrors++
-            Add-Content -LiteralPath $summaryLog -Value ("{0}`tEXECUTION_ERROR`tmissing_expected_output" -f $cid)
+            Add-Content -LiteralPath $summaryLog -Value ("{0}`tEXECUTION_ERROR`tconnection_mismatch" -f $cid)
             continue
         }
 
         $isStrictValid = $strictMatch.Groups[1].Value -eq 'True'
         $isHistValid = $histMatch.Groups[1].Value -eq 'True'
-        $entries = $histMatch.Groups[2].Value
+        $entries = [int]$histMatch.Groups[2].Value
         $legacyMatches = [int]$histMatch.Groups[4].Value
+
+        # Enforce consistent CLI exit code vs parsed verification outcome.
+        if (($proc.ExitCode -eq 0 -and -not $isHistValid) -or ($proc.ExitCode -eq 1 -and $isHistValid)) {
+            $executionErrors++
+            Add-Content -LiteralPath $summaryLog -Value ("{0}`tEXECUTION_ERROR`texit_result_mismatch" -f $cid)
+            continue
+        }
 
         if ($isStrictValid) {
             $strictValid++
+            $totalVerifiedEntries += $entries
             Add-Content -LiteralPath $summaryLog -Value ("{0}`tSTRICT_VALID`tentries={1}" -f $cid, $entries)
         }
         elseif ($isHistValid) {
             $historicalCompat++
+            $totalVerifiedEntries += $entries
             Add-Content -LiteralPath $summaryLog -Value ("{0}`tHISTORICAL_COMPATIBLE`tentries={1}`tlegacy_matches={2}" -f $cid, $entries, $legacyMatches)
         }
         else {
@@ -224,12 +276,16 @@ try {
         }
     }
 
+    $entriesMatch = ($totalVerifiedEntries -eq $ExpectedAuditEntries)
     $report = @(
         "TotalCompanies=$($companyIds.Count)",
         "StrictValid=$strictValid",
         "HistoricalCompatible=$historicalCompat",
         "Invalid=$invalid",
-        "ExecutionErrors=$executionErrors"
+        "ExecutionErrors=$executionErrors",
+        "TotalVerifiedEntries=$totalVerifiedEntries",
+        "ExpectedAuditEntries=$ExpectedAuditEntries",
+        "EntryCountReconciled=$entriesMatch"
     )
     Set-Content -LiteralPath (Join-Path $evidenceDir 'counts.txt') -Value $report -Encoding UTF8
 
@@ -238,7 +294,7 @@ try {
     $report | ForEach-Object { Write-Host $_ }
     Write-Host "Evidence saved to: $evidenceDir"
 
-    if ($invalid -eq 0 -and $executionErrors -eq 0) {
+    if ($invalid -eq 0 -and $executionErrors -eq 0 -and $entriesMatch) {
         $exitCode = 0
     }
     else {

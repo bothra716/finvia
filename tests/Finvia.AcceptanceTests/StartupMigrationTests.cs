@@ -75,6 +75,20 @@ public sealed class StartupMigrationTests
             var invalidExit = await AuditVerificationCommand.RunAsync(factory.Services, ["--verify-audit", "--company", "not-a-ulid"]);
             Assert.Equal(1, invalidExit);
 
+            // A nonexistent or RLS-invisible company must fail rather than pass as an empty chain.
+            var missingCompanyExit = await AuditVerificationCommand.RunAsync(factory.Services, ["--verify-audit", "--company", companyId.Value, "--historical"]);
+            Assert.Equal(1, missingCompanyExit);
+
+            using (var scope = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.CreateScope(factory.Services))
+            {
+                var companyScope = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<Finvia.Persistence.Tenancy.CompanyScope>(scope.ServiceProvider);
+                var companies = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<Finvia.Modules.Platform.Infrastructure.CompanyService>(scope.ServiceProvider);
+                using (companyScope.Enter(companyId))
+                {
+                    await companies.CreateAsync(companyId, "AUDIT-CLI", "Audit CLI Test Co", new DateOnly(2026, 4, 1), actorId);
+                }
+            }
+
             var emptyExit = await AuditVerificationCommand.RunAsync(factory.Services, ["--verify-audit", "--company", companyId.Value, "--historical"]);
             Assert.Equal(0, emptyExit);
         }

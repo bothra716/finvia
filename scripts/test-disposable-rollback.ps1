@@ -8,11 +8,10 @@
     finvia_owner. Refuses finvia_test, finvia_restore_check, postgres, template0, template1, or any
     non-empty database.
 
-    Does NOT pass protected database connections, does NOT use SQL-inspection fallback, and does NOT
-    automatically drop finvia_disposable_m1 after testing.
-
-    Captures TRX, console.log, and post-test catalogue verification under
-    artifacts/postgres-disposable/<UTC run stamp>/.
+    Removes any inherited FINVIA_POSTGRES / FINVIA_POSTGRES_OWNER environment variables from the
+    test subprocess, requires explicit disposable authorization, requires live rollback/reapplication
+    evidence (not SQL-inspection fallback), verifies the exact 5 migration IDs and all 4 enabled
+    append-only triggers, and preserves finvia_disposable_m1 afterward.
 #>
 [CmdletBinding()]
 param(
@@ -46,6 +45,9 @@ if ($protected -contains $Database.ToLowerInvariant() -or $Database -ne 'finvia_
 }
 
 $previousDisposable = [Environment]::GetEnvironmentVariable('FINVIA_POSTGRES_DISPOSABLE', 'Process')
+$previousAuthorized = [Environment]::GetEnvironmentVariable('FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED', 'Process')
+$previousPostgres = [Environment]::GetEnvironmentVariable('FINVIA_POSTGRES', 'Process')
+$previousOwnerPostgres = [Environment]::GetEnvironmentVariable('FINVIA_POSTGRES_OWNER', 'Process')
 $previousPgPassword = [Environment]::GetEnvironmentVariable('PGPASSWORD', 'Process')
 
 $allocations = New-Object System.Collections.Generic.List[IntPtr]
@@ -74,6 +76,58 @@ function New-ConnectionString {
     $builder['Username'] = $User
     $builder['Password'] = ConvertFrom-SecureStringToPlain -Secret $Password
     return $builder.ConnectionString
+}
+
+function Assert-DisposableEvidence {
+    param(
+        [Parameter(Mandatory)][string]$TrxPath,
+        [Parameter(Mandatory)][string]$ConsoleLogPath,
+        [Parameter(Mandatory)][string[]]$AppliedMigrations
+    )
+
+    if (-not (Test-Path -LiteralPath $TrxPath)) {
+        throw "Missing TRX evidence at '$TrxPath'."
+    }
+
+    [xml]$trx = Get-Content -LiteralPath $TrxPath -Raw
+    $counters = $trx.TestRun.ResultSummary.Counters
+    if ($trx.TestRun.ResultSummary.outcome -ne 'Completed' -or [int]$counters.passed -ne 1 -or [int]$counters.failed -ne 0 -or [int]$counters.notExecuted -ne 0) {
+        throw "Unexpected TRX counters: outcome=$($trx.TestRun.ResultSummary.outcome), passed=$($counters.passed), failed=$($counters.failed), notExecuted=$($counters.notExecuted)."
+    }
+
+    $results = @($trx.TestRun.Results.UnitTestResult)
+    $targetResult = $results | Where-Object {
+        $_.outcome -eq 'Passed' -and $_.testName -like '*InitialCreate_rollback_drops_append_only_function_and_reapplication_succeeds*'
+    } | Select-Object -First 1
+
+    if ($null -eq $targetResult) {
+        throw 'TRX is missing passed test identity InitialCreate_rollback_drops_append_only_function_and_reapplication_succeeds.'
+    }
+
+    $stdOut = ''
+    if ($null -ne $targetResult.Output -and $null -ne $targetResult.Output.StdOut) {
+        $stdOut = [string]$targetResult.Output.StdOut
+    }
+    elseif (Test-Path -LiteralPath $ConsoleLogPath) {
+        $stdOut = Get-Content -LiteralPath $ConsoleLogPath -Raw
+    }
+
+    if ($stdOut -notlike '*LIVE_DISPOSABLE_ROLLBACK_EVIDENCE:*') {
+        throw 'Missing LIVE_DISPOSABLE_ROLLBACK_EVIDENCE marker; refusing SQL-inspection fallback as live verification.'
+    }
+
+    $expectedMigrations = @(
+        '20261130122056_InitialCreate',
+        '20261130130343_AddAuditCheckpoint',
+        '20261130134050_AddStatutoryParameterRangeChecks',
+        '20261201131502_AddSessionFamilyId',
+        '20261201134444_AddCommandIdempotencyRequestHash'
+    )
+
+    $actualMigrations = @($AppliedMigrations | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if (($actualMigrations -join ',') -ne ($expectedMigrations -join ',')) {
+        throw ("Applied migrations mismatch. Expected [{0}], found [{1}]." -f ($expectedMigrations -join ', '), ($actualMigrations -join ', '))
+    }
 }
 
 try {
@@ -154,7 +208,10 @@ END
     $trxPath = Join-Path $evidenceDir 'DisposableRollback.trx'
     $consoleLog = Join-Path $evidenceDir 'console.log'
 
+    # Strip any inherited protected database connections from the test subprocess environment.
+    Remove-Item Env:FINVIA_POSTGRES, Env:FINVIA_POSTGRES_OWNER -ErrorAction SilentlyContinue
     $env:FINVIA_POSTGRES_DISPOSABLE = New-ConnectionString -User 'finvia_owner' -Password $ownerSecret -DatabaseName $Database
+    $env:FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED = 'I_APPROVE_DISPOSABLE_ROLLBACK_ON_finvia_disposable_m1'
 
     $stdoutFile = "$consoleLog.stdout"
     $stderrTestFile = "$consoleLog.stderr"
@@ -181,17 +238,7 @@ END
         Remove-Item -LiteralPath $stdoutFile, $stderrTestFile -Force -ErrorAction SilentlyContinue
     }
 
-    if (-not (Test-Path -LiteralPath $trxPath)) {
-        throw "Missing TRX file at '$trxPath'."
-    }
-
-    [xml]$trx = Get-Content -LiteralPath $trxPath -Raw
-    $counters = $trx.TestRun.ResultSummary.Counters
-    if ($trx.TestRun.ResultSummary.outcome -ne 'Completed' -or [int]$counters.passed -ne 1 -or [int]$counters.failed -ne 0 -or [int]$counters.notExecuted -ne 0) {
-        throw "Unexpected TRX counters: outcome=$($trx.TestRun.ResultSummary.outcome), passed=$($counters.passed), failed=$($counters.failed), notExecuted=$($counters.notExecuted)."
-    }
-
-    # Verify post-reapplication migrations, tables, function, and triggers directly in PostgreSQL.
+    # Verify post-reapplication migrations, tables, function, and enabled triggers on intended tables.
     $postVerifySql = @"
 DO `$verify`$
 DECLARE
@@ -225,26 +272,24 @@ BEGIN
     JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = 'public'
       AND NOT t.tgisinternal
-      AND t.tgname IN (
-          'trg_plt_audit_event_no_update',
-          'trg_plt_audit_event_no_delete',
-          'trg_plt_audit_checkpoint_no_update',
-          'trg_plt_audit_checkpoint_no_delete'
-      );
+      AND t.tgenabled = 'O'
+      AND ((c.relname = 'plt_audit_event' AND t.tgname IN ('trg_plt_audit_event_no_update', 'trg_plt_audit_event_no_delete'))
+        OR (c.relname = 'plt_audit_checkpoint' AND t.tgname IN ('trg_plt_audit_checkpoint_no_update', 'trg_plt_audit_checkpoint_no_delete')));
     IF trg_count <> 4 THEN
-        RAISE EXCEPTION 'Post-test check failed: expected 4 append-only triggers, found %', trg_count;
+        RAISE EXCEPTION 'Post-test check failed: expected 4 enabled append-only triggers on intended tables, found %', trg_count;
     END IF;
 END
 `$verify`$;
 SELECT "MigrationId" FROM public."__EFMigrationsHistory" ORDER BY "MigrationId";
 "@
 
-    $postOut = $postVerifySql | & $PsqlPath -X -q -t -A -w -h 127.0.0.1 -p 5432 -U finvia_owner -d $Database -v ON_ERROR_STOP=1 2> $stderrFile
+    $postOut = @($postVerifySql | & $PsqlPath -X -q -t -A -w -h 127.0.0.1 -p 5432 -U finvia_owner -d $Database -v ON_ERROR_STOP=1 2> $stderrFile)
     if ($LASTEXITCODE -ne 0) {
         $diag = if (Test-Path -LiteralPath $stderrFile) { Get-Content -LiteralPath $stderrFile -Raw } else { '' }
         throw ("Post-reapplication verification failed (exit {0}): {1}" -f $LASTEXITCODE, $diag)
     }
 
+    Assert-DisposableEvidence -TrxPath $trxPath -ConsoleLogPath $consoleLog -AppliedMigrations $postOut
     Set-Content -LiteralPath (Join-Path $evidenceDir 'post-migrations.txt') -Value $postOut -Encoding UTF8
 
     Write-Host ''
@@ -267,6 +312,9 @@ finally {
     $allocations.Clear()
 
     [Environment]::SetEnvironmentVariable('FINVIA_POSTGRES_DISPOSABLE', $previousDisposable, 'Process')
+    [Environment]::SetEnvironmentVariable('FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED', $previousAuthorized, 'Process')
+    [Environment]::SetEnvironmentVariable('FINVIA_POSTGRES', $previousPostgres, 'Process')
+    [Environment]::SetEnvironmentVariable('FINVIA_POSTGRES_OWNER', $previousOwnerPostgres, 'Process')
     [Environment]::SetEnvironmentVariable('PGPASSWORD', $previousPgPassword, 'Process')
 
     if (Test-Path -LiteralPath $stderrFile) {

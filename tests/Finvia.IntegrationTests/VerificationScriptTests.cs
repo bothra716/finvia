@@ -1,0 +1,228 @@
+using System.Diagnostics;
+using System.Text;
+using Finvia.Kernel.Primitives;
+
+namespace Finvia.IntegrationTests;
+
+/// <summary>
+/// Regression tests for <c>scripts/verify-historical-audit.ps1</c>,
+/// <c>scripts/test-disposable-rollback.ps1</c>, and <see cref="PostgresRoleSeparationTests.ValidateDisposableTarget"/>.
+/// </summary>
+public sealed class VerificationScriptTests
+{
+    private const string ValidAuth = "I_APPROVE_DISPOSABLE_ROLLBACK_ON_finvia_disposable_m1";
+
+    [Fact]
+    public void Import_ValidatedCompanyIds_rejects_empty_incomplete_duplicate_and_malformed_input()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var (emptyExit, emptyOut) = RunImportValidatedCompanyIds([], expectedCount: 112);
+        Assert.NotEqual(0, emptyExit);
+        Assert.Contains("empty", emptyOut, StringComparison.OrdinalIgnoreCase);
+
+        var ulids111 = Enumerable.Range(0, 111).Select(_ => Ulid.New().Value).ToArray();
+        var (incompleteExit, incompleteOut) = RunImportValidatedCompanyIds(ulids111, expectedCount: 112);
+        Assert.NotEqual(0, incompleteExit);
+        Assert.Contains("Expected exactly 112", incompleteOut, StringComparison.Ordinal);
+
+        var duplicate = ulids111.Append(ulids111[0]).ToArray();
+        var (dupExit, dupOut) = RunImportValidatedCompanyIds(duplicate, expectedCount: 112);
+        Assert.NotEqual(0, dupExit);
+        Assert.Contains("Duplicate company ULID", dupOut, StringComparison.Ordinal);
+
+        var malformed = ulids111.Append("not-a-valid-ulid").ToArray();
+        var (malExit, malOut) = RunImportValidatedCompanyIds(malformed, expectedCount: 112);
+        Assert.NotEqual(0, malExit);
+        Assert.Contains("Malformed company ULID", malOut, StringComparison.Ordinal);
+
+        var ulids112 = Enumerable.Range(0, 112).Select(_ => Ulid.New().Value).ToArray();
+        var (okExit, okOut) = RunImportValidatedCompanyIds(ulids112, expectedCount: 112);
+        Assert.True(okExit == 0, $"Expected exit 0 for 112 valid ULIDs, got {okExit}: {okOut}");
+        Assert.Contains("COUNT=112", okOut, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("Host=127.0.0.1;Port=5432;Database=finvia_test;Username=finvia_owner", ValidAuth)]
+    [InlineData("Host=127.0.0.1;Port=5432;Database=finvia_restore_check;Username=finvia_owner", ValidAuth)]
+    [InlineData("Host=127.0.0.1;Port=5432;Database=postgres;Username=finvia_owner", ValidAuth)]
+    [InlineData("Host=127.0.0.1;Port=5432;Database=finvia_disposable_other;Username=finvia_owner", ValidAuth)]
+    [InlineData("Host=db.example.com;Port=5432;Database=finvia_disposable_m1;Username=finvia_owner", ValidAuth)]
+    [InlineData("Host=127.0.0.1;Port=5433;Database=finvia_disposable_m1;Username=finvia_owner", ValidAuth)]
+    [InlineData("Host=127.0.0.1;Port=5432;Database=finvia_disposable_m1;Username=postgres", ValidAuth)]
+    [InlineData("Host=127.0.0.1;Port=5432;Database=finvia_disposable_m1;Username=finvia_owner", null)]
+    [InlineData("Host=127.0.0.1;Port=5432;Database=finvia_disposable_m1;Username=finvia_owner", "wrong-token")]
+    public void ValidateDisposableTarget_rejects_protected_or_unauthorized_targets(
+        string connectionString,
+        string? authorization) =>
+        Assert.Throws<InvalidOperationException>(() =>
+            PostgresRoleSeparationTests.ValidateDisposableTarget(connectionString, authorization));
+
+    [Fact]
+    public void ValidateDisposableTarget_accepts_authorized_finvia_disposable_m1_target() =>
+        PostgresRoleSeparationTests.ValidateDisposableTarget(
+            "Host=127.0.0.1;Port=5432;Database=finvia_disposable_m1;Username=finvia_owner",
+            ValidAuth);
+
+    [Fact]
+    public void Assert_DisposableEvidence_prevents_false_success_without_live_marker_or_exact_migrations()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"finvia-disp-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        var exactMigrations = new[]
+        {
+            "20261130122056_InitialCreate",
+            "20261130130343_AddAuditCheckpoint",
+            "20261130134050_AddStatutoryParameterRangeChecks",
+            "20261201131502_AddSessionFamilyId",
+            "20261201134444_AddCommandIdempotencyRequestHash",
+        };
+
+        try
+        {
+            var consolePath = Path.Combine(tempDir, "console.log");
+            File.WriteAllText(consolePath, string.Empty, Encoding.UTF8);
+
+            // Missing live marker (SQL-inspection fallback must be rejected).
+            var fallbackTrx = Path.Combine(tempDir, "fallback.trx");
+            WriteDisposableTrx(fallbackTrx, includeIdentity: true, stdOut: "SQL inspection only");
+            var (fallbackExit, fallbackOut) = RunAssertDisposableEvidence(fallbackTrx, consolePath, exactMigrations);
+            Assert.NotEqual(0, fallbackExit);
+            Assert.Contains("LIVE_DISPOSABLE_ROLLBACK_EVIDENCE", fallbackOut, StringComparison.Ordinal);
+
+            // Missing test identity.
+            var missingIdTrx = Path.Combine(tempDir, "missing-id.trx");
+            WriteDisposableTrx(missingIdTrx, includeIdentity: false, stdOut: "LIVE_DISPOSABLE_ROLLBACK_EVIDENCE: ok");
+            var (missingIdExit, missingIdOut) = RunAssertDisposableEvidence(missingIdTrx, consolePath, exactMigrations);
+            Assert.NotEqual(0, missingIdExit);
+            Assert.Contains("missing passed test identity", missingIdOut, StringComparison.Ordinal);
+
+            // Wrong migration list.
+            var validTrx = Path.Combine(tempDir, "valid.trx");
+            WriteDisposableTrx(validTrx, includeIdentity: true, stdOut: "LIVE_DISPOSABLE_ROLLBACK_EVIDENCE: ok");
+            var (wrongMigExit, wrongMigOut) = RunAssertDisposableEvidence(validTrx, consolePath, exactMigrations.Take(4).ToArray());
+            Assert.NotEqual(0, wrongMigExit);
+            Assert.Contains("Applied migrations mismatch", wrongMigOut, StringComparison.Ordinal);
+
+            // Valid evidence.
+            var (okExit, okOut) = RunAssertDisposableEvidence(validTrx, consolePath, exactMigrations);
+            Assert.True(okExit == 0, $"Expected exit 0 for valid disposable evidence, got {okExit}: {okOut}");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private static (int ExitCode, string Output) RunImportValidatedCompanyIds(string[] lines, int expectedCount)
+    {
+        var scriptPath = FindScriptPath("verify-historical-audit.ps1");
+        var arrayLiteral = lines.Length == 0
+            ? "@()"
+            : "@(" + string.Join(", ", lines.Select(l => "'" + l.Replace("'", "''", StringComparison.Ordinal) + "'")) + ")";
+
+        var command = string.Join("; ",
+            "$ErrorActionPreference = 'Stop'",
+            $"$tokens = $null; $errors = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{scriptPath.Replace("'", "''", StringComparison.Ordinal)}', [ref]$tokens, [ref]$errors)",
+            "if ($errors.Count -gt 0) { throw ('Parse error: ' + ($errors | Out-String)) }",
+            "$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Import-ValidatedCompanyIds' }, $true)",
+            "if ($null -eq $fn) { throw 'Import-ValidatedCompanyIds not found' }",
+            ". ([scriptblock]::Create($fn.Extent.Text))",
+            $"$result = Import-ValidatedCompanyIds -RawLines {arrayLiteral} -ExpectedCount {expectedCount}",
+            "Write-Output ('COUNT=' + $result.Count)");
+
+        return RunPowerShell(command);
+    }
+
+    private static (int ExitCode, string Output) RunAssertDisposableEvidence(
+        string trxPath,
+        string consolePath,
+        string[] appliedMigrations)
+    {
+        var scriptPath = FindScriptPath("test-disposable-rollback.ps1");
+        var migLiteral = "@(" + string.Join(", ", appliedMigrations.Select(m => "'" + m.Replace("'", "''", StringComparison.Ordinal) + "'")) + ")";
+
+        var command = string.Join("; ",
+            "$ErrorActionPreference = 'Stop'",
+            $"$tokens = $null; $errors = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{scriptPath.Replace("'", "''", StringComparison.Ordinal)}', [ref]$tokens, [ref]$errors)",
+            "if ($errors.Count -gt 0) { throw ('Parse error: ' + ($errors | Out-String)) }",
+            "$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-DisposableEvidence' }, $true)",
+            "if ($null -eq $fn) { throw 'Assert-DisposableEvidence not found' }",
+            ". ([scriptblock]::Create($fn.Extent.Text))",
+            $"Assert-DisposableEvidence -TrxPath '{trxPath.Replace("'", "''", StringComparison.Ordinal)}' -ConsoleLogPath '{consolePath.Replace("'", "''", StringComparison.Ordinal)}' -AppliedMigrations {migLiteral}");
+
+        return RunPowerShell(command);
+    }
+
+    private static (int ExitCode, string Output) RunPowerShell(string command)
+    {
+        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(command));
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = "powershell.exe",
+            Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+
+        using var process = Process.Start(startInfo);
+        Assert.NotNull(process);
+
+        var stdout = process!.StandardOutput.ReadToEnd();
+        var stderr = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+
+        return (process.ExitCode, stdout + Environment.NewLine + stderr);
+    }
+
+    private static void WriteDisposableTrx(string path, bool includeIdentity, string stdOut)
+    {
+        var testName = includeIdentity
+            ? "Finvia.IntegrationTests.PostgresRoleSeparationTests.InitialCreate_rollback_drops_append_only_function_and_reapplication_succeeds"
+            : "Finvia.IntegrationTests.PostgresRoleSeparationTests.Other_test";
+
+        var xml = $"""
+            <?xml version="1.0" encoding="utf-8"?>
+            <TestRun id="{Guid.NewGuid()}" name="test" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+              <ResultSummary outcome="Completed">
+                <Counters total="1" executed="1" passed="1" failed="0" error="0" timeout="0" aborted="0" inconclusive="0" passedButRunAborted="0" notRunnable="0" notExecuted="0" disconnected="0" warning="0" completed="0" inProgress="0" pending="0" />
+              </ResultSummary>
+              <Results>
+                <UnitTestResult executionId="{Guid.NewGuid()}" testId="{Guid.NewGuid()}" testName="{testName}" outcome="Passed">
+                  <Output>
+                    <StdOut>{stdOut}</StdOut>
+                  </Output>
+                </UnitTestResult>
+              </Results>
+            </TestRun>
+            """;
+
+        File.WriteAllText(path, xml, Encoding.UTF8);
+    }
+
+    private static string FindScriptPath(string fileName)
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "Finvia.slnx")))
+        {
+            directory = directory.Parent;
+        }
+
+        Assert.NotNull(directory);
+        var path = Path.Combine(directory!.FullName, "scripts", fileName);
+        Assert.True(File.Exists(path), $"Expected script at '{path}'.");
+        return path;
+    }
+}

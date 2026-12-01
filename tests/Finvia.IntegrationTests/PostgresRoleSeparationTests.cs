@@ -61,11 +61,77 @@ public sealed class PostgresRoleSeparationTests
 
     public PostgresRoleSeparationTests(ITestOutputHelper output) => _output = output;
 
+    private const string DisposableAuthorizationEnvVar = "FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED";
+    private const string RequiredDisposableAuthorization = "I_APPROVE_DISPOSABLE_ROLLBACK_ON_finvia_disposable_m1";
+
     private static string RuntimeConnectionString =>
         Environment.GetEnvironmentVariable("FINVIA_POSTGRES") ?? string.Empty;
 
     private static string OwnerConnectionString =>
         Environment.GetEnvironmentVariable("FINVIA_POSTGRES_OWNER") ?? string.Empty;
+
+    /// <summary>
+    /// Validates a disposable PostgreSQL connection string and explicit authorization token before any
+    /// destructive migration operation is attempted.
+    /// </summary>
+    public static void ValidateDisposableTarget(string connectionString, string? authorizationToken)
+    {
+        if (!string.Equals(authorizationToken, RequiredDisposableAuthorization, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"Refusing destructive migration test: {DisposableAuthorizationEnvVar} must equal '{RequiredDisposableAuthorization}'.");
+        }
+
+        var builder = new NpgsqlConnectionStringBuilder(connectionString);
+        var candidateDb = builder.Database ?? string.Empty;
+        var host = builder.Host ?? string.Empty;
+        var user = builder.Username ?? string.Empty;
+
+        if (!string.Equals(candidateDb, "finvia_disposable_m1", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"Refusing destructive migration test on database '{candidateDb}'. Only 'finvia_disposable_m1' is permitted.");
+        }
+
+        if (!string.Equals(host, "127.0.0.1", StringComparison.Ordinal)
+            && !string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"Refusing destructive migration test on host '{host}'. Only localhost/127.0.0.1 is permitted.");
+        }
+
+        if (builder.Port != 5432)
+        {
+            throw new InvalidOperationException(
+                $"Refusing destructive migration test on port {builder.Port}. Only port 5432 is permitted.");
+        }
+
+        if (!string.Equals(user, "finvia_owner", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"Refusing destructive migration test as user '{user}'. Only 'finvia_owner' is permitted.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(OwnerConnectionString))
+        {
+            var ownerDbName = new NpgsqlConnectionStringBuilder(OwnerConnectionString).Database ?? string.Empty;
+            if (candidateDb.Equals(ownerDbName, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing destructive migration test on owner database '{candidateDb}'.");
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(RuntimeConnectionString))
+        {
+            var runtimeDbName = new NpgsqlConnectionStringBuilder(RuntimeConnectionString).Database ?? string.Empty;
+            if (candidateDb.Equals(runtimeDbName, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing destructive migration test on runtime database '{candidateDb}'.");
+            }
+        }
+    }
 
     [SkippableFact]
     public async Task The_runtime_role_owns_nothing_in_schema_public()
@@ -432,41 +498,9 @@ public sealed class PostgresRoleSeparationTests
         var disposableConnectionString = Environment.GetEnvironmentVariable("FINVIA_POSTGRES_DISPOSABLE");
         if (!string.IsNullOrWhiteSpace(disposableConnectionString))
         {
-            var disposableBuilder = new NpgsqlConnectionStringBuilder(disposableConnectionString);
-            var candidateDb = disposableBuilder.Database ?? string.Empty;
-
-            if (string.IsNullOrWhiteSpace(candidateDb)
-                || candidateDb.Equals("finvia_test", StringComparison.OrdinalIgnoreCase)
-                || candidateDb.Equals("finvia_restore_check", StringComparison.OrdinalIgnoreCase)
-                || candidateDb.Equals("postgres", StringComparison.OrdinalIgnoreCase)
-                || candidateDb.Equals("template0", StringComparison.OrdinalIgnoreCase)
-                || candidateDb.Equals("template1", StringComparison.OrdinalIgnoreCase)
-                || !candidateDb.StartsWith("finvia_disposable", StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidOperationException(
-                    $"Refusing destructive migration test on database '{candidateDb}'. " +
-                    "FINVIA_POSTGRES_DISPOSABLE must target a dedicated disposable database named 'finvia_disposable*'.");
-            }
-
-            if (!string.IsNullOrWhiteSpace(OwnerConnectionString))
-            {
-                var ownerDbName = new NpgsqlConnectionStringBuilder(OwnerConnectionString).Database ?? string.Empty;
-                if (candidateDb.Equals(ownerDbName, StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new InvalidOperationException(
-                        $"Refusing destructive migration test on owner database '{candidateDb}'.");
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(RuntimeConnectionString))
-            {
-                var runtimeDbName = new NpgsqlConnectionStringBuilder(RuntimeConnectionString).Database ?? string.Empty;
-                if (candidateDb.Equals(runtimeDbName, StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new InvalidOperationException(
-                        $"Refusing destructive migration test on runtime database '{candidateDb}'.");
-                }
-            }
+            ValidateDisposableTarget(
+                disposableConnectionString,
+                Environment.GetEnvironmentVariable(DisposableAuthorizationEnvVar));
 
             var disposableOptions = Finvia.Persistence.Providers.FinviaDbContextOptions.Build(
                 Finvia.Persistence.PersistenceProvider.PostgreSql,
@@ -483,26 +517,50 @@ public sealed class PostgresRoleSeparationTests
                 Finvia.Persistence.PersistenceProvider.PostgreSql);
 
             var liveDbName = Assert.Single(await ReadAsync(disposableDb, "SELECT current_database()"));
-            if (!liveDbName.StartsWith("finvia_disposable", StringComparison.OrdinalIgnoreCase)
-                || liveDbName.Equals("finvia_test", StringComparison.OrdinalIgnoreCase)
-                || liveDbName.Equals("finvia_restore_check", StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidOperationException(
-                    $"Refusing destructive migration test: server reported current_database() = '{liveDbName}'.");
-            }
+            var liveUser = Assert.Single(await ReadAsync(disposableDb, "SELECT current_user::text"));
+            var liveOwner = Assert.Single(await ReadAsync(
+                disposableDb,
+                "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = current_database()"));
+
+            Assert.Equal("finvia_disposable_m1", liveDbName);
+            Assert.Equal("finvia_owner", liveUser);
+            Assert.Equal("finvia_owner", liveOwner);
+
+            var existingRelations = await ReadAsync(
+                disposableDb,
+                "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace " +
+                "WHERE n.nspname = 'public' AND c.relkind IN ('r','p','v','m','f','S')");
+            Assert.Empty(existingRelations);
+
+            var existingFunctions = await ReadAsync(
+                disposableDb,
+                "SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace " +
+                "WHERE n.nspname = 'public'");
+            Assert.Empty(existingFunctions);
 
             var disposableMigrator = disposableDb.GetService<IMigrator>();
             await disposableMigrator.MigrateAsync();
+            var appliedInitial = (await disposableDb.Database.GetAppliedMigrationsAsync()).ToList();
+            Assert.Equal(5, appliedInitial.Count);
+
             await disposableMigrator.MigrateAsync("0");
 
-            var remaining = await ReadAsync(
+            var remainingFunctions = await ReadAsync(
                 disposableDb,
                 "SELECT p.proname FROM pg_proc p " +
                 "JOIN pg_namespace n ON n.oid = p.pronamespace " +
                 "WHERE n.nspname = 'public' AND p.proname = 'plt_audit_event_append_only'");
-            Assert.Empty(remaining);
+            Assert.Empty(remainingFunctions);
+
+            var remainingTables = await ReadAsync(
+                disposableDb,
+                "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace " +
+                "WHERE n.nspname = 'public' AND c.relkind IN ('r','p')");
+            Assert.Empty(remainingTables);
 
             await disposableMigrator.MigrateAsync();
+            var reapplied = (await disposableDb.Database.GetAppliedMigrationsAsync()).ToList();
+            Assert.Equal(5, reapplied.Count);
 
             var restored = await ReadAsync(
                 disposableDb,
@@ -510,6 +568,9 @@ public sealed class PostgresRoleSeparationTests
                 "JOIN pg_namespace n ON n.oid = p.pronamespace " +
                 "WHERE n.nspname = 'public' AND p.proname = 'plt_audit_event_append_only'");
             Assert.Single(restored);
+
+            _output.WriteLine(
+                $"LIVE_DISPOSABLE_ROLLBACK_EVIDENCE: db={liveDbName}, initial={appliedInitial.Count}, rollback_to_0_tables=0, rollback_to_0_fn=0, reapplied={reapplied.Count}");
             return;
         }
 
