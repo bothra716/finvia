@@ -429,47 +429,10 @@ public sealed class PostgresRoleSeparationTests
     [SkippableFact]
     public async Task InitialCreate_rollback_drops_append_only_function_and_reapplication_succeeds()
     {
-        RequireSeparatedRoles();
-
-        var ownerOptions = Finvia.Persistence.Providers.FinviaDbContextOptions.Build(
-            Finvia.Persistence.PersistenceProvider.PostgreSql,
-            OwnerConnectionString);
-
-        await using var ownerDb = new FinviaDbContext(
-            ownerOptions,
-            new Finvia.Persistence.Tenancy.CompanyScope(),
-            [
-                new Finvia.Persistence.Model.CompanyModel(),
-                new Finvia.Modules.Platform.Infrastructure.PlatformModel(),
-                new Finvia.Modules.Security.Infrastructure.SecurityModel(),
-            ],
-            Finvia.Persistence.PersistenceProvider.PostgreSql);
-
-        // Non-destructive verification on finvia_test: never roll back or drop the shared test schema.
-        var pending = await ownerDb.Database.GetPendingMigrationsAsync();
-        Assert.Empty(pending);
-
-        var functionOwners = await ReadAsync(
-            ownerDb,
-            "SELECT pg_get_userbyid(p.proowner) FROM pg_proc p " +
-            "JOIN pg_namespace n ON n.oid = p.pronamespace " +
-            "WHERE n.nspname = 'public' AND p.proname = 'plt_audit_event_append_only'");
-        Assert.Equal("finvia_owner", Assert.Single(functionOwners));
-
-        var migrator = ownerDb.GetService<IMigrator>();
-        var downScript = migrator.GenerateScript(fromMigration: "20261130122056_InitialCreate", toMigration: "0");
-        var upScript = migrator.GenerateScript(fromMigration: "0", toMigration: "20261130122056_InitialCreate");
-
-        Assert.Contains("DROP FUNCTION IF EXISTS plt_audit_event_append_only();", downScript, StringComparison.Ordinal);
-        Assert.Contains("CREATE FUNCTION plt_audit_event_append_only()", upScript, StringComparison.Ordinal);
-
-        // When an isolated disposable database is configured, verify its identity and run live rollback + reapplication.
         var disposableConnectionString = Environment.GetEnvironmentVariable("FINVIA_POSTGRES_DISPOSABLE");
         if (!string.IsNullOrWhiteSpace(disposableConnectionString))
         {
             var disposableBuilder = new NpgsqlConnectionStringBuilder(disposableConnectionString);
-            var ownerBuilder = new NpgsqlConnectionStringBuilder(OwnerConnectionString);
-            var runtimeBuilder = new NpgsqlConnectionStringBuilder(RuntimeConnectionString);
             var candidateDb = disposableBuilder.Database ?? string.Empty;
 
             if (string.IsNullOrWhiteSpace(candidateDb)
@@ -478,13 +441,31 @@ public sealed class PostgresRoleSeparationTests
                 || candidateDb.Equals("postgres", StringComparison.OrdinalIgnoreCase)
                 || candidateDb.Equals("template0", StringComparison.OrdinalIgnoreCase)
                 || candidateDb.Equals("template1", StringComparison.OrdinalIgnoreCase)
-                || candidateDb.Equals(ownerBuilder.Database, StringComparison.OrdinalIgnoreCase)
-                || candidateDb.Equals(runtimeBuilder.Database, StringComparison.OrdinalIgnoreCase)
                 || !candidateDb.StartsWith("finvia_disposable", StringComparison.OrdinalIgnoreCase))
             {
                 throw new InvalidOperationException(
                     $"Refusing destructive migration test on database '{candidateDb}'. " +
                     "FINVIA_POSTGRES_DISPOSABLE must target a dedicated disposable database named 'finvia_disposable*'.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(OwnerConnectionString))
+            {
+                var ownerDbName = new NpgsqlConnectionStringBuilder(OwnerConnectionString).Database ?? string.Empty;
+                if (candidateDb.Equals(ownerDbName, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing destructive migration test on owner database '{candidateDb}'.");
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(RuntimeConnectionString))
+            {
+                var runtimeDbName = new NpgsqlConnectionStringBuilder(RuntimeConnectionString).Database ?? string.Empty;
+                if (candidateDb.Equals(runtimeDbName, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing destructive migration test on runtime database '{candidateDb}'.");
+                }
             }
 
             var disposableOptions = Finvia.Persistence.Providers.FinviaDbContextOptions.Build(
@@ -529,7 +510,42 @@ public sealed class PostgresRoleSeparationTests
                 "JOIN pg_namespace n ON n.oid = p.pronamespace " +
                 "WHERE n.nspname = 'public' AND p.proname = 'plt_audit_event_append_only'");
             Assert.Single(restored);
+            return;
         }
+
+        RequireSeparatedRoles();
+
+        var ownerOptions = Finvia.Persistence.Providers.FinviaDbContextOptions.Build(
+            Finvia.Persistence.PersistenceProvider.PostgreSql,
+            OwnerConnectionString);
+
+        await using var ownerDb = new FinviaDbContext(
+            ownerOptions,
+            new Finvia.Persistence.Tenancy.CompanyScope(),
+            [
+                new Finvia.Persistence.Model.CompanyModel(),
+                new Finvia.Modules.Platform.Infrastructure.PlatformModel(),
+                new Finvia.Modules.Security.Infrastructure.SecurityModel(),
+            ],
+            Finvia.Persistence.PersistenceProvider.PostgreSql);
+
+        // Non-destructive verification on finvia_test: never roll back or drop the shared test schema.
+        var pending = await ownerDb.Database.GetPendingMigrationsAsync();
+        Assert.Empty(pending);
+
+        var functionOwners = await ReadAsync(
+            ownerDb,
+            "SELECT pg_get_userbyid(p.proowner) FROM pg_proc p " +
+            "JOIN pg_namespace n ON n.oid = p.pronamespace " +
+            "WHERE n.nspname = 'public' AND p.proname = 'plt_audit_event_append_only'");
+        Assert.Equal("finvia_owner", Assert.Single(functionOwners));
+
+        var migrator = ownerDb.GetService<IMigrator>();
+        var downScript = migrator.GenerateScript(fromMigration: "20261130122056_InitialCreate", toMigration: "0");
+        var upScript = migrator.GenerateScript(fromMigration: "0", toMigration: "20261130122056_InitialCreate");
+
+        Assert.Contains("DROP FUNCTION IF EXISTS plt_audit_event_append_only();", downScript, StringComparison.Ordinal);
+        Assert.Contains("CREATE FUNCTION plt_audit_event_append_only()", upScript, StringComparison.Ordinal);
     }
 
     private static void RequireSeparatedRoles()
