@@ -150,6 +150,124 @@ function Assert-DatabaseIdentity {
     }
 }
 
+function Invoke-DotnetTest {
+    param(
+        [Parameter(Mandatory)][string[]]$Arguments,
+        [Parameter(Mandatory)][string]$LogPath
+    )
+
+    $quoted = $Arguments | ForEach-Object {
+        if ($_ -match '[\s";]') {
+            '"' + ($_ -replace '"', '\"') + '"'
+        }
+        else {
+            $_
+        }
+    }
+
+    $stdoutFile = "$LogPath.stdout"
+    $stderrFile = "$LogPath.stderr"
+
+    try {
+        $proc = Start-Process -FilePath 'dotnet' `
+            -ArgumentList ($quoted -join ' ') `
+            -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput $stdoutFile `
+            -RedirectStandardError $stderrFile
+
+        $combined = @()
+        if (Test-Path -LiteralPath $stdoutFile) {
+            $stdoutText = Get-Content -LiteralPath $stdoutFile -Raw
+            if (-not [string]::IsNullOrEmpty($stdoutText)) {
+                $combined += $stdoutText.TrimEnd("`r", "`n")
+            }
+        }
+        if (Test-Path -LiteralPath $stderrFile) {
+            $stderrText = Get-Content -LiteralPath $stderrFile -Raw
+            if (-not [string]::IsNullOrWhiteSpace($stderrText)) {
+                $combined += $stderrText.TrimEnd("`r", "`n")
+            }
+        }
+
+        Set-Content -LiteralPath $LogPath -Value ($combined -join [Environment]::NewLine) -Encoding UTF8
+
+        if ($null -eq $proc -or -not $proc.HasExited) {
+            throw 'dotnet test did not exit cleanly.'
+        }
+
+        return [int]$proc.ExitCode
+    }
+    finally {
+        Remove-Item -LiteralPath $stdoutFile, $stderrFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Assert-TrxEvidence {
+    param(
+        [Parameter(Mandatory)][string]$TrxPath,
+        [Parameter(Mandatory)][string]$ProjectName,
+        [Parameter(Mandatory)][bool]$SeparatedRolesMode,
+        [Parameter(Mandatory)][bool]$FullSuiteMode
+    )
+
+    if (-not (Test-Path -LiteralPath $TrxPath)) {
+        throw "Missing TRX evidence for $ProjectName at '$TrxPath'. The test host did not complete."
+    }
+
+    [xml]$trx = Get-Content -LiteralPath $TrxPath -Raw
+    if ($null -eq $trx -or $null -eq $trx.TestRun -or $null -eq $trx.TestRun.ResultSummary) {
+        throw "Incomplete TRX evidence for $ProjectName at '$TrxPath': missing TestRun/ResultSummary."
+    }
+
+    $outcome = [string]$trx.TestRun.ResultSummary.outcome
+    if ($outcome -ne 'Completed') {
+        throw "TRX outcome for $ProjectName was '$outcome', expected 'Completed'."
+    }
+
+    $counters = $trx.TestRun.ResultSummary.Counters
+    if ($null -eq $counters) {
+        throw "Incomplete TRX evidence for $ProjectName at '$TrxPath': missing Counters."
+    }
+
+    $total = [int]$counters.total
+    $executed = [int]$counters.executed
+    $passed = [int]$counters.passed
+    $failed = [int]$counters.failed
+    $errorCount = [int]$counters.error
+    $timeout = [int]$counters.timeout
+    $aborted = [int]$counters.aborted
+    $notExecuted = [int]$counters.notExecuted
+
+    if ($total -le 0 -or $executed -le 0) {
+        throw "TRX for $ProjectName recorded no executed tests (total=$total, executed=$executed)."
+    }
+
+    if ($failed -ne 0 -or $errorCount -ne 0 -or $timeout -ne 0 -or $aborted -ne 0) {
+        throw ("TRX for {0} recorded failures (failed={1}, error={2}, timeout={3}, aborted={4})." -f `
+            $ProjectName, $failed, $errorCount, $timeout, $aborted)
+    }
+
+    if ($ProjectName -eq 'Finvia.IntegrationTests') {
+        $expectedMinPassed = if ($SeparatedRolesMode) {
+            if ($FullSuiteMode) { 71 } else { 30 }
+        }
+        else {
+            if ($FullSuiteMode) { 62 } else { 21 }
+        }
+
+        if ($SeparatedRolesMode -and $notExecuted -ne 0) {
+            throw "TRX for $ProjectName in -SeparatedRoles mode had $notExecuted skipped test(s); expected 0."
+        }
+
+        if ($passed -lt $expectedMinPassed) {
+            throw "TRX for $ProjectName recorded $passed passed test(s); expected at least $expectedMinPassed."
+        }
+    }
+    elseif ($notExecuted -ne 0 -or $passed -ne $total) {
+        throw "TRX for $ProjectName recorded passed=$passed, notExecuted=$notExecuted out of total=$total."
+    }
+}
+
 try {
     Write-Host '=== Finvia PostgreSQL conformance (testing only) ===' -ForegroundColor Cyan
     Write-Host "Evidence: $resultsDirectory"
@@ -227,6 +345,7 @@ try {
         New-Item -ItemType Directory -Path $projectResults -Force | Out-Null
 
         $consoleLog = Join-Path $projectResults 'console.log'
+        $trxPath = Join-Path $projectResults "$projectName.trx"
 
         $testArguments = @(
             'test', $project,
@@ -240,21 +359,22 @@ try {
             $testArguments += @('--filter', 'FullyQualifiedName~Postgres')
         }
 
-        # All streams go to a file rather than through a pipeline: a tee would put the exit code behind a
-        # pipeline, and PowerShell 5.1 turns native stderr into an error record when it is merged into the
-        # success stream. The file is rewritten as UTF-8 because `*>` defaults to UTF-16.
-        & dotnet @testArguments *> $consoleLog
-        $projectExitCode = $LASTEXITCODE
+        $projectExitCode = Invoke-DotnetTest -Arguments $testArguments -LogPath $consoleLog
 
         if (Test-Path -LiteralPath $consoleLog) {
-            $plain = Get-Content -LiteralPath $consoleLog -Raw
-            Set-Content -LiteralPath $consoleLog -Value $plain -Encoding UTF8
             Get-Content -LiteralPath $consoleLog -Tail 25 | Write-Host
         }
 
         if ($projectExitCode -ne 0) {
             $failedProjects += $projectName
+            continue
         }
+
+        Assert-TrxEvidence `
+            -TrxPath $trxPath `
+            -ProjectName $projectName `
+            -SeparatedRolesMode ([bool]$SeparatedRoles) `
+            -FullSuiteMode ([bool]$FullSuite)
     }
 
     if ($failedProjects.Count -gt 0) {
