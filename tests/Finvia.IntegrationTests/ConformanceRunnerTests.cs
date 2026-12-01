@@ -39,25 +39,25 @@ public sealed class ConformanceRunnerTests
             Assert.Contains("Missing TRX evidence", missingOut, StringComparison.Ordinal);
 
             var abortedTrx = Path.Combine(tempDir, "aborted.trx");
-            WriteTrx(abortedTrx, outcome: "Aborted", total: 30, executed: 2, passed: 2, failed: 0, aborted: 1, notExecuted: 0);
+            WriteTrx(abortedTrx, outcome: "Aborted", total: 35, executed: 2, passed: 2, failed: 0, aborted: 1, notExecuted: 0);
             var (abortedExit, abortedOut) = RunAssertTrxEvidence(abortedTrx, separatedRoles: true);
             Assert.NotEqual(0, abortedExit);
             Assert.Contains("expected 'Completed'", abortedOut, StringComparison.Ordinal);
 
             var skippedTrx = Path.Combine(tempDir, "skipped.trx");
-            WriteTrx(skippedTrx, outcome: "Completed", total: 30, executed: 30, passed: 21, failed: 0, aborted: 0, notExecuted: 9);
+            WriteTrx(skippedTrx, outcome: "Completed", total: 35, executed: 35, passed: 22, failed: 0, aborted: 0, notExecuted: 13);
             var (skippedExit, skippedOut) = RunAssertTrxEvidence(skippedTrx, separatedRoles: true);
             Assert.NotEqual(0, skippedExit);
             Assert.Contains("skipped test(s)", skippedOut, StringComparison.Ordinal);
 
             var undercountTrx = Path.Combine(tempDir, "undercount.trx");
-            WriteTrx(undercountTrx, outcome: "Completed", total: 21, executed: 21, passed: 21, failed: 0, aborted: 0, notExecuted: 0);
+            WriteTrx(undercountTrx, outcome: "Completed", total: 30, executed: 30, passed: 30, failed: 0, aborted: 0, notExecuted: 0);
             var (undercountExit, undercountOut) = RunAssertTrxEvidence(undercountTrx, separatedRoles: true);
             Assert.NotEqual(0, undercountExit);
-            Assert.Contains("expected at least 30", undercountOut, StringComparison.Ordinal);
+            Assert.Contains("expected at least 35", undercountOut, StringComparison.Ordinal);
 
             var validTrx = Path.Combine(tempDir, "valid.trx");
-            WriteTrx(validTrx, outcome: "Completed", total: 30, executed: 30, passed: 30, failed: 0, aborted: 0, notExecuted: 0);
+            WriteTrx(validTrx, outcome: "Completed", total: 35, executed: 35, passed: 35, failed: 0, aborted: 0, notExecuted: 0);
             var (validExit, validOut) = RunAssertTrxEvidence(validTrx, separatedRoles: true);
             Assert.True(validExit == 0, $"Expected exit code 0 for valid TRX, got {validExit}: {validOut}");
         }
