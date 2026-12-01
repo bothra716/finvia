@@ -123,6 +123,44 @@ public sealed class VerificationScriptTests
         }
     }
 
+    [Fact]
+    public void Get_AuditReconciliationReport_reconciles_valid_and_invalid_entries_and_fails_closed()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        // Observed snapshot: 75 strict + 29 historical-compatible (35 valid entries) + 8 invalid (12 invalid entries) = 47 total.
+        var (snapExit, snapOut) = RunGetAuditReconciliationReport(
+            totalCompanies: 112,
+            strictValid: 75,
+            historicalCompatible: 29,
+            invalid: 8,
+            executionErrors: 0,
+            validEntries: 35,
+            invalidEntries: 12,
+            expectedEntries: 47);
+        Assert.Equal(0, snapExit);
+        Assert.Contains("EXIT=1", snapOut, StringComparison.Ordinal);
+        Assert.Contains("TotalVerifiedValidEntries=35", snapOut, StringComparison.Ordinal);
+        Assert.Contains("TotalInvalidEntries=12", snapOut, StringComparison.Ordinal);
+        Assert.Contains("TotalObservedEntries=47", snapOut, StringComparison.Ordinal);
+        Assert.Contains("ExpectedAuditEntries=47", snapOut, StringComparison.Ordinal);
+        Assert.Contains("EntryCountReconciled=True", snapOut, StringComparison.Ordinal);
+
+        // Clean run: 0 invalid, 0 execution errors, 47/47 reconciled -> ExitCode=0.
+        var (cleanExit, cleanOut) = RunGetAuditReconciliationReport(112, 80, 32, 0, 0, 47, 0, 47);
+        Assert.Equal(0, cleanExit);
+        Assert.Contains("EXIT=0", cleanOut, StringComparison.Ordinal);
+
+        // Unreconciled entry count -> ExitCode=1.
+        var (mismatchExit, mismatchOut) = RunGetAuditReconciliationReport(112, 80, 32, 0, 0, 46, 0, 47);
+        Assert.Equal(0, mismatchExit);
+        Assert.Contains("EXIT=1", mismatchOut, StringComparison.Ordinal);
+        Assert.Contains("EntryCountReconciled=False", mismatchOut, StringComparison.Ordinal);
+    }
+
     private static (int ExitCode, string Output) RunImportValidatedCompanyIds(string[] lines, int expectedCount)
     {
         var scriptPath = FindScriptPath("verify-historical-audit.ps1");
@@ -159,6 +197,31 @@ public sealed class VerificationScriptTests
             "if ($null -eq $fn) { throw 'Assert-DisposableEvidence not found' }",
             ". ([scriptblock]::Create($fn.Extent.Text))",
             $"Assert-DisposableEvidence -TrxPath '{trxPath.Replace("'", "''", StringComparison.Ordinal)}' -ConsoleLogPath '{consolePath.Replace("'", "''", StringComparison.Ordinal)}' -AppliedMigrations {migLiteral}");
+
+        return RunPowerShell(command);
+    }
+
+    private static (int ExitCode, string Output) RunGetAuditReconciliationReport(
+        int totalCompanies,
+        int strictValid,
+        int historicalCompatible,
+        int invalid,
+        int executionErrors,
+        int validEntries,
+        int invalidEntries,
+        int expectedEntries)
+    {
+        var scriptPath = FindScriptPath("verify-historical-audit.ps1");
+        var command = string.Join("; ",
+            "$ErrorActionPreference = 'Stop'",
+            $"$tokens = $null; $errors = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{scriptPath.Replace("'", "''", StringComparison.Ordinal)}', [ref]$tokens, [ref]$errors)",
+            "if ($errors.Count -gt 0) { throw ('Parse error: ' + ($errors | Out-String)) }",
+            "$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-AuditReconciliationReport' }, $true)",
+            "if ($null -eq $fn) { throw 'Get-AuditReconciliationReport not found' }",
+            ". ([scriptblock]::Create($fn.Extent.Text))",
+            $"$r = Get-AuditReconciliationReport -TotalCompanies {totalCompanies} -StrictValid {strictValid} -HistoricalCompatible {historicalCompatible} -Invalid {invalid} -ExecutionErrors {executionErrors} -TotalVerifiedValidEntries {validEntries} -TotalInvalidEntries {invalidEntries} -ExpectedAuditEntries {expectedEntries}",
+            "Write-Output ('EXIT=' + $r.ExitCode)",
+            "$r.Lines | ForEach-Object { Write-Output $_ }");
 
         return RunPowerShell(command);
     }

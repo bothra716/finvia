@@ -120,6 +120,39 @@ function Import-ValidatedCompanyIds {
     return $unique
 }
 
+function Get-AuditReconciliationReport {
+    param(
+        [Parameter(Mandatory)][int]$TotalCompanies,
+        [Parameter(Mandatory)][int]$StrictValid,
+        [Parameter(Mandatory)][int]$HistoricalCompatible,
+        [Parameter(Mandatory)][int]$Invalid,
+        [Parameter(Mandatory)][int]$ExecutionErrors,
+        [Parameter(Mandatory)][int]$TotalVerifiedValidEntries,
+        [Parameter(Mandatory)][int]$TotalInvalidEntries,
+        [Parameter(Mandatory)][int]$ExpectedAuditEntries
+    )
+
+    $totalObservedEntries = $TotalVerifiedValidEntries + $TotalInvalidEntries
+    $entriesMatch = ($totalObservedEntries -eq $ExpectedAuditEntries)
+    $passed = ($Invalid -eq 0 -and $ExecutionErrors -eq 0 -and $entriesMatch)
+
+    return [pscustomobject]@{
+        ExitCode = if ($passed) { 0 } else { 1 }
+        Lines = @(
+            "TotalCompanies=$TotalCompanies",
+            "StrictValid=$StrictValid",
+            "HistoricalCompatible=$HistoricalCompatible",
+            "Invalid=$Invalid",
+            "ExecutionErrors=$ExecutionErrors",
+            "TotalVerifiedValidEntries=$TotalVerifiedValidEntries",
+            "TotalInvalidEntries=$TotalInvalidEntries",
+            "TotalObservedEntries=$totalObservedEntries",
+            "ExpectedAuditEntries=$ExpectedAuditEntries",
+            "EntryCountReconciled=$entriesMatch"
+        )
+    }
+}
+
 try {
     Write-Host '=== Finvia Read-Only Historical Audit Verification ===' -ForegroundColor Cyan
     Write-Host "Target:   127.0.0.1:5432/finvia_restore_check (role: $Role)"
@@ -214,7 +247,8 @@ try {
     $historicalCompat = 0
     $invalid = 0
     $executionErrors = 0
-    $totalVerifiedEntries = 0
+    $totalVerifiedValidEntries = 0
+    $totalInvalidEntries = 0
 
     foreach ($cid in $companyIds) {
         $stdoutFile = Join-Path $evidenceDir ("verify-{0}.out" -f $cid)
@@ -262,44 +296,39 @@ try {
 
         if ($isStrictValid) {
             $strictValid++
-            $totalVerifiedEntries += $entries
+            $totalVerifiedValidEntries += $entries
             Add-Content -LiteralPath $summaryLog -Value ("{0}`tSTRICT_VALID`tentries={1}" -f $cid, $entries)
         }
         elseif ($isHistValid) {
             $historicalCompat++
-            $totalVerifiedEntries += $entries
+            $totalVerifiedValidEntries += $entries
             Add-Content -LiteralPath $summaryLog -Value ("{0}`tHISTORICAL_COMPATIBLE`tentries={1}`tlegacy_matches={2}" -f $cid, $entries, $legacyMatches)
         }
         else {
             $invalid++
+            $totalInvalidEntries += $entries
             Add-Content -LiteralPath $summaryLog -Value ("{0}`tINVALID`tentries={1}`tfirst_broken={2}" -f $cid, $entries, $histMatch.Groups[3].Value)
         }
     }
 
-    $entriesMatch = ($totalVerifiedEntries -eq $ExpectedAuditEntries)
-    $report = @(
-        "TotalCompanies=$($companyIds.Count)",
-        "StrictValid=$strictValid",
-        "HistoricalCompatible=$historicalCompat",
-        "Invalid=$invalid",
-        "ExecutionErrors=$executionErrors",
-        "TotalVerifiedEntries=$totalVerifiedEntries",
-        "ExpectedAuditEntries=$ExpectedAuditEntries",
-        "EntryCountReconciled=$entriesMatch"
-    )
-    Set-Content -LiteralPath (Join-Path $evidenceDir 'counts.txt') -Value $report -Encoding UTF8
+    $reconciliation = Get-AuditReconciliationReport `
+        -TotalCompanies $companyIds.Count `
+        -StrictValid $strictValid `
+        -HistoricalCompatible $historicalCompat `
+        -Invalid $invalid `
+        -ExecutionErrors $executionErrors `
+        -TotalVerifiedValidEntries $totalVerifiedValidEntries `
+        -TotalInvalidEntries $totalInvalidEntries `
+        -ExpectedAuditEntries $ExpectedAuditEntries
+
+    Set-Content -LiteralPath (Join-Path $evidenceDir 'counts.txt') -Value $reconciliation.Lines -Encoding UTF8
 
     Write-Host ''
     Write-Host '=== Historical Audit Verification Summary ===' -ForegroundColor Cyan
-    $report | ForEach-Object { Write-Host $_ }
+    $reconciliation.Lines | ForEach-Object { Write-Host $_ }
     Write-Host "Evidence saved to: $evidenceDir"
 
-    if ($invalid -eq 0 -and $executionErrors -eq 0 -and $entriesMatch) {
-        $exitCode = 0
-    }
-    else {
-        $exitCode = 1
-    }
+    $exitCode = $reconciliation.ExitCode
 }
 catch {
     Write-Host ''
