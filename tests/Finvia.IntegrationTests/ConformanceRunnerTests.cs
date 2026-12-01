@@ -61,13 +61,13 @@ public sealed class ConformanceRunnerTests
             WriteTrx(skippedTrx, outcome: "Completed", total: 35, executed: 35, passed: 22, failed: 0, aborted: 0, notExecuted: 13);
             var (skippedExit, skippedOut) = RunAssertTrxEvidence(skippedTrx, separatedRoles: true);
             Assert.NotEqual(0, skippedExit);
-            Assert.Contains("skipped test(s)", skippedOut, StringComparison.Ordinal);
+            Assert.Contains("NotExecuted", skippedOut, StringComparison.Ordinal);
 
             var undercountTrx = Path.Combine(tempDir, "undercount.trx");
             WriteTrx(undercountTrx, outcome: "Completed", total: 30, executed: 30, passed: 30, failed: 0, aborted: 0, notExecuted: 0);
             var (undercountExit, undercountOut) = RunAssertTrxEvidence(undercountTrx, separatedRoles: true);
             Assert.NotEqual(0, undercountExit);
-            Assert.Contains("expected at least 35", undercountOut, StringComparison.Ordinal);
+            Assert.Contains("expected exact inventory 35", undercountOut, StringComparison.Ordinal);
 
             var validTrx = Path.Combine(tempDir, "valid.trx");
             WriteTrx(validTrx, outcome: "Completed", total: 35, executed: 35, passed: 35, failed: 0, aborted: 0, notExecuted: 0);
@@ -95,6 +95,102 @@ public sealed class ConformanceRunnerTests
         }
     }
 
+    [Fact]
+    public void Assert_TrxEvidence_rejects_contradictory_counters_duplicate_results_and_disallowed_outcomes()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"finvia-runner-contradict-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var mismatchTrx = Path.Combine(tempDir, "row-mismatch.trx");
+            WriteTrx(mismatchTrx, outcome: "Completed", total: 35, executed: 35, passed: 35, failed: 0, aborted: 0, notExecuted: 0, rowCountOverride: 10);
+            var (mismatchExit, mismatchOut) = RunAssertTrxEvidence(mismatchTrx, separatedRoles: true);
+            Assert.NotEqual(0, mismatchExit);
+            Assert.Contains("10 result row(s), expected 35", mismatchOut, StringComparison.Ordinal);
+
+            var duplicateTrx = Path.Combine(tempDir, "duplicate.trx");
+            WriteTrx(duplicateTrx, outcome: "Completed", total: 35, executed: 35, passed: 35, failed: 0, aborted: 0, notExecuted: 0, duplicateFirstRow: true);
+            var (duplicateExit, duplicateOut) = RunAssertTrxEvidence(duplicateTrx, separatedRoles: true);
+            Assert.NotEqual(0, duplicateExit);
+            Assert.Contains("duplicate result row", duplicateOut, StringComparison.Ordinal);
+
+            var disallowedTrx = Path.Combine(tempDir, "disallowed-outcome.trx");
+            WriteTrx(disallowedTrx, outcome: "Completed", total: 35, executed: 35, passed: 35, failed: 0, aborted: 0, notExecuted: 0, overrideLastOutcome: "Inconclusive");
+            var (disallowedExit, disallowedOut) = RunAssertTrxEvidence(disallowedTrx, separatedRoles: true);
+            Assert.NotEqual(0, disallowedExit);
+            Assert.Contains("disallowed outcome 'Inconclusive'", disallowedOut, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void New_ConformanceEvidenceDirectory_creates_unique_timestamp_guid_dirs_and_refuses_reuse()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"finvia-runner-dir-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var runnerPath = FindRunnerPath();
+            var escapedRunner = runnerPath.Replace("'", "''", StringComparison.Ordinal);
+            var escapedRoot = tempDir.Replace("'", "''", StringComparison.Ordinal);
+
+            var createScript = string.Join("; ",
+                "$ErrorActionPreference = 'Stop'",
+                "$ProgressPreference = 'SilentlyContinue'",
+                $"$tokens = $null; $errors = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{escapedRunner}', [ref]$tokens, [ref]$errors)",
+                "if ($errors.Count -gt 0) { throw ('Parse error: ' + ($errors | Out-String)) }",
+                "$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'New-ConformanceEvidenceDirectory' }, $true)",
+                ". ([scriptblock]::Create($fn.Extent.Text))",
+                $"$d1 = New-ConformanceEvidenceDirectory -RootDirectory '{escapedRoot}'",
+                $"$d2 = New-ConformanceEvidenceDirectory -RootDirectory '{escapedRoot}'",
+                "Write-Output ('DIR:' + $d1)",
+                "Write-Output ('DIR:' + $d2)");
+
+            var (createExit, createOut) = RunPowerShell(createScript);
+            Assert.True(createExit == 0, $"Expected exit 0 creating evidence dirs, got {createExit}: {createOut}");
+            var lines = createOut
+                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                .Where(line => line.StartsWith("DIR:", StringComparison.Ordinal))
+                .Select(line => line["DIR:".Length..])
+                .ToArray();
+            Assert.Equal(2, lines.Length);
+            Assert.NotEqual(lines[0], lines[1]);
+            Assert.Matches(@"^\d{8}T\d{6}Z-[0-9a-f]{8}$", Path.GetFileName(lines[0]));
+            Assert.Matches(@"^\d{8}T\d{6}Z-[0-9a-f]{8}$", Path.GetFileName(lines[1]));
+
+            var existingRunId = Path.GetFileName(lines[0]);
+            var reuseScript = string.Join("; ",
+                "$ErrorActionPreference = 'Stop'",
+                $"$tokens = $null; $errors = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{escapedRunner}', [ref]$tokens, [ref]$errors)",
+                "$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'New-ConformanceEvidenceDirectory' }, $true)",
+                ". ([scriptblock]::Create($fn.Extent.Text))",
+                $"New-ConformanceEvidenceDirectory -RootDirectory '{escapedRoot}' -RunId '{existingRunId}'");
+
+            var (reuseExit, reuseOut) = RunPowerShell(reuseScript);
+            Assert.NotEqual(0, reuseExit);
+            Assert.Contains("Refusing to reuse existing evidence directory", reuseOut, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
     private static (int ExitCode, string Output) RunAssertTrxEvidence(string trxPath, bool separatedRoles)
     {
         var runnerPath = FindRunnerPath();
@@ -107,6 +203,11 @@ public sealed class ConformanceRunnerTests
             ". ([scriptblock]::Create($fn.Extent.Text))",
             $"Assert-TrxEvidence -TrxPath '{trxPath.Replace("'", "''", StringComparison.Ordinal)}' -ProjectName 'Finvia.IntegrationTests' -SeparatedRolesMode ${(separatedRoles ? "true" : "false")} -FullSuiteMode $false");
 
+        return RunPowerShell(command);
+    }
+
+    private static (int ExitCode, string Output) RunPowerShell(string command)
+    {
         var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(command));
 
         var startInfo = new ProcessStartInfo
@@ -138,7 +239,10 @@ public sealed class ConformanceRunnerTests
         int failed,
         int aborted,
         int notExecuted,
-        bool includeRequiredIdentities = true)
+        bool includeRequiredIdentities = true,
+        int? rowCountOverride = null,
+        bool duplicateFirstRow = false,
+        string? overrideLastOutcome = null)
     {
         var requiredNames = includeRequiredIdentities
             ? new[]
@@ -156,10 +260,30 @@ public sealed class ConformanceRunnerTests
             }
             : Array.Empty<string>();
 
-        var resultsXml = string.Join(
-            Environment.NewLine,
-            requiredNames.Select(name =>
-                $"    <UnitTestResult executionId=\"{Guid.NewGuid()}\" testId=\"{Guid.NewGuid()}\" testName=\"Finvia.IntegrationTests.{name}\" outcome=\"Passed\" />"));
+        var targetRows = rowCountOverride ?? total;
+        var rows = new List<string>(targetRows);
+
+        for (var i = 0; i < targetRows; i++)
+        {
+            var testName = i < requiredNames.Length
+                ? $"Finvia.IntegrationTests.{requiredNames[i]}"
+                : $"Finvia.IntegrationTests.SyntheticTest_{i}";
+
+            if (duplicateFirstRow && i == 1 && rows.Count > 0)
+            {
+                testName = $"Finvia.IntegrationTests.{requiredNames[0]}";
+            }
+
+            var rowOutcome = i < passed ? "Passed" : "NotExecuted";
+            if (overrideLastOutcome is not null && i == targetRows - 1)
+            {
+                rowOutcome = overrideLastOutcome;
+            }
+
+            rows.Add($"    <UnitTestResult executionId=\"{Guid.NewGuid()}\" testId=\"{Guid.NewGuid()}\" testName=\"{testName}\" outcome=\"{rowOutcome}\" />");
+        }
+
+        var resultsXml = string.Join(Environment.NewLine, rows);
 
         var xml = $"""
             <?xml version="1.0" encoding="utf-8"?>

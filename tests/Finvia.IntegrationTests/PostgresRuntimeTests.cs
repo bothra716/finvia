@@ -565,37 +565,71 @@ public sealed class PostgresRuntimeTests
                 harness.OwnerContext);
         }
 
+        AuditVerificationResult? intactBefore = null;
         await harness.InCompanyAsync(harness.CompanyId, async () =>
-        {
-            var db = harness.Get<FinviaDbContext>();
-            db.Add(new AuditEvent
-            {
-                CompanyId = harness.CompanyId,
-                EventId = Ulid.New(),
-                Seq = 99,
-                CommandId = Ulid.New(),
-                Module = "PLT",
-                EntityType = "forged",
-                EntityId = "1",
-                Operation = "CREATE",
-                FieldDeltaJson = "{}",
-                AfterHash = Hashing.Sha256Hex("x"),
-                ActorUserId = harness.OwnerId,
-                OccurredAt = DateTimeOffset.UtcNow,
-                PrevHash = Hashing.GenesisHash,
-                EntryHash = Hashing.Sha256Hex("forged"),
-            });
+            intactBefore = await harness.Get<AuditTrail>().VerifyAsync());
 
-            await db.SaveChangesAsync();
-        });
+        Assert.NotNull(intactBefore);
+        Assert.True(intactBefore!.IsValid);
+        Assert.Equal(1, intactBefore.Entries);
 
         AuditVerificationResult? verification = null;
-        await harness.InCompanyAsync(harness.CompanyId, async () =>
-            verification = await harness.Get<AuditTrail>().VerifyAsync());
+
+        // Perform the forged-entry insertion and invalid-chain verification inside a rollback-only
+        // transaction so finvia_test never retains a permanently broken audit chain.
+        using (harness.EnterCompanyScope())
+        {
+            var db = harness.Get<FinviaDbContext>();
+            await db.Database.OpenConnectionAsync();
+
+            try
+            {
+                await using var transaction = await db.Database.BeginTransactionAsync();
+                await SetScopeAsync(db, harness.CompanyId);
+
+                db.Add(new AuditEvent
+                {
+                    CompanyId = harness.CompanyId,
+                    EventId = Ulid.New(),
+                    Seq = 99,
+                    CommandId = Ulid.New(),
+                    Module = "PLT",
+                    EntityType = "forged",
+                    EntityId = "1",
+                    Operation = "CREATE",
+                    FieldDeltaJson = "{}",
+                    AfterHash = Hashing.Sha256Hex("x"),
+                    ActorUserId = harness.OwnerId,
+                    OccurredAt = DateTimeOffset.UtcNow,
+                    PrevHash = Hashing.GenesisHash,
+                    EntryHash = Hashing.Sha256Hex("forged"),
+                });
+
+                await db.SaveChangesAsync();
+
+                verification = await harness.Get<AuditTrail>().VerifyAsync();
+
+                await transaction.RollbackAsync();
+            }
+            finally
+            {
+                harness.Get<FinviaDbContext>().ChangeTracker.Clear();
+                await db.Database.CloseConnectionAsync();
+            }
+        }
 
         Assert.NotNull(verification);
         Assert.False(verification!.IsValid);
         Assert.Equal(99, verification.FirstBrokenSeq);
+
+        AuditVerificationResult? intactAfter = null;
+        await harness.InCompanyAsync(harness.CompanyId, async () =>
+            intactAfter = await harness.Get<AuditTrail>().VerifyAsync());
+
+        Assert.NotNull(intactAfter);
+        Assert.True(intactAfter!.IsValid);
+        Assert.Equal(1, intactAfter.Entries);
+        Assert.Null(intactAfter.FirstBrokenSeq);
     }
 
     [SkippableFact]

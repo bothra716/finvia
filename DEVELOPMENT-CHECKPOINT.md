@@ -235,10 +235,26 @@ script. It has not been executed either.
   - **1 company** (`01M8R1M740A1P7BHSJ5SWMFNZS`, 0 entries, `first_broken=0`): administrator read-only SQL confirmed `Audit entries: 0`, `HeadSeq: 1`, `HeadHash: 06b1c6b9add6aafb350bd2ad6b2d72166a0c0a416fd193de32e7d99574090c45`, `Checkpoints: 0`; the verifier correctly rejects this orphaned chain head (historical origin unconfirmed).
 - `finvia_restore_check` is preserved unchanged as historical test evidence, not a clean production database.
 
-### Live disposable rollback & reapplication (`7b538c6`)
+### Live disposable rollback & reapplication (`7b538c6` / `4ecb15a`)
 - **Target**: `finvia_disposable_m1` (isolated empty DB owned by `finvia_owner`).
 - **Live migration test**: **PASSED** (`artifacts/postgres-disposable/20261201T174332Z/DisposableRollback.trx`: `outcome="Completed"`, `total=1`, `executed=1`, `passed=1`, `failed=0`, `notExecuted=0`, `StdOut` recorded `LIVE_DISPOSABLE_ROLLBACK_EVIDENCE: db=finvia_disposable_m1, initial=5, rollback_to_0_app_tables=0, rollback_to_0_migrations=0, rollback_to_0_fn=0, rollback_to_0_triggers=0, reapplied=5`). Independent admin read-only SQL confirmed 16 public tables and all 5 expected migration IDs.
-- **Wrapper failure (subsequently fixed)**: The PowerShell wrapper [test-disposable-rollback.ps1](scripts/test-disposable-rollback.ps1) failed after the test completed when calling `.TrimEnd()` on a `$null` `Get-Content -Raw` result for the 0-byte redirected stderr file (leaving no `console.log`). Fixed to guard empty stdout/stderr files, use namespace-aware TRX XPath parsing, report line numbers/stack traces on failure, and support `-ValidateOnlyEvidenceDir` for non-destructive post-hoc validation.
+- **Wrapper failure (fixed in `4ecb15a`)**: The PowerShell wrapper [test-disposable-rollback.ps1](scripts/test-disposable-rollback.ps1) failed after the test completed when calling `.TrimEnd()` on a `$null` `Get-Content -Raw` result for the 0-byte redirected stderr file (leaving no `console.log`). Fixed to guard empty stdout/stderr files, use namespace-aware TRX XPath parsing, report line numbers/stack traces on failure, and support `-ValidateOnlyEvidenceDir` for non-destructive post-hoc validation.
+
+### Latest owner-executed conformance (`20261201T175702Z`) & post-4ecb15a remediation
+- **Evidence**: `artifacts/postgres/20261201T175702Z/`
+- **Observed counts**: **201 passed, 0 failed, 0 skipped** (`Finvia.AcceptanceTests` 14, `Finvia.ArchitectureTests` 30, `Finvia.IntegrationTests` 108, `Finvia.UnitTests` 49; all four TRX files `outcome="Completed"`).
+- **Accidental `finvia_test` reset incident**:
+  - *User-reported facts*: `finvia_test` was accidentally reset prior to the later separated-role restoration/conformance runs, while the pre-reset snapshot was preserved in `finvia_restore_check` (`artifacts/backup/finvia_test-20261201T073657Z.dump`).
+  - *Verified database state*: `finvia_restore_check` (3 migrations, 112 companies, 47 audit entries) was verified read-only (`75` strict-valid, `29` historical-compatible, `8` invalid, `47/47` reconciled; orphan company `01M8R1M740A1P7BHSJ5SWMFNZS` has `0` entries, `HeadSeq=1`, `Checkpoints=0` with **unresolved historical provenance**), and post-reset `finvia_test` passed all `201/201` separated-role conformance checks.
+  - *Unavailable contemporaneous evidence*: No contemporaneous shell transcript or pre-reset diagnostic log of the reset command itself is preserved in the repository.
+- **Copilot `4ecb15a` review remediation**:
+  - `PostgresRuntimeTests.A_forged_audit_entry_breaks_the_chain_on_postgresql` now inserts the forged `AuditEvent` and runs broken-chain verification inside a rollback-only transaction, then independently verifies the persisted chain remains valid after rollback (`IsValid = true`, `Entries = 1`, `FirstBrokenSeq = null`).
+  - `scripts/run-conformance.ps1` now creates unique `<UTC>-<8-char-GUID>` evidence directories, refuses directory reuse, reconciles TRX `<Counters>` against `<UnitTestResult>` rows (rejecting missing, incomplete, duplicate, or contradictory evidence), and enforces exact per-mode expected test counts (`203` total in `-FullSuite -SeparatedRoles`).
+- **Remaining M1 closure gates**:
+  - Cline's backup/restore verification work (`m1/cline-backup` in `C:\Users\mukes\finvia-cline`).
+  - Owner-executed separated-role PostgreSQL conformance rerun after this remediation commit.
+  - Formal owner M1 closure sign-off.
+- **M2.0 preparation status**: Draft contracts refined in `scratch/m2-preparation/` (schema, API/permissions, UI, traceability matrix, acceptance criteria, and 3+1 parallel execution plan). **M2 implementation remains blocked and is not authorized.**
 
 ## Carried forward (not started)
 

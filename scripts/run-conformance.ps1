@@ -52,8 +52,14 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $solution = Join-Path $repoRoot 'Finvia.slnx'
+$artifactsRoot = Join-Path $repoRoot 'artifacts/postgres'
 $runStamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture)
-$resultsDirectory = Join-Path $repoRoot "artifacts/postgres/$runStamp"
+$runId = "{0}-{1}" -f $runStamp, [Guid]::NewGuid().ToString('N').Substring(0, 8)
+$resultsDirectory = Join-Path $artifactsRoot $runId
+
+if (Test-Path -LiteralPath $resultsDirectory) {
+    throw "Refusing to reuse existing evidence directory '$resultsDirectory'."
+}
 
 if (-not (Test-Path -LiteralPath $solution)) {
     throw "Finvia.slnx was not found at '$solution'; run this script from the repository."
@@ -301,6 +307,26 @@ function Invoke-DotnetTest {
     }
 }
 
+function New-ConformanceEvidenceDirectory {
+    param(
+        [Parameter(Mandatory)][string]$RootDirectory,
+        [string]$RunId = ''
+    )
+
+    if ([string]::IsNullOrWhiteSpace($RunId)) {
+        $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+        $RunId = "{0}-{1}" -f $stamp, [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    }
+
+    $target = Join-Path $RootDirectory $RunId
+    if (Test-Path -LiteralPath $target) {
+        throw "Refusing to reuse existing evidence directory '$target'."
+    }
+
+    New-Item -ItemType Directory -Path $target -Force | Out-Null
+    return $target
+}
+
 function Assert-TrxEvidence {
     param(
         [Parameter(Mandatory)][string]$TrxPath,
@@ -317,6 +343,9 @@ function Assert-TrxEvidence {
     if ($null -eq $trx -or $null -eq $trx.TestRun -or $null -eq $trx.TestRun.ResultSummary) {
         throw "Incomplete TRX evidence for $ProjectName at '$TrxPath': missing TestRun/ResultSummary."
     }
+
+    $ns = New-Object System.Xml.XmlNamespaceManager($trx.NameTable)
+    $ns.AddNamespace('trx', 'http://microsoft.com/schemas/VisualStudio/TeamTest/2010')
 
     $outcome = [string]$trx.TestRun.ResultSummary.outcome
     if ($outcome -ne 'Completed') {
@@ -346,27 +375,84 @@ function Assert-TrxEvidence {
             $ProjectName, $failed, $errorCount, $timeout, $aborted)
     }
 
-    if ($ProjectName -eq 'Finvia.IntegrationTests') {
-        $expectedMinPassed = if ($SeparatedRolesMode) {
-            if ($FullSuiteMode) { 108 } else { 35 }
+    if (($passed + $notExecuted) -ne $total) {
+        throw "TRX for $ProjectName has contradictory counters (passed=$passed + notExecuted=$notExecuted != total=$total)."
+    }
+
+    $resultNodes = @($trx.SelectNodes('//trx:Results/trx:UnitTestResult', $ns))
+    if ($resultNodes.Count -eq 0) {
+        $resultNodes = @($trx.SelectNodes('//Results/UnitTestResult'))
+    }
+
+    if ($resultNodes.Count -ne $total) {
+        throw "TRX for $ProjectName has $($resultNodes.Count) result row(s), expected $total matching Counters.total."
+    }
+
+    $seenNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    $passedNames = New-Object 'System.Collections.Generic.List[string]'
+    $rowPassed = 0
+    $rowNotExecuted = 0
+
+    $allowNotExecuted = (-not $SeparatedRolesMode) -and ($ProjectName -eq 'Finvia.IntegrationTests')
+
+    foreach ($node in $resultNodes) {
+        $testName = [string]$node.GetAttribute('testName')
+        $rowOutcome = [string]$node.GetAttribute('outcome')
+
+        if ([string]::IsNullOrWhiteSpace($testName)) {
+            throw "TRX for $ProjectName contains a result row with an empty testName."
+        }
+
+        if (-not $seenNames.Add($testName)) {
+            throw "TRX for $ProjectName contains duplicate result row for '$testName'."
+        }
+
+        if ($rowOutcome -eq 'Passed') {
+            $rowPassed++
+            $passedNames.Add($testName)
+        }
+        elseif ($rowOutcome -eq 'NotExecuted') {
+            if (-not $allowNotExecuted) {
+                throw "TRX for $ProjectName contains disallowed NotExecuted row '$testName'."
+            }
+            $rowNotExecuted++
         }
         else {
-            if ($FullSuiteMode) { 95 } else { 22 }
+            throw "TRX for $ProjectName contains disallowed outcome '$rowOutcome' on '$testName'."
+        }
+    }
+
+    if ($rowPassed -ne $passed -or $rowNotExecuted -ne $notExecuted) {
+        throw "TRX for $ProjectName has contradictory row outcomes (rowPassed=$rowPassed vs passed=$passed, rowNotExecuted=$rowNotExecuted vs notExecuted=$notExecuted)."
+    }
+
+    # Exact expected inventory per assembly and execution mode.
+    $expectedTotal = switch ($ProjectName) {
+        'Finvia.UnitTests' { 49 }
+        'Finvia.ArchitectureTests' { 30 }
+        'Finvia.AcceptanceTests' { 14 }
+        'Finvia.IntegrationTests' { if ($FullSuiteMode) { 110 } else { 35 } }
+        default { throw "Unexpected test project '$ProjectName'." }
+    }
+
+    if ($total -ne $expectedTotal) {
+        throw "TRX for $ProjectName recorded total=$total; expected exact inventory $expectedTotal."
+    }
+
+    if ($ProjectName -eq 'Finvia.IntegrationTests') {
+        $expectedPassed = if ($SeparatedRolesMode) {
+            if ($FullSuiteMode) { 110 } else { 35 }
+        }
+        else {
+            if ($FullSuiteMode) { 97 } else { 22 }
         }
 
         if ($SeparatedRolesMode -and $notExecuted -ne 0) {
             throw "TRX for $ProjectName in -SeparatedRoles mode had $notExecuted skipped test(s); expected 0."
         }
 
-        if ($passed -lt $expectedMinPassed) {
-            throw "TRX for $ProjectName recorded $passed passed test(s); expected at least $expectedMinPassed."
-        }
-
-        $passedNames = @()
-        if ($null -ne $trx.TestRun.Results -and $null -ne $trx.TestRun.Results.UnitTestResult) {
-            $passedNames = @($trx.TestRun.Results.UnitTestResult |
-                Where-Object { $_.outcome -eq 'Passed' } |
-                ForEach-Object { [string]$_.testName })
+        if ($passed -ne $expectedPassed) {
+            throw "TRX for $ProjectName recorded $passed passed test(s); expected exact count $expectedPassed."
         }
 
         $requiredIdentities = @(
@@ -458,7 +544,7 @@ try {
         throw "dotnet build failed with exit code $LASTEXITCODE."
     }
 
-    New-Item -ItemType Directory -Path $resultsDirectory -Force | Out-Null
+    $resultsDirectory = New-ConformanceEvidenceDirectory -RootDirectory $artifactsRoot -RunId $runId
 
     # One assembly per invocation, each with its own results directory and TRX name. VSTest takes the TRX
     # name from the logger rather than the assembly, so running the whole solution makes every project
