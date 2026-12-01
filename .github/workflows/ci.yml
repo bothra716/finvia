@@ -108,7 +108,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      FINVIA_POSTGRES: "Host=127.0.0.1;Port=5432;Database=finvia_test;Username=finvia;Password=finvia"
+      FINVIA_POSTGRES: "Host=127.0.0.1;Port=5432;Database=finvia_test;Username=finvia_test;Password=finvia_test"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -117,6 +117,18 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
+
+      # The runtime tests assert that the connected role cannot bypass row-level security, so the job
+      # must not test as the image's superuser. This mirrors the local posture: a login role that owns
+      # the schema and is therefore subject to FORCE ROW LEVEL SECURITY, with no elevated privilege.
+      - name: Create the restricted runtime role
+        env:
+          PGPASSWORD: finvia
+        run: |
+          psql -h 127.0.0.1 -U finvia -d finvia_test -v ON_ERROR_STOP=1 -c \
+            "CREATE ROLE finvia_test LOGIN PASSWORD 'finvia_test' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;"
+          psql -h 127.0.0.1 -U finvia -d finvia_test -v ON_ERROR_STOP=1 -c \
+            "ALTER SCHEMA public OWNER TO finvia_test; REVOKE ALL ON SCHEMA public FROM PUBLIC; GRANT ALL ON SCHEMA public TO finvia_test;"
 
       - name: Restore (locked)
         run: dotnet restore tests/Finvia.IntegrationTests --locked-mode

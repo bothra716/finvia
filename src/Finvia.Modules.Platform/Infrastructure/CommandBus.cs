@@ -86,35 +86,54 @@ public sealed class CommandBus : ICommandBus
 
         using var companyScope = _scope.Enter(context.CompanyId);
 
+        if (!_handlers.TryGetValue(command.GetType(), out var handler))
+        {
+            throw new InvalidOperationException($"No handler is registered for {command.GetType().Name}.");
+        }
+
+        // One transaction covers the company context, the denial audit, the replay lookup and the
+        // command itself. The order is not cosmetic: on PostgreSQL app.company_id is a transaction-local
+        // setting read by every row policy, so a replay lookup outside this transaction would read past
+        // row-level security, miss the stored result and re-apply the command.
+        await using var transaction = await _db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+
+        if (_db.Database.IsNpgsql())
+        {
+            // set_config(..., is_local: true) is the parameterisable form of SET LOCAL; PostgreSQL does
+            // not accept a bind parameter in a SET statement. It is transaction-scoped, so a pooled
+            // connection carries no company context once this command's transaction ends.
+            await _db.Database
+                .ExecuteSqlAsync($"SELECT set_config('app.company_id', {context.CompanyId.Value}, true)", cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         try
         {
             _policy.Demand(context, command.Permission);
         }
         catch (FinviaDomainException denial) when (denial.Code == FinviaErrorCodes.PermissionDenied)
         {
-            // A denial is audited: privilege probing must be visible (`AC-SEC-08`).
-            await RecordDenialAsync(command, context, cancellationToken).ConfigureAwait(false);
+            // A denial is audited: privilege probing must be visible (`AC-SEC-08`). The audit entry is
+            // committed only if it was written; a rolled-back one must not turn the denial into an allow.
+            var audited = await RecordDenialAsync(command, context, cancellationToken).ConfigureAwait(false);
+
+            if (audited)
+            {
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             throw;
         }
 
         var replay = await TryReplayAsync<TResult>(command.CommandId, cancellationToken).ConfigureAwait(false);
         if (replay is not null)
         {
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return replay;
-        }
-
-        if (!_handlers.TryGetValue(command.GetType(), out var handler))
-        {
-            throw new InvalidOperationException($"No handler is registered for {command.GetType().Name}.");
-        }
-
-        await using var transaction = await _db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-
-        if (_db.Database.IsNpgsql())
-        {
-            await _db.Database
-                .ExecuteSqlAsync($"SET LOCAL app.company_id = {context.CompanyId.Value}", cancellationToken)
-                .ConfigureAwait(false);
         }
 
         var record = new CommandIdempotency
@@ -172,7 +191,7 @@ public sealed class CommandBus : ICommandBus
         return new CommandOutcome<TResult>(result, false);
     }
 
-    private async Task RecordDenialAsync(ICommand command, CommandContext context, CancellationToken cancellationToken)
+    private async Task<bool> RecordDenialAsync(ICommand command, CommandContext context, CancellationToken cancellationToken)
     {
         try
         {
@@ -187,11 +206,14 @@ public sealed class CommandBus : ICommandBus
                     correlationId: command.CommandId.Value,
                     cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
+
+            return true;
         }
         catch (DbUpdateException)
         {
             // The denial itself is the security outcome; an audit failure must not turn it into an
-            // allow. The original exception still propagates to the caller.
+            // allow. The caller rolls back instead of committing a half-written denial.
+            return false;
         }
     }
 

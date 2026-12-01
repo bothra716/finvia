@@ -90,7 +90,18 @@ public sealed class PlatformHarness : IAsyncDisposable
         var harness = new PlatformHarness(databasePath, provider, root, scope);
 
         var db = harness.Get<FinviaDbContext>();
-        await db.Database.MigrateAsync(cancellationToken);
+        var migrationConnectionString = MigrationConnectionString(provider, effectiveConnectionString);
+
+        if (string.Equals(migrationConnectionString, effectiveConnectionString, StringComparison.Ordinal))
+        {
+            await db.Database.MigrateAsync(cancellationToken);
+        }
+        else
+        {
+            // Schema changes belong to the migration role; everything after this point runs as the
+            // runtime role, which owns nothing (08 §2.3 layer 5).
+            await MigrateWithRoleAsync(provider, migrationConnectionString, cancellationToken);
+        }
 
         harness.OwnerId = Ulid.New();
         harness.CompanyId = Ulid.New();
@@ -193,6 +204,68 @@ public sealed class PlatformHarness : IAsyncDisposable
         }
     }
 
+    /// <summary>Gets the connection string that schema changes are applied on.</summary>
+    /// <remarks>
+    /// When <c>FINVIA_POSTGRES_OWNER</c> is set, migrations run as the designated owner and every other
+    /// operation uses the runtime role, which is the separation <c>08</c> §2.3 requires. Without it a
+    /// single role does both, which is the posture the suite was originally verified against.
+    /// </remarks>
+    /// <param name="provider">The provider.</param>
+    /// <param name="connectionString">The runtime connection string.</param>
+    /// <returns>The connection string migrations run on.</returns>
+    private static string MigrationConnectionString(PersistenceProvider provider, string connectionString)
+    {
+        if (provider != PersistenceProvider.PostgreSql)
+        {
+            return connectionString;
+        }
+
+        var owner = Environment.GetEnvironmentVariable("FINVIA_POSTGRES_OWNER");
+        return string.IsNullOrWhiteSpace(owner) ? connectionString : owner;
+    }
+
+    /// <summary>Applies migrations with the migration role, in a provider of its own.</summary>
+    /// <param name="provider">The provider.</param>
+    /// <param name="connectionString">The migration role's connection string.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A task that completes when the schema is current.</returns>
+    private static async Task MigrateWithRoleAsync(
+        PersistenceProvider provider,
+        string connectionString,
+        CancellationToken cancellationToken)
+    {
+        var services = new ServiceCollection();
+        services.AddLogging(builder => builder.SetMinimumLevel(LogLevel.Warning));
+        services.AddFinviaPersistence(provider, connectionString);
+        services.AddPlatformModule();
+        services.AddSecurityModule();
+
+        await using var root = services.BuildServiceProvider();
+        await using var scope = root.CreateAsyncScope();
+
+        var db = scope.ServiceProvider.GetRequiredService<FinviaDbContext>();
+        await db.Database.MigrateAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Runs work as one company, inside the transaction that carries the company context.
+    /// </summary>
+    /// <remarks>
+    /// On PostgreSQL the row-level-security policy reads <c>app.company_id</c>, which is set with
+    /// <c>set_config(..., is_local: true)</c> inside a transaction, exactly as the command bus does it.
+    /// Any database work that is not issued by the bus therefore needs this wrapper, including reads:
+    /// an unset scope returns no rows by design.
+    /// </remarks>
+    /// <param name="companyId">The company to act as.</param>
+    /// <param name="action">The work.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A task that completes when the work has committed.</returns>
+    public Task InCompanyAsync(Ulid companyId, Func<Task> action, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        return SeedAsync(companyId, action, cancellationToken);
+    }
+
     private async Task SeedAsync(Ulid companyId, Func<Task> action, CancellationToken cancellationToken)
     {
         using var scope = Get<CompanyScope>().Enter(companyId);
@@ -205,7 +278,13 @@ public sealed class PlatformHarness : IAsyncDisposable
 
         var db = Get<FinviaDbContext>();
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        await db.Database.ExecuteSqlAsync($"SET LOCAL app.company_id = {companyId.Value}", cancellationToken);
+
+        // set_config(..., is_local: true) is the parameterisable equivalent of SET LOCAL; PostgreSQL
+        // rejects a bind parameter inside a SET statement.
+        await db.Database.ExecuteSqlAsync(
+            $"SELECT set_config('app.company_id', {companyId.Value}, true)",
+            cancellationToken);
+
         await action();
         await transaction.CommitAsync(cancellationToken);
     }

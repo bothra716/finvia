@@ -44,7 +44,12 @@ public sealed class PostgresConformanceTests
         Assert.False(first.Replayed);
         Assert.True(replay.Replayed);
 
-        var verification = await harness.Get<AuditTrail>().VerifyAsync();
+        // The chain verification is a read, so it must run inside the transaction that carries the
+        // company context; without one the row-level-security policy correctly returns no rows.
+        AuditVerificationResult verification = default!;
+        await harness.InCompanyAsync(harness.CompanyId, async () =>
+            verification = await harness.Get<AuditTrail>().VerifyAsync());
+
         Assert.True(verification.IsValid);
         Assert.Equal(1, verification.Entries);
     }
