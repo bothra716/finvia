@@ -240,9 +240,20 @@ script. It has not been executed either.
 - **Live migration test**: **PASSED** (`artifacts/postgres-disposable/20261201T174332Z/DisposableRollback.trx`: `outcome="Completed"`, `total=1`, `executed=1`, `passed=1`, `failed=0`, `notExecuted=0`, `StdOut` recorded `LIVE_DISPOSABLE_ROLLBACK_EVIDENCE: db=finvia_disposable_m1, initial=5, rollback_to_0_app_tables=0, rollback_to_0_migrations=0, rollback_to_0_fn=0, rollback_to_0_triggers=0, reapplied=5`). Independent admin read-only SQL confirmed 16 public tables and all 5 expected migration IDs.
 - **Wrapper failure (fixed in `4ecb15a`)**: The PowerShell wrapper [test-disposable-rollback.ps1](scripts/test-disposable-rollback.ps1) failed after the test completed when calling `.TrimEnd()` on a `$null` `Get-Content -Raw` result for the 0-byte redirected stderr file (leaving no `console.log`). Fixed to guard empty stdout/stderr files, use namespace-aware TRX XPath parsing, report line numbers/stack traces on failure, and support `-ValidateOnlyEvidenceDir` for non-destructive post-hoc validation.
 
-### Latest owner-executed conformance (`20261201T175702Z`) & post-4ecb15a remediation
-- **Evidence**: `artifacts/postgres/20261201T175702Z/`
-- **Observed counts**: **201 passed, 0 failed, 0 skipped** (`Finvia.AcceptanceTests` 14, `Finvia.ArchitectureTests` 30, `Finvia.IntegrationTests` 108, `Finvia.UnitTests` 49; all four TRX files `outcome="Completed"`).
+### Latest owner-executed conformance (`7c108fd`) & AG-01 backup/restore takeover
+- **Conformance evidence (`7c108fd`)**: `artifacts/postgres/20261201T185303Z-46d02bc9/` — **205 passed, 0 failed, 0 skipped** (`Finvia.AcceptanceTests` 14, `Finvia.ArchitectureTests` 30, `Finvia.IntegrationTests` 112, `Finvia.UnitTests` 49).
+- **Backup corruption incident & recovery**:
+  - *Incident*: During Cline's backup assignment, the original PostgreSQL backup artifact was altered and reduced to 437 bytes (`pg_restore` rejects it as an invalid archive). The exact modifying process has not been established. Cline's backup implementation is unaccepted and not merged.
+  - *Verified recovery*: Owner verified `finvia_restore_check` read-only (`112` companies, `47` audit events, `5` audit checkpoints, `99` users, `20` sessions) and generated a `97,631`-byte recovery backup stored read-only outside the workspace (`SHA-256`: `AB17E60C42E236667D4603B861DAF6F0F31F8C6323BFB33314BA1A96BF5CA7BE`; `pg_restore --list`: `116` archive entries, `16` tables, `14` RLS policies, `4` audit protection triggers).
+- **Independent AG-01 / AD-10 / NFR-DAT-03 / NFR-DAT-05 implementation**:
+  - [New-FinviaBackupManifest.ps1](scripts/New-FinviaBackupManifest.ps1) and [Test-FinviaBackupManifest.ps1](scripts/Test-FinviaBackupManifest.ps1): PowerShell 5.1 deterministic `manifestSha256`, `artifactSha256`, byte size, migration metadata, UTC provenance, overwrite refusal, and structural archive validation (`pg_restore --list` / SQLite header).
+  - [Test-FinviaPostgresRestore.ps1](scripts/Test-FinviaPostgresRestore.ps1): Guarded disposable PostgreSQL restore verification refusing `finvia_test`, `finvia_restore_check`, and `finvia_disposable_m1`.
+  - [BackupRestoreVerificationTests.cs](tests/Finvia.IntegrationTests/BackupRestoreVerificationTests.cs): Automated SQLite WAL consistent-point `VACUUM INTO` backup/restore round-trip, corruption/tamper/overwrite rejection, and protected-DB guard tests.
+- **AG-01 fault-injection status**:
+  - `NFR-INT-05` (command/audit single-tx rollback): verified on both providers (`CommandPipelineTests`, `PostgresRuntimeTests`).
+  - `Σ debits ≡ Σ credits`: N/A in M1 (no posted voucher debit/credit tables until M3).
+  - `SQLite` backup/restore round-trip: verified in `BackupRestoreVerificationTests`.
+  - `PostgreSQL` live disposable restore round-trip: **pending owner execution** of `Test-FinviaPostgresRestore.ps1` in a new disposable database.
 - **Accidental `finvia_test` reset incident**:
   - *User-reported facts*: `finvia_test` was accidentally reset prior to the later separated-role restoration/conformance runs, while the pre-reset snapshot was preserved in `finvia_restore_check` (`artifacts/backup/finvia_test-20261201T073657Z.dump`).
   - *Verified database state*: `finvia_restore_check` (3 migrations, 112 companies, 47 audit entries) was verified read-only (`75` strict-valid, `29` historical-compatible, `8` invalid, `47/47` reconciled; orphan company `01M8R1M740A1P7BHSJ5SWMFNZS` has `0` entries, `HeadSeq=1`, `Checkpoints=0` with **unresolved historical provenance**), and post-reset `finvia_test` passed all `201/201` separated-role conformance checks.
