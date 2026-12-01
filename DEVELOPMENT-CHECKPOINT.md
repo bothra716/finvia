@@ -235,8 +235,10 @@ script. It has not been executed either.
   - **1 company** (`01M8R1M740A1P7BHSJ5SWMFNZS`, 0 entries, `first_broken=0`): administrator read-only SQL confirmed `Audit entries: 0`, `HeadSeq: 1`, `HeadHash: 06b1c6b9add6aafb350bd2ad6b2d72166a0c0a416fd193de32e7d99574090c45`, `Checkpoints: 0`; the verifier correctly rejects this orphaned chain head (historical origin unconfirmed).
 - `finvia_restore_check` is preserved unchanged as historical test evidence, not a clean production database.
 
-### Pending owner-executed gate
-- Live rollback and reapplication (`InitialCreate` → `0` → latest) on an isolated, empty `finvia_disposable_m1` database via [test-disposable-rollback.ps1](scripts/test-disposable-rollback.ps1).
+### Live disposable rollback & reapplication (`7b538c6`)
+- **Target**: `finvia_disposable_m1` (isolated empty DB owned by `finvia_owner`).
+- **Live migration test**: **PASSED** (`artifacts/postgres-disposable/20261201T174332Z/DisposableRollback.trx`: `outcome="Completed"`, `total=1`, `executed=1`, `passed=1`, `failed=0`, `notExecuted=0`, `StdOut` recorded `LIVE_DISPOSABLE_ROLLBACK_EVIDENCE: db=finvia_disposable_m1, initial=5, rollback_to_0_app_tables=0, rollback_to_0_migrations=0, rollback_to_0_fn=0, rollback_to_0_triggers=0, reapplied=5`). Independent admin read-only SQL confirmed 16 public tables and all 5 expected migration IDs.
+- **Wrapper failure (subsequently fixed)**: The PowerShell wrapper [test-disposable-rollback.ps1](scripts/test-disposable-rollback.ps1) failed after the test completed when calling `.TrimEnd()` on a `$null` `Get-Content -Raw` result for the 0-byte redirected stderr file (leaving no `console.log`). Fixed to guard empty stdout/stderr files, use namespace-aware TRX XPath parsing, report line numbers/stack traces on failure, and support `-ValidateOnlyEvidenceDir` for non-destructive post-hoc validation.
 
 ## Carried forward (not started)
 

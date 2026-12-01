@@ -20,6 +20,8 @@ param(
 
     [string]$Database = 'finvia_disposable_m1',
 
+    [string]$ValidateOnlyEvidenceDir = '',
+
     [string]$PsqlPath = 'C:\Program Files\PostgreSQL\18\bin\psql.exe'
 )
 
@@ -90,14 +92,22 @@ function Assert-DisposableEvidence {
     }
 
     [xml]$trx = Get-Content -LiteralPath $TrxPath -Raw
-    $counters = $trx.TestRun.ResultSummary.Counters
-    if ($trx.TestRun.ResultSummary.outcome -ne 'Completed' -or [int]$counters.passed -ne 1 -or [int]$counters.failed -ne 0 -or [int]$counters.notExecuted -ne 0) {
-        throw "Unexpected TRX counters: outcome=$($trx.TestRun.ResultSummary.outcome), passed=$($counters.passed), failed=$($counters.failed), notExecuted=$($counters.notExecuted)."
+    $ns = New-Object System.Xml.XmlNamespaceManager($trx.NameTable)
+    $ns.AddNamespace('trx', 'http://microsoft.com/schemas/VisualStudio/TeamTest/2010')
+
+    $summaryNode = $trx.SelectSingleNode('/trx:TestRun/trx:ResultSummary', $ns)
+    $counters = $trx.SelectSingleNode('/trx:TestRun/trx:ResultSummary/trx:Counters', $ns)
+    if ($null -eq $summaryNode -or $null -eq $counters) {
+        throw "Incomplete TRX at '$TrxPath': missing ResultSummary or Counters."
     }
 
-    $results = @($trx.TestRun.Results.UnitTestResult)
+    if ($summaryNode.GetAttribute('outcome') -ne 'Completed' -or [int]$counters.GetAttribute('passed') -ne 1 -or [int]$counters.GetAttribute('failed') -ne 0 -or [int]$counters.GetAttribute('notExecuted') -ne 0) {
+        throw "Unexpected TRX counters: outcome=$($summaryNode.GetAttribute('outcome')), passed=$($counters.GetAttribute('passed')), failed=$($counters.GetAttribute('failed')), notExecuted=$($counters.GetAttribute('notExecuted'))."
+    }
+
+    $results = @($trx.SelectNodes('/trx:TestRun/trx:Results/trx:UnitTestResult', $ns))
     $targetResult = $results | Where-Object {
-        $_.outcome -eq 'Passed' -and $_.testName -like '*InitialCreate_rollback_drops_append_only_function_and_reapplication_succeeds*'
+        $_.GetAttribute('outcome') -eq 'Passed' -and $_.GetAttribute('testName') -like '*InitialCreate_rollback_drops_append_only_function_and_reapplication_succeeds*'
     } | Select-Object -First 1
 
     if ($null -eq $targetResult) {
@@ -105,11 +115,12 @@ function Assert-DisposableEvidence {
     }
 
     $stdOut = ''
-    if ($null -ne $targetResult.Output -and $null -ne $targetResult.Output.StdOut) {
-        $stdOut = [string]$targetResult.Output.StdOut
+    $stdOutNode = $targetResult.SelectSingleNode('trx:Output/trx:StdOut', $ns)
+    if ($null -ne $stdOutNode) {
+        $stdOut = [string]$stdOutNode.InnerText
     }
-    elseif (Test-Path -LiteralPath $ConsoleLogPath) {
-        $stdOut = Get-Content -LiteralPath $ConsoleLogPath -Raw
+    elseif (-not [string]::IsNullOrWhiteSpace($ConsoleLogPath) -and (Test-Path -LiteralPath $ConsoleLogPath)) {
+        $stdOut = [string](Get-Content -LiteralPath $ConsoleLogPath -Raw)
     }
 
     $expectedMarker = 'LIVE_DISPOSABLE_ROLLBACK_EVIDENCE: db=finvia_disposable_m1, initial=5, rollback_to_0_app_tables=0, rollback_to_0_migrations=0, rollback_to_0_fn=0, rollback_to_0_triggers=0, reapplied=5'
@@ -143,8 +154,15 @@ try {
 
     $env:PGPASSWORD = ConvertFrom-SecureStringToPlain -Secret $ownerSecret
 
-    # Verify server, database identity, owner, non-privileged role attributes, and empty public schema.
-    $preflightSql = @"
+    if (-not [string]::IsNullOrWhiteSpace($ValidateOnlyEvidenceDir)) {
+        $resolvedEvidence = (Resolve-Path -LiteralPath $ValidateOnlyEvidenceDir).Path
+        $trxPath = Join-Path $resolvedEvidence 'DisposableRollback.trx'
+        $consoleLog = Join-Path $resolvedEvidence 'console.log'
+        Write-Host "Validate-only mode (read-only): inspecting '$resolvedEvidence' and '$Database'." -ForegroundColor Yellow
+    }
+    else {
+        # Verify server, database identity, owner, non-privileged role attributes, and empty public schema.
+        $preflightSql = @"
 DO `$preflight`$
 DECLARE
     db_owner text;
@@ -192,55 +210,64 @@ END
 `$preflight`$;
 "@
 
-    $preflightSql | & $PsqlPath -X -q -t -A -w -h 127.0.0.1 -p 5432 -U finvia_owner -d $Database -v ON_ERROR_STOP=1 2> $stderrFile
-    if ($LASTEXITCODE -ne 0) {
-        $diag = if (Test-Path -LiteralPath $stderrFile) { Get-Content -LiteralPath $stderrFile -Raw } else { '' }
-        throw ("Disposable preflight failed (exit {0}): {1}" -f $LASTEXITCODE, $diag)
-    }
-
-    Write-Host 'Preflight passed: finvia_disposable_m1 is empty and owned by finvia_owner.' -ForegroundColor Green
-
-    & dotnet build $integrationProject --configuration $Configuration --no-restore -m:1 -p:UseSharedCompilation=false
-    if ($LASTEXITCODE -ne 0) {
-        throw "dotnet build failed with exit code $LASTEXITCODE."
-    }
-
-    New-Item -ItemType Directory -Path $evidenceDir -Force | Out-Null
-    $trxPath = Join-Path $evidenceDir 'DisposableRollback.trx'
-    $consoleLog = Join-Path $evidenceDir 'console.log'
-
-    # Strip any inherited protected database connections from the test subprocess environment.
-    Remove-Item Env:FINVIA_POSTGRES, Env:FINVIA_POSTGRES_OWNER -ErrorAction SilentlyContinue
-    $env:FINVIA_POSTGRES_DISPOSABLE = New-ConnectionString -User 'finvia_owner' -Password $ownerSecret -DatabaseName $Database
-    $env:FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED = 'I_APPROVE_DISPOSABLE_ROLLBACK_ON_finvia_disposable_m1'
-
-    $stdoutFile = "$consoleLog.stdout"
-    $stderrTestFile = "$consoleLog.stderr"
-    try {
-        $proc = Start-Process -FilePath 'dotnet' `
-            -ArgumentList "test `"$integrationProject`" --configuration $Configuration --no-build --no-restore --filter `"FullyQualifiedName~InitialCreate_rollback_drops_append_only_function_and_reapplication_succeeds`" --logger `"trx;LogFileName=DisposableRollback.trx`" --results-directory `"$evidenceDir`"" `
-            -NoNewWindow -Wait -PassThru `
-            -RedirectStandardOutput $stdoutFile `
-            -RedirectStandardError $stderrTestFile
-
-        $combined = @()
-        if (Test-Path -LiteralPath $stdoutFile) { $combined += (Get-Content -LiteralPath $stdoutFile -Raw).TrimEnd() }
-        if (Test-Path -LiteralPath $stderrTestFile) {
-            $err = (Get-Content -LiteralPath $stderrTestFile -Raw).TrimEnd()
-            if (-not [string]::IsNullOrWhiteSpace($err)) { $combined += $err }
+        $preflightSql | & $PsqlPath -X -q -t -A -w -h 127.0.0.1 -p 5432 -U finvia_owner -d $Database -v ON_ERROR_STOP=1 2> $stderrFile
+        if ($LASTEXITCODE -ne 0) {
+            $diag = if (Test-Path -LiteralPath $stderrFile) { Get-Content -LiteralPath $stderrFile -Raw } else { '' }
+            throw ("Disposable preflight failed (exit {0}): {1}" -f $LASTEXITCODE, $diag)
         }
-        Set-Content -LiteralPath $consoleLog -Value ($combined -join [Environment]::NewLine) -Encoding UTF8
 
-        if ($proc.ExitCode -ne 0) {
-            throw "dotnet test failed with exit code $($proc.ExitCode). See '$consoleLog'."
+        Write-Host 'Preflight passed: finvia_disposable_m1 is empty and owned by finvia_owner.' -ForegroundColor Green
+
+        & dotnet build $integrationProject --configuration $Configuration --no-restore -m:1 -p:UseSharedCompilation=false
+        if ($LASTEXITCODE -ne 0) {
+            throw "dotnet build failed with exit code $LASTEXITCODE."
+        }
+
+        New-Item -ItemType Directory -Path $evidenceDir -Force | Out-Null
+        $trxPath = Join-Path $evidenceDir 'DisposableRollback.trx'
+        $consoleLog = Join-Path $evidenceDir 'console.log'
+
+        # Strip any inherited protected database connections from the test subprocess environment.
+        Remove-Item Env:FINVIA_POSTGRES, Env:FINVIA_POSTGRES_OWNER -ErrorAction SilentlyContinue
+        $env:FINVIA_POSTGRES_DISPOSABLE = New-ConnectionString -User 'finvia_owner' -Password $ownerSecret -DatabaseName $Database
+        $env:FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED = 'I_APPROVE_DISPOSABLE_ROLLBACK_ON_finvia_disposable_m1'
+
+        $stdoutFile = "$consoleLog.stdout"
+        $stderrTestFile = "$consoleLog.stderr"
+        try {
+            $proc = Start-Process -FilePath 'dotnet' `
+                -ArgumentList "test `"$integrationProject`" --configuration $Configuration --no-build --no-restore --filter `"FullyQualifiedName~InitialCreate_rollback_drops_append_only_function_and_reapplication_succeeds`" --logger `"trx;LogFileName=DisposableRollback.trx`" --results-directory `"$evidenceDir`"" `
+                -NoNewWindow -Wait -PassThru `
+                -RedirectStandardOutput $stdoutFile `
+                -RedirectStandardError $stderrTestFile
+
+            $combined = @()
+            if (Test-Path -LiteralPath $stdoutFile) {
+                $stdoutText = Get-Content -LiteralPath $stdoutFile -Raw
+                if (-not [string]::IsNullOrWhiteSpace($stdoutText)) {
+                    $combined += $stdoutText.TrimEnd("`r", "`n")
+                }
+            }
+            if (Test-Path -LiteralPath $stderrTestFile) {
+                $stderrText = Get-Content -LiteralPath $stderrTestFile -Raw
+                if (-not [string]::IsNullOrWhiteSpace($stderrText)) {
+                    $combined += $stderrText.TrimEnd("`r", "`n")
+                }
+            }
+            Set-Content -LiteralPath $consoleLog -Value ($combined -join [Environment]::NewLine) -Encoding UTF8
+
+            if ($proc.ExitCode -ne 0) {
+                throw "dotnet test failed with exit code $($proc.ExitCode). See '$consoleLog'."
+            }
+        }
+        finally {
+            Remove-Item -LiteralPath $stdoutFile, $stderrTestFile -Force -ErrorAction SilentlyContinue
         }
     }
-    finally {
-        Remove-Item -LiteralPath $stdoutFile, $stderrTestFile -Force -ErrorAction SilentlyContinue
-    }
 
-    # Verify post-reapplication migrations, tables, function, and enabled triggers on intended tables.
+    # Verify post-reapplication migrations, tables, function, and enabled triggers on intended tables (read-only).
     $postVerifySql = @"
+BEGIN READ ONLY;
 DO `$verify`$
 DECLARE
     mig_count int;
@@ -248,6 +275,10 @@ DECLARE
     fn_owner text;
     trg_count int;
 BEGIN
+    IF current_database() <> 'finvia_disposable_m1' THEN
+        RAISE EXCEPTION 'Post-test check failed: connected to %, expected finvia_disposable_m1', current_database();
+    END IF;
+
     SELECT count(*) INTO mig_count FROM public."__EFMigrationsHistory";
     IF mig_count <> 5 THEN
         RAISE EXCEPTION 'Post-test check failed: expected 5 migrations, found %', mig_count;
@@ -282,6 +313,7 @@ BEGIN
 END
 `$verify`$;
 SELECT "MigrationId" FROM public."__EFMigrationsHistory" ORDER BY "MigrationId";
+COMMIT;
 "@
 
     $postOut = @($postVerifySql | & $PsqlPath -X -q -t -A -w -h 127.0.0.1 -p 5432 -U finvia_owner -d $Database -v ON_ERROR_STOP=1 2> $stderrFile)
@@ -291,16 +323,21 @@ SELECT "MigrationId" FROM public."__EFMigrationsHistory" ORDER BY "MigrationId";
     }
 
     Assert-DisposableEvidence -TrxPath $trxPath -ConsoleLogPath $consoleLog -AppliedMigrations $postOut
-    Set-Content -LiteralPath (Join-Path $evidenceDir 'post-migrations.txt') -Value $postOut -Encoding UTF8
+    if ([string]::IsNullOrWhiteSpace($ValidateOnlyEvidenceDir)) {
+        Set-Content -LiteralPath (Join-Path $evidenceDir 'post-migrations.txt') -Value $postOut -Encoding UTF8
+    }
 
     Write-Host ''
-    Write-Host "Disposable rollback and reapplication passed. Evidence: $evidenceDir" -ForegroundColor Green
+    Write-Host "Disposable rollback and reapplication passed. Evidence: $(Split-Path -Parent $trxPath)" -ForegroundColor Green
     Write-Host "Database '$Database' was preserved for inspection (not automatically dropped)."
     $exitCode = 0
 }
 catch {
     Write-Host ''
-    Write-Host ("FAILED: {0}" -f $_.Exception.Message) -ForegroundColor Red
+    Write-Host ("FAILED at line {0}: {1}" -f $_.InvocationInfo.ScriptLineNumber, $_.Exception.Message) -ForegroundColor Red
+    if (-not [string]::IsNullOrWhiteSpace($_.ScriptStackTrace)) {
+        Write-Host $_.ScriptStackTrace -ForegroundColor DarkRed
+    }
     $exitCode = 1
 }
 finally {

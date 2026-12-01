@@ -116,6 +116,22 @@ public sealed class VerificationScriptTests
             // Valid evidence.
             var (okExit, okOut) = RunAssertDisposableEvidence(validTrx, consolePath, exactMigrations);
             Assert.True(okExit == 0, $"Expected exit 0 for valid disposable evidence, got {okExit}: {okOut}");
+
+            // Actual TRX structure with XML namespace, ResultSummary/Output/StdOut, and missing console.log.
+            var fullTrx = Path.Combine(tempDir, "full-actual-shape.trx");
+            var missingConsoleLog = Path.Combine(tempDir, "does-not-exist-console.log");
+            WriteFullActualShapeTrx(
+                fullTrx,
+                "LIVE_DISPOSABLE_ROLLBACK_EVIDENCE: db=finvia_disposable_m1, initial=5, rollback_to_0_app_tables=0, rollback_to_0_migrations=0, rollback_to_0_fn=0, rollback_to_0_triggers=0, reapplied=5");
+            var (fullExit, fullOut) = RunAssertDisposableEvidence(fullTrx, missingConsoleLog, exactMigrations);
+            Assert.True(fullExit == 0, $"Expected exit 0 for full actual TRX shape, got {fullExit}: {fullOut}");
+
+            // StrictMode safety: UnitTestResult without <Output> element must fail cleanly on missing marker, not StrictMode property error.
+            var noOutputTrx = Path.Combine(tempDir, "no-output.trx");
+            WriteFullActualShapeTrx(noOutputTrx, stdOut: null);
+            var (noOutExit, noOutText) = RunAssertDisposableEvidence(noOutputTrx, missingConsoleLog, exactMigrations);
+            Assert.NotEqual(0, noOutExit);
+            Assert.Contains("LIVE_DISPOSABLE_ROLLBACK_EVIDENCE", noOutText, StringComparison.Ordinal);
         }
         finally
         {
@@ -291,6 +307,50 @@ public sealed class VerificationScriptTests
                   </Output>
                 </UnitTestResult>
               </Results>
+            </TestRun>
+            """;
+
+        File.WriteAllText(path, xml, Encoding.UTF8);
+    }
+
+    private static void WriteFullActualShapeTrx(string path, string? stdOut)
+    {
+        var outputXml = stdOut is null
+            ? string.Empty
+            : $"""
+                  <Output>
+                    <StdOut>{stdOut}</StdOut>
+                  </Output>
+                """;
+
+        var xml = $"""
+            <?xml version="1.0" encoding="utf-8"?>
+            <TestRun id="{Guid.NewGuid()}" name="test-run" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+              <Times creation="2026-12-01T23:14:50.8534241+05:30" queuing="2026-12-01T23:14:50.8534244+05:30" start="2026-12-01T23:14:47.1101743+05:30" finish="2026-12-01T23:14:50.8598945+05:30" />
+              <TestSettings name="default" id="{Guid.NewGuid()}">
+                <Deployment runDeploymentRoot="test_deploy" />
+              </TestSettings>
+              <Results>
+                <UnitTestResult executionId="{Guid.NewGuid()}" testId="{Guid.NewGuid()}" testName="Finvia.IntegrationTests.PostgresRoleSeparationTests.InitialCreate_rollback_drops_append_only_function_and_reapplication_succeeds" computerName="TESTHOST" duration="00:00:01.9402738" startTime="2026-12-01T23:14:48.7926249+05:30" endTime="2026-12-01T23:14:50.7550092+05:30" testType="{Guid.NewGuid()}" outcome="Passed" testListId="{Guid.NewGuid()}" relativeResultsDirectory="{Guid.NewGuid()}">
+            {outputXml}
+                </UnitTestResult>
+              </Results>
+              <TestDefinitions>
+                <UnitTest name="Finvia.IntegrationTests.PostgresRoleSeparationTests.InitialCreate_rollback_drops_append_only_function_and_reapplication_succeeds" storage="Finvia.IntegrationTests.dll" id="{Guid.NewGuid()}">
+                  <Execution id="{Guid.NewGuid()}" />
+                  <TestMethod codeBase="Finvia.IntegrationTests.dll" adapterTypeName="executor://xunit/VsTestRunner3/netcore/" className="Finvia.IntegrationTests.PostgresRoleSeparationTests" name="InitialCreate_rollback_drops_append_only_function_and_reapplication_succeeds" />
+                </UnitTest>
+              </TestDefinitions>
+              <TestEntries />
+              <TestLists>
+                <TestList name="Results Not in a List" id="{Guid.NewGuid()}" />
+              </TestLists>
+              <ResultSummary outcome="Completed">
+                <Counters total="1" executed="1" passed="1" failed="0" error="0" timeout="0" aborted="0" inconclusive="0" passedButRunAborted="0" notRunnable="0" notExecuted="0" disconnected="0" warning="0" completed="0" inProgress="0" pending="0" />
+                <Output>
+                  <StdOut>[xUnit.net 00:00:00.00] xUnit.net VSTest Adapter</StdOut>
+                </Output>
+              </ResultSummary>
             </TestRun>
             """;
 
