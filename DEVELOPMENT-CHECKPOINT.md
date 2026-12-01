@@ -218,6 +218,26 @@ script. It has not been executed either.
    written and compile; none has executed against real roles, because the roles do not exist until
    provisioning runs. Treat the first `-SeparatedRoles` run as the real proof, not as a formality.
 
+## M1 Remediation, Separated-Role Conformance, and Historical Audit Reconciliation
+
+### Separated-role PostgreSQL conformance (`7091cbb`)
+- **Evidence**: `artifacts/postgres/20261201T150054Z/`
+- **Result**: **182 passed, 0 failed, 0 skipped** (`Finvia.UnitTests` 49, `Finvia.ArchitectureTests` 30, `Finvia.AcceptanceTests` 14, `Finvia.IntegrationTests` 89).
+- All nine security review findings from `59baa5b` were remediated, formatted (`998570a`), and verified under separated roles (`finvia_owner` migrates, `finvia_app` serves runtime API and tests).
+
+### Historical audit reconciliation (`ca9f63d`)
+- **Target**: `finvia_restore_check` (preserved 3-migration snapshot restored from `artifacts/backup/finvia_test-20261201T073657Z.dump`), verified read-only via [verify-historical-audit.ps1](scripts/verify-historical-audit.ps1).
+- **Evidence**: `artifacts/audit-verification/20261201T154938Z/` (`counts.txt`, `summary.log`, `details.log`).
+- **Observed counts**: `TotalCompanies=112`, `StrictValid=75`, `HistoricalCompatible=29`, `Invalid=8`, `ExecutionErrors=0`, `TotalVerifiedValidEntries=35`, `TotalInvalidEntries=12`, `TotalObservedEntries=47`, `ExpectedAuditEntries=47`, `EntryCountReconciled=True`.
+- **Reconciliation vs integrity**: Entry-count reconciliation succeeded (**47/47** entries accounted for), while **8 historical test-evidence companies** failed integrity verification (and the verifier rightly exited `1` fail-closed):
+  - **2 companies** (`01M8R0K9225XQA82Q6K04A1K84`, `01M8R2NA4JGYYADS30XYRX5E2B`, 1 entry each, `first_broken=2`): confirmed deliberate chain truncation test (`A_checkpoint_detects_truncation_of_the_chain_on_postgresql`).
+  - **5 companies** (`01M8R0KB347QAKJNQQT91G12PJ`, `01M8R1MBJSZWTSJHXFA2EGSMDJ`, `01M8R2NBFSZ1EP3FMQZRZN6GMN`, `01M8R3WW5G7R0Q9T7BSQR3W5D5`, `01M8R4G1K659YYPK81MFS0R6ZK`, 2 entries each, `first_broken=99`): confirmed deliberate forged-entry test (`A_forged_audit_entry_breaks_the_chain_on_postgresql`).
+  - **1 company** (`01M8R1M740A1P7BHSJ5SWMFNZS`, 0 entries, `first_broken=0`): administrator read-only SQL confirmed `Audit entries: 0`, `HeadSeq: 1`, `HeadHash: 06b1c6b9add6aafb350bd2ad6b2d72166a0c0a416fd193de32e7d99574090c45`, `Checkpoints: 0`; the verifier correctly rejects this orphaned chain head (historical origin unconfirmed).
+- `finvia_restore_check` is preserved unchanged as historical test evidence, not a clean production database.
+
+### Pending owner-executed gate
+- Live rollback and reapplication (`InitialCreate` → `0` → latest) on an isolated, empty `finvia_disposable_m1` database via [test-disposable-rollback.ps1](scripts/test-disposable-rollback.ps1).
+
 ## Carried forward (not started)
 
 1. npm-side licence gate (the NuGet side is automated by `LicenseAllowlistTests`).
