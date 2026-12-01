@@ -2,6 +2,8 @@ using Finvia.Contracts.Security;
 using Finvia.Kernel.Errors;
 using Finvia.Kernel.Primitives;
 using Finvia.Modules.Security.Identity;
+using Finvia.Modules.Security.Infrastructure;
+using Finvia.Persistence;
 using Finvia.Persistence.Tenancy;
 using Microsoft.AspNetCore.Mvc;
 
@@ -50,6 +52,7 @@ public static class SessionEndpoints
             [FromServices] SessionService sessions,
             IAuthorizationPolicy policy,
             IAccessTokenService tokens,
+            [FromServices] FinviaDbContext db,
             [FromServices] CompanyScope scope,
             CancellationToken cancellationToken) =>
         {
@@ -58,17 +61,30 @@ public static class SessionEndpoints
                 return Results.BadRequest(new { code = "COMPANY_SCOPE_REQUIRED", message = "Company id is not a ULID." });
             }
 
-            using var entered = scope.Enter(companyId);
+            // Authenticate before entering the company RLS transaction so failed attempts on sec_user
+            // are persisted even when authentication is refused.
+            User user;
+            try
+            {
+                user = await users.AuthenticateAsync(request.Username, request.Password, cancellationToken);
+            }
+            catch (FinviaDomainException refusal)
+            {
+                return ApiErrors.From(refusal);
+            }
+
+            await using var transaction = await scope.EnterTransactionAsync(db, companyId, cancellationToken);
 
             try
             {
-                var user = await users.AuthenticateAsync(request.Username, request.Password, cancellationToken);
                 var ticket = await sessions.StartAsync(
                     user.UserId,
                     ParseDevice(request.DeviceId),
                     cancellationToken: cancellationToken);
 
-                return Results.Ok(await DescribeAsync(user.UserId, companyId, ticket, policy, tokens, cancellationToken));
+                var response = await DescribeAsync(user.UserId, companyId, ticket, policy, tokens, cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                return Results.Ok(response);
             }
             catch (FinviaDomainException refusal)
             {
@@ -81,6 +97,7 @@ public static class SessionEndpoints
             [FromServices] SessionService sessions,
             IAuthorizationPolicy policy,
             IAccessTokenService tokens,
+            [FromServices] FinviaDbContext db,
             [FromServices] CompanyScope scope,
             CancellationToken cancellationToken) =>
         {
@@ -91,7 +108,7 @@ public static class SessionEndpoints
                     statusCode: StatusCodes.Status401Unauthorized);
             }
 
-            using var entered = scope.Enter(companyId);
+            await using var transaction = await scope.EnterTransactionAsync(db, companyId, cancellationToken);
 
             try
             {
@@ -100,10 +117,14 @@ public static class SessionEndpoints
                     ParseDevice(request.DeviceId),
                     cancellationToken: cancellationToken);
 
-                return Results.Ok(await DescribeAsync(userId, companyId, ticket, policy, tokens, cancellationToken));
+                var response = await DescribeAsync(userId, companyId, ticket, policy, tokens, cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                return Results.Ok(response);
             }
             catch (FinviaDomainException refusal)
             {
+                // Commit so any token-family replay revocation executed by RefreshAsync is persisted.
+                await transaction.CommitAsync(cancellationToken);
                 return ApiErrors.From(refusal);
             }
         });
@@ -111,6 +132,7 @@ public static class SessionEndpoints
         app.MapPost("/api/session/logout", async (
             RefreshRequest request,
             [FromServices] SessionService sessions,
+            [FromServices] FinviaDbContext db,
             [FromServices] CompanyScope scope,
             CancellationToken cancellationToken) =>
         {
@@ -119,8 +141,9 @@ public static class SessionEndpoints
                 return Results.NoContent();
             }
 
-            using var entered = scope.Enter(companyId);
+            await using var transaction = await scope.EnterTransactionAsync(db, companyId, cancellationToken);
             await sessions.RevokeAsync(request.RefreshToken, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
 
             return Results.NoContent();
         });

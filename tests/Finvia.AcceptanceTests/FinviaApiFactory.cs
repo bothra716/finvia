@@ -1,6 +1,8 @@
+using Finvia.Api.Startup;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Hosting;
 
 namespace Finvia.AcceptanceTests;
 
@@ -23,6 +25,14 @@ public sealed class FinviaApiFactory : WebApplicationFactory<Program>
 
         builder.UseSetting("Finvia:Provider", "sqlite");
         builder.UseSetting("Finvia:ConnectionString", $"Data Source={DatabasePath};Foreign Keys=True");
+    }
+
+    /// <inheritdoc />
+    protected override IHost CreateHost(IHostBuilder builder)
+    {
+        var host = base.CreateHost(builder);
+        host.Services.MigrateAsync().GetAwaiter().GetResult();
+        return host;
     }
 
     /// <inheritdoc />

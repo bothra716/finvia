@@ -4,6 +4,7 @@ using Finvia.Modules.Platform.Infrastructure;
 using Finvia.Modules.Security.Identity;
 using Finvia.Persistence;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Finvia.IntegrationTests;
 
@@ -29,15 +30,91 @@ public sealed class SessionAndCheckpointTests
         Assert.NotEqual(started.RefreshToken, renewed.RefreshToken);
         Assert.NotEqual(started.SessionId, renewed.SessionId);
 
+        var (again, _) = await sessions.RefreshAsync(renewed.RefreshToken);
+        Assert.NotEqual(renewed.RefreshToken, again.RefreshToken);
+
         // The previous token was revoked in the same transaction that issued its replacement, so a stolen
-        // token is useless as soon as the real client renews.
+        // token is useless as soon as the real client renews, and replaying it revokes the whole family.
         var refusal = await Assert.ThrowsAsync<FinviaDomainException>(
             () => sessions.RefreshAsync(started.RefreshToken));
 
         Assert.Equal(FinviaErrorCodes.SessionInvalid, refusal.Code);
 
-        var (again, _) = await sessions.RefreshAsync(renewed.RefreshToken);
-        Assert.NotEqual(renewed.RefreshToken, again.RefreshToken);
+        var descendantRefusal = await Assert.ThrowsAsync<FinviaDomainException>(
+            () => sessions.RefreshAsync(again.RefreshToken));
+
+        Assert.Equal(FinviaErrorCodes.SessionInvalid, descendantRefusal.Code);
+    }
+
+    [Fact]
+    public async Task Replaying_a_rotated_refresh_token_revokes_the_entire_token_family()
+    {
+        await using var harness = await PlatformHarness.CreateAsync();
+        using var scope = harness.EnterCompanyScope();
+
+        var sessions = harness.Get<SessionService>();
+        var t1 = await sessions.StartAsync(harness.OwnerId);
+        var (t2, _) = await sessions.RefreshAsync(t1.RefreshToken);
+        var (t3, _) = await sessions.RefreshAsync(t2.RefreshToken);
+
+        var replay = await Assert.ThrowsAsync<FinviaDomainException>(
+            () => sessions.RefreshAsync(t1.RefreshToken));
+        Assert.Equal(FinviaErrorCodes.SessionInvalid, replay.Code);
+
+        var descendant = await Assert.ThrowsAsync<FinviaDomainException>(
+            () => sessions.RefreshAsync(t3.RefreshToken));
+        Assert.Equal(FinviaErrorCodes.SessionInvalid, descendant.Code);
+    }
+
+    [Fact]
+    public async Task Concurrent_refresh_allows_at_most_one_winner_and_revokes_family_on_reuse()
+    {
+        await using var harness = await PlatformHarness.CreateAsync();
+        var started = default(SessionTicket)!;
+
+        using (harness.EnterCompanyScope())
+        {
+            started = await harness.Get<SessionService>().StartAsync(harness.OwnerId);
+        }
+
+        var barrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        async Task<(bool Succeeded, SessionTicket? Ticket)> TryRefreshAsync()
+        {
+            await barrier.Task;
+            using var scope = harness.Services.GetRequiredService<Microsoft.Extensions.DependencyInjection.IServiceScopeFactory>().CreateScope();
+            var companyScope = scope.ServiceProvider.GetRequiredService<Finvia.Persistence.Tenancy.CompanyScope>();
+            using var entered = companyScope.Enter(harness.CompanyId);
+            var svc = scope.ServiceProvider.GetRequiredService<SessionService>();
+
+            try
+            {
+                var (ticket, _) = await svc.RefreshAsync(started.RefreshToken);
+                return (true, ticket);
+            }
+            catch (FinviaDomainException ex) when (ex.Code == FinviaErrorCodes.SessionInvalid)
+            {
+                return (false, null);
+            }
+        }
+
+        var tasks = new[] { TryRefreshAsync(), TryRefreshAsync(), TryRefreshAsync() };
+        barrier.SetResult();
+        var results = await Task.WhenAll(tasks);
+
+        var winners = results.Where(r => r.Succeeded).ToList();
+        var losers = results.Where(r => !r.Succeeded).ToList();
+
+        Assert.Single(winners);
+        Assert.Equal(2, losers.Count);
+
+        // Because losers attempted to reuse an already-rotated token, the token family must be revoked.
+        using (harness.EnterCompanyScope())
+        {
+            var refusal = await Assert.ThrowsAsync<FinviaDomainException>(
+                () => harness.Get<SessionService>().RefreshAsync(winners[0].Ticket!.RefreshToken));
+            Assert.Equal(FinviaErrorCodes.SessionInvalid, refusal.Code);
+        }
     }
 
     [Fact]

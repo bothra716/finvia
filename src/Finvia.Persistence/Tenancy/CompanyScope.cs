@@ -1,5 +1,7 @@
 using Finvia.Kernel.Errors;
 using Finvia.Kernel.Primitives;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace Finvia.Persistence.Tenancy;
 
@@ -67,6 +69,122 @@ public sealed class CompanyScope
         var previous = _current.Value;
         _current.Value = companyId;
         return new ScopeHandle(this, previous);
+    }
+
+    /// <summary>
+    /// Enters a company scope and opens a database transaction with transaction-local PostgreSQL RLS
+    /// context (<c>app.company_id</c>, <c>is_local = true</c>) so pooled connections never retain a
+    /// tenant context after the transaction ends.
+    /// </summary>
+    /// <param name="db">The database context.</param>
+    /// <param name="companyId">The authenticated company to scope to.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A transaction scope handle that commits or rolls back and restores the prior scope.</returns>
+    public Task<CompanyTransaction> EnterTransactionAsync(
+        DbContext db,
+        Ulid companyId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(db);
+
+        // Enter synchronously in the caller's ExecutionContext so AsyncLocal<Ulid?> flows back to the caller.
+        var scopeHandle = Enter(companyId);
+        return BeginTransactionInternalAsync(db, companyId, scopeHandle, cancellationToken);
+    }
+
+    private static async Task<CompanyTransaction> BeginTransactionInternalAsync(
+        DbContext db,
+        Ulid companyId,
+        IDisposable scopeHandle,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+
+            try
+            {
+                if (db.Database.IsNpgsql())
+                {
+                    await db.Database
+                        .ExecuteSqlAsync($"SELECT set_config('app.company_id', {companyId.Value}, true)", cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                return new CompanyTransaction(scopeHandle, transaction);
+            }
+            catch
+            {
+                await transaction.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+        catch
+        {
+            scopeHandle.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>A company-scoped database transaction that clears RLS context on completion.</summary>
+    public sealed class CompanyTransaction : IAsyncDisposable
+    {
+        private readonly IDisposable _scopeHandle;
+        private readonly IDbContextTransaction _transaction;
+        private bool _completed;
+        private bool _disposed;
+
+        internal CompanyTransaction(IDisposable scopeHandle, IDbContextTransaction transaction)
+        {
+            _scopeHandle = scopeHandle;
+            _transaction = transaction;
+        }
+
+        /// <summary>Commits the transaction.</summary>
+        /// <param name="cancellationToken">Cancellation token.</param>
+        public async Task CommitAsync(CancellationToken cancellationToken = default)
+        {
+            if (_completed)
+            {
+                return;
+            }
+
+            await _transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            _completed = true;
+        }
+
+        /// <summary>Rolls back the transaction.</summary>
+        /// <param name="cancellationToken">Cancellation token.</param>
+        public async Task RollbackAsync(CancellationToken cancellationToken = default)
+        {
+            if (_completed)
+            {
+                return;
+            }
+
+            await _transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+            _completed = true;
+        }
+
+        /// <inheritdoc />
+        public async ValueTask DisposeAsync()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+
+            try
+            {
+                await _transaction.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _scopeHandle.Dispose();
+            }
+        }
     }
 
     private sealed class ScopeHandle : IDisposable

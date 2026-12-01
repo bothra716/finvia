@@ -97,6 +97,9 @@ public sealed class Session : ICompanyOwned
     /// <summary>Gets or sets the session identity.</summary>
     public Ulid SessionId { get; set; }
 
+    /// <summary>Gets or sets the token family identity; replay of any rotated token revokes the family.</summary>
+    public Ulid FamilyId { get; set; }
+
     /// <summary>Gets or sets the authenticated user.</summary>
     public Ulid UserId { get; set; }
 
@@ -179,6 +182,8 @@ public sealed class SecurityModel : IModelContributor
             entity.HasKey(session => new { session.CompanyId, session.SessionId });
             entity.Property(session => session.RefreshTokenHash).HasMaxLength(64).IsRequired();
             entity.HasIndex(session => new { session.CompanyId, session.UserId });
+            entity.HasIndex(session => new { session.CompanyId, session.FamilyId });
+            entity.HasIndex(session => new { session.CompanyId, session.RefreshTokenHash }).IsUnique();
             entity.HasOne<Company>()
                 .WithMany()
                 .HasForeignKey(session => session.CompanyId)

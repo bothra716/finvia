@@ -21,6 +21,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\Finvia.Api\Finvia.Api.csproj" />
     <ProjectReference Include="..\..\src\Finvia.Contracts\Finvia.Contracts.csproj" />
     <ProjectReference Include="..\..\src\Finvia.Kernel\Finvia.Kernel.csproj" />
     <ProjectReference Include="..\..\src\Finvia.Modules.Platform\Finvia.Modules.Platform.csproj" />

@@ -603,6 +603,12 @@ namespace Finvia.Persistence.Postgres.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("expires_at");
 
+                    b.Property<string>("FamilyId")
+                        .IsRequired()
+                        .HasMaxLength(26)
+                        .HasColumnType("character varying(26)")
+                        .HasColumnName("family_id");
+
                     b.Property<DateTimeOffset>("IssuedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("issued_at");
@@ -626,6 +632,11 @@ namespace Finvia.Persistence.Postgres.Migrations
                     b.HasKey("CompanyId", "SessionId");
 
                     b.HasIndex("UserId");
+
+                    b.HasIndex("CompanyId", "FamilyId");
+
+                    b.HasIndex("CompanyId", "RefreshTokenHash")
+                        .IsUnique();
 
                     b.HasIndex("CompanyId", "UserId");
 

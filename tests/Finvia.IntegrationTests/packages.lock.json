@@ -287,6 +287,29 @@
           "xunit.extensibility.core": "[2.9.3]"
         }
       },
+      "finvia.api": {
+        "type": "Project",
+        "dependencies": {
+          "Finvia.Contracts": "[1.0.0, )",
+          "Finvia.Kernel": "[1.0.0, )",
+          "Finvia.Modules.Accounting": "[1.0.0, )",
+          "Finvia.Modules.Banking": "[1.0.0, )",
+          "Finvia.Modules.DataManagement": "[1.0.0, )",
+          "Finvia.Modules.Documents": "[1.0.0, )",
+          "Finvia.Modules.Interop": "[1.0.0, )",
+          "Finvia.Modules.Inventory": "[1.0.0, )",
+          "Finvia.Modules.Manufacturing": "[1.0.0, )",
+          "Finvia.Modules.Orders": "[1.0.0, )",
+          "Finvia.Modules.Payroll": "[1.0.0, )",
+          "Finvia.Modules.Platform": "[1.0.0, )",
+          "Finvia.Modules.Reporting": "[1.0.0, )",
+          "Finvia.Modules.Security": "[1.0.0, )",
+          "Finvia.Modules.Tax": "[1.0.0, )",
+          "Finvia.Persistence": "[1.0.0, )",
+          "Finvia.Persistence.Postgres": "[1.0.0, )",
+          "Finvia.Persistence.Sqlite": "[1.0.0, )"
+        }
+      },
       "finvia.contracts": {
         "type": "Project",
         "dependencies": {
@@ -296,12 +319,82 @@
       "finvia.kernel": {
         "type": "Project"
       },
+      "finvia.modules.accounting": {
+        "type": "Project",
+        "dependencies": {
+          "Finvia.Contracts": "[1.0.0, )",
+          "Finvia.Kernel": "[1.0.0, )"
+        }
+      },
+      "finvia.modules.banking": {
+        "type": "Project",
+        "dependencies": {
+          "Finvia.Contracts": "[1.0.0, )",
+          "Finvia.Kernel": "[1.0.0, )"
+        }
+      },
+      "finvia.modules.datamanagement": {
+        "type": "Project",
+        "dependencies": {
+          "Finvia.Contracts": "[1.0.0, )",
+          "Finvia.Kernel": "[1.0.0, )"
+        }
+      },
+      "finvia.modules.documents": {
+        "type": "Project",
+        "dependencies": {
+          "Finvia.Contracts": "[1.0.0, )",
+          "Finvia.Kernel": "[1.0.0, )"
+        }
+      },
+      "finvia.modules.interop": {
+        "type": "Project",
+        "dependencies": {
+          "Finvia.Contracts": "[1.0.0, )",
+          "Finvia.Kernel": "[1.0.0, )"
+        }
+      },
+      "finvia.modules.inventory": {
+        "type": "Project",
+        "dependencies": {
+          "Finvia.Contracts": "[1.0.0, )",
+          "Finvia.Kernel": "[1.0.0, )"
+        }
+      },
+      "finvia.modules.manufacturing": {
+        "type": "Project",
+        "dependencies": {
+          "Finvia.Contracts": "[1.0.0, )",
+          "Finvia.Kernel": "[1.0.0, )"
+        }
+      },
+      "finvia.modules.orders": {
+        "type": "Project",
+        "dependencies": {
+          "Finvia.Contracts": "[1.0.0, )",
+          "Finvia.Kernel": "[1.0.0, )"
+        }
+      },
+      "finvia.modules.payroll": {
+        "type": "Project",
+        "dependencies": {
+          "Finvia.Contracts": "[1.0.0, )",
+          "Finvia.Kernel": "[1.0.0, )"
+        }
+      },
       "finvia.modules.platform": {
         "type": "Project",
         "dependencies": {
           "Finvia.Contracts": "[1.0.0, )",
           "Finvia.Kernel": "[1.0.0, )",
           "Finvia.Persistence": "[1.0.0, )"
+        }
+      },
+      "finvia.modules.reporting": {
+        "type": "Project",
+        "dependencies": {
+          "Finvia.Contracts": "[1.0.0, )",
+          "Finvia.Kernel": "[1.0.0, )"
         }
       },
       "finvia.modules.security": {
@@ -311,6 +404,13 @@
           "Finvia.Kernel": "[1.0.0, )",
           "Finvia.Persistence": "[1.0.0, )",
           "Konscious.Security.Cryptography.Argon2": "[1.3.1, )"
+        }
+      },
+      "finvia.modules.tax": {
+        "type": "Project",
+        "dependencies": {
+          "Finvia.Contracts": "[1.0.0, )",
+          "Finvia.Kernel": "[1.0.0, )"
         }
       },
       "finvia.persistence": {

@@ -179,6 +179,38 @@ public sealed class CommandApiTests : IClassFixture<FinviaApiFactory>, IAsyncLif
         Assert.Equal(HttpStatusCode.OK, ping.StatusCode);
     }
 
+    [Fact]
+    public async Task Replaying_a_refresh_token_over_http_revokes_the_token_family()
+    {
+        using var client = _factory.CreateClient();
+
+        using var login = await client.PostAsJsonAsync(
+            new Uri("/api/session/login", UriKind.Relative),
+            new { username = _username, password = "Owner!Passw0rd", companyId = _companyId.Value }); // secret-scan:allow fixture password for a throwaway account
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        var started = await login.Content.ReadFromJsonAsync<LoginPayload>();
+        Assert.NotNull(started);
+
+        using var renewal = await client.PostAsJsonAsync(
+            new Uri("/api/session/refresh", UriKind.Relative),
+            new { refreshToken = started.RefreshToken });
+        Assert.Equal(HttpStatusCode.OK, renewal.StatusCode);
+        var renewed = await renewal.Content.ReadFromJsonAsync<LoginPayload>();
+        Assert.NotNull(renewed);
+
+        // Replaying the already-rotated token must fail and revoke the entire family.
+        using var replay = await client.PostAsJsonAsync(
+            new Uri("/api/session/refresh", UriKind.Relative),
+            new { refreshToken = started.RefreshToken });
+        Assert.Equal(HttpStatusCode.Unauthorized, replay.StatusCode);
+
+        // The legitimate descendant token in the same family must now also be refused.
+        using var descendant = await client.PostAsJsonAsync(
+            new Uri("/api/session/refresh", UriKind.Relative),
+            new { refreshToken = renewed.RefreshToken });
+        Assert.Equal(HttpStatusCode.Unauthorized, descendant.StatusCode);
+    }
+
     private async Task<string> SignInAsync(HttpClient client)
     {
         using var response = await client.PostAsJsonAsync(

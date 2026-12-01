@@ -74,6 +74,7 @@ public sealed class SessionService
         {
             CompanyId = companyId,
             SessionId = Ulid.New(),
+            FamilyId = Ulid.New(),
             UserId = userId,
             DeviceId = deviceId,
             RefreshTokenHash = Hashing.Sha256Hex(secret),
@@ -142,12 +143,44 @@ public sealed class SessionService
         EnsureScope(companyId);
 
         var hash = Hashing.Sha256Hex(secret);
+        var ownsTransaction = _db.Database.CurrentTransaction is null;
+        await using var localTransaction = ownsTransaction
+            ? await _db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false)
+            : null;
+
+        if (ownsTransaction && _db.Database.IsNpgsql())
+        {
+            await _db.Database
+                .ExecuteSqlAsync($"SELECT set_config('app.company_id', {companyId.Value}, true)", cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         var session = await _db
             .Set<Session>()
+            .AsNoTracking()
             .SingleOrDefaultAsync(candidate => candidate.RefreshTokenHash == hash, cancellationToken)
             .ConfigureAwait(false);
 
-        if (session is null || session.RevokedAt is not null || session.ExpiresAt <= _clock.UtcNow)
+        var now = _clock.UtcNow;
+
+        if (session is null)
+        {
+            throw new FinviaDomainException(FinviaErrorCodes.SessionInvalid, "The session has ended. Sign in again.");
+        }
+
+        if (session.RevokedAt is not null)
+        {
+            await RevokeFamilyAsync(companyId, session.FamilyId, now, cancellationToken).ConfigureAwait(false);
+
+            if (localTransaction is not null)
+            {
+                await localTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            throw new FinviaDomainException(FinviaErrorCodes.SessionInvalid, "The session has ended. Sign in again.");
+        }
+
+        if (session.ExpiresAt <= now)
         {
             throw new FinviaDomainException(FinviaErrorCodes.SessionInvalid, "The session has ended. Sign in again.");
         }
@@ -159,23 +192,51 @@ public sealed class SessionService
                 "The session is bound to another device.");
         }
 
-        session.RevokedAt = _clock.UtcNow;
+        var consumed = await _db
+            .Set<Session>()
+            .Where(candidate =>
+                candidate.CompanyId == companyId
+                && candidate.SessionId == session.SessionId
+                && candidate.RevokedAt == null)
+            .ExecuteUpdateAsync(
+                setters => setters.SetProperty(candidate => candidate.RevokedAt, now),
+                cancellationToken)
+            .ConfigureAwait(false);
 
-        var expiresAt = _clock.UtcNow.Add(lifetime ?? DefaultLifetime);
+        if (consumed != 1)
+        {
+            // Another concurrent request consumed or revoked this token first; revoke the whole family.
+            await RevokeFamilyAsync(companyId, session.FamilyId, now, cancellationToken).ConfigureAwait(false);
+
+            if (localTransaction is not null)
+            {
+                await localTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            throw new FinviaDomainException(FinviaErrorCodes.SessionInvalid, "The session has ended. Sign in again.");
+        }
+
+        var expiresAt = now.Add(lifetime ?? DefaultLifetime);
         var renewedSecret = NewSecret();
         var renewed = new Session
         {
             CompanyId = session.CompanyId,
             SessionId = Ulid.New(),
+            FamilyId = session.FamilyId,
             UserId = session.UserId,
             DeviceId = session.DeviceId,
             RefreshTokenHash = Hashing.Sha256Hex(renewedSecret),
-            IssuedAt = _clock.UtcNow,
+            IssuedAt = now,
             ExpiresAt = expiresAt,
         };
 
         _db.Add(renewed);
         await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+
+        if (localTransaction is not null)
+        {
+            await localTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
 
         return (new SessionTicket(renewed.SessionId, Compose(session.CompanyId, renewedSecret), expiresAt), session.UserId);
     }
@@ -194,20 +255,35 @@ public sealed class SessionService
         EnsureScope(companyId);
 
         var hash = Hashing.Sha256Hex(secret);
-        var session = await _db
+        var now = _clock.UtcNow;
+
+        var revoked = await _db
             .Set<Session>()
-            .SingleOrDefaultAsync(candidate => candidate.RefreshTokenHash == hash, cancellationToken)
+            .Where(candidate =>
+                candidate.CompanyId == companyId
+                && candidate.RefreshTokenHash == hash
+                && candidate.RevokedAt == null)
+            .ExecuteUpdateAsync(
+                setters => setters.SetProperty(candidate => candidate.RevokedAt, now),
+                cancellationToken)
             .ConfigureAwait(false);
 
-        if (session is null || session.RevokedAt is not null)
-        {
-            return false;
-        }
-
-        session.RevokedAt = _clock.UtcNow;
-        await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-        return true;
+        return revoked > 0;
     }
+
+    private Task<int> RevokeFamilyAsync(
+        Ulid companyId,
+        Ulid familyId,
+        DateTimeOffset revokedAt,
+        CancellationToken cancellationToken) =>
+        _db.Set<Session>()
+            .Where(candidate =>
+                candidate.CompanyId == companyId
+                && candidate.FamilyId == familyId
+                && candidate.RevokedAt == null)
+            .ExecuteUpdateAsync(
+                setters => setters.SetProperty(candidate => candidate.RevokedAt, revokedAt),
+                cancellationToken);
 
     private void EnsureScope(Ulid companyId)
     {
