@@ -1,6 +1,6 @@
 # Development checkpoint
 
-Updated 30 November 2026. Read this first: it states what is done, what the build proves, what is
+Updated 1 December 2026. Read this first: it states what is done, what the build proves, what is
 unexecuted, and exactly how to resume.
 
 ## Commits
@@ -13,6 +13,7 @@ unexecuted, and exactly how to resume.
 | `538de9b` | M1 — sessions, audit checkpoints, field masking | Complete |
 | `566727b` | M1 — checkpoint and resume steps | Complete |
 | `1b66ec3` | M1 finalisation — licence gate, financial range checks, skipped-not-passed, `03` amendments, PostgreSQL provisioning | Complete |
+| `cf6b3c1` | M1 — PostgreSQL runtime conformance verified; `SET LOCAL` parameterisation, replay ordering and denial-audit commit fixed | Complete |
 
 No remote is configured; nothing has been pushed.
 
@@ -27,26 +28,59 @@ one model.
 
 ## Verification — actual results
 
+Run on 1 December 2026 with `dotnet test Finvia.slnx -c Release --no-build` (`FINVIA_POSTGRES` unset, so
+the PostgreSQL tests report as skipped rather than passing):
+
 | Check | Result |
 |:--|:--|
 | `dotnet format --verify-no-changes` | clean |
 | `dotnet restore --locked-mode` (CI=true) | succeeded |
-| `dotnet build -c Release` | succeeded, **0 warnings** |
-| `dotnet test -c Release` | **119 passed, 0 failed, 1 skipped** |
+| `dotnet build -c Release` | succeeded, **0 warnings, 0 errors** |
+| `dotnet test -c Release` | **119 passed, 0 failed, 20 skipped** |
 | · Finvia.UnitTests | 41 passed |
-| · Finvia.ArchitectureTests | 30 passed (includes the new licence gate) |
-| · Finvia.IntegrationTests | 39 passed, **1 skipped** (PostgreSQL conformance) |
+| · Finvia.ArchitectureTests | 30 passed (includes the licence gate) |
+| · Finvia.IntegrationTests | 39 passed, **20 skipped** (the PostgreSQL tests) |
 | · Finvia.AcceptanceTests | 9 passed |
 | Migration drift, SQLite and PostgreSQL | no pending changes |
 | SQLite `database update` on a scratch file | `InitialCreate`, `AddAuditCheckpoint`, `AddStatutoryParameterRangeChecks` applied |
 | `dotnet list package --vulnerable --include-transitive` | no vulnerable package in any project |
 | `scripts/check-secrets.sh --all` | clean |
 
-### The single skipped test
+### PostgreSQL against a real server
 
-`PostgresConformanceTests.The_ping_pipeline_behaves_identically_on_postgresql` is reported by the runner
-as **skipped**, not passed, because `FINVIA_POSTGRES` is unset. It runs the full pipeline — idempotent
-replay, audit chain verification — against a real PostgreSQL and fails the suite if any of it diverges.
+`scripts/run-conformance.ps1` runs the same tests with `FINVIA_POSTGRES` set, in a separate evidence
+directory per run (`artifacts/postgres/<UTC run stamp>/`) so a later run cannot overwrite an earlier
+result.
+
+| Measure | Result |
+|:--|:--|
+| Total | 21 |
+| Passed | **21** |
+| Failed | 0 |
+| Skipped | 0 |
+
+Evidence: `artifacts/postgres/run-20261201T062902Z/Finvia.IntegrationTests.trx` (`warning="0"`) and its
+`console.log`. PostgreSQL 18.6, single-role posture.
+
+The 21 are the 19 runtime tests in `PostgresRuntimeTests`, the provider-model conformance test and the
+ping pipeline. Together they prove, against the server rather than in memory: every migration applied and
+none pending; `ENABLE` **and** `FORCE` row-level security on all fourteen tenant tables with exactly one
+policy each; scoped reads, unset-scope reads returning nothing, and cross-company reads returning
+nothing; writes refused by policy; the composite company-scoped foreign key; pooled connections not
+leaking scope; `Money4`/`Rate6` parity with SQLite; both range constraints; a failed command leaving no
+partial audit, outbox or idempotency row; replay returning the stored result with one audit entry;
+concurrent duplicate claims rejected; the audit table refusing `UPDATE` and `DELETE`; a forged entry and
+a truncated chain both detected (tamper tests run in a transaction that is rolled back, so the triggers
+are never actually dropped); session rotation and device binding; period locking; the statutory
+activation gate.
+
+### Why these tests were skipped before, and what that hid
+
+The provider had never been exercised. Turning it on exposed three product defects, all fixed in
+`cf6b3c1`: `SET LOCAL app.company_id = $1` is not valid PostgreSQL and made every command fail; the
+idempotency lookup ran before the transaction that carries the company scope, so RLS hid the stored
+record and a retry re-applied the command instead of replaying it; and a denial audit was written outside
+any transaction, so on PostgreSQL it was lost.
 
 ## PostgreSQL on this machine
 
@@ -57,35 +91,51 @@ replay, audit chain verification — against a real PostgreSQL and fails the sui
 | 17.6 | installed, service `postgresql-x64-17` **stopped** |
 | Requirement | PostgreSQL 15+ — **met** (18.6) |
 | Authentication | `pg_hba.conf` requires **scram-sha-256** on every local and host line, so a password is required; no password is stored in the repository and none was guessed or reset |
+| Current role | `finvia_test` — non-superuser, owns schema `public` in database `finvia_test` |
 
-### Owner action required (once)
+### Role separation — written, reviewed, **not executed**
+
+`08-ARCHITECTURE-DECISIONS-ADDENDUM` §2.3 requires the schema owner and the application runtime role to
+be different. `scripts/provision-postgres-roles.sql` implements that and has **not been run**: it is
+awaiting owner approval. Nothing in the current green result depends on it.
+
+When it is approved, in this order:
 
 ```powershell
-& "C:\Program Files\PostgreSQL\18\bin\psql.exe" -h 127.0.0.1 -p 5432 -U postgres `
-  -v ON_ERROR_STOP=1 -v pw='<choose-a-password>' -f scripts/provision-postgres-test.sql
+# 1. Create the roles, move ownership, apply grants. Takes no password argument.
+& "C:\Program Files\PostgreSQL\18\bin\psql.exe" -h 127.0.0.1 -p 5432 -U postgres -d finvia_test `
+  -v ON_ERROR_STOP=1 -f scripts/provision-postgres-roles.sql
+
+# 2. Set both passwords interactively; \password never echoes and never reaches a shell history.
+& "C:\Program Files\PostgreSQL\18\bin\psql.exe" -h 127.0.0.1 -p 5432 -U postgres -d finvia_test
+#   finvia_test=# \password finvia_owner
+#   finvia_test=# \password finvia_app
 ```
 
-That script creates only `finvia_test` (role, non-superuser) and `finvia_test` (database), grants the
-role ownership of `public` inside that database, and touches nothing else — every statement is guarded
-by an existence check. Then, without writing the password into any file:
+The script is one transaction, refuses if either role already exists, refuses if any object outside the
+approved list would change hands, and raises rather than prints when a guarantee does not hold. It moves
+ownership for an enumerated list of 16 tables and one trigger function, grants per table (no `DELETE`,
+no `TRUNCATE`, `SELECT`/`INSERT` only on the append-only tables, nothing on `__EFMigrationsHistory`),
+creates no default privileges, and removes `CONNECT` and `TEMPORARY` from `PUBLIC` as well as `CONNECT`
+from `finvia_test`.
 
-```bash
-FINVIA_POSTGRES="Host=127.0.0.1;Port=5432;Database=finvia_test;Username=finvia_test;Password=<the-password>" \
-  dotnet test tests/Finvia.IntegrationTests --filter FullyQualifiedName~PostgresConformanceTests
-```
-
-Expected: the skip disappears and the test runs. The migrations apply from
-`Finvia.Persistence.Postgres` on first run.
+**After it runs, `finvia_test` can no longer connect**, so the suite must be run with `-SeparatedRoles`
+from then on: `finvia_owner` applies migrations through `FINVIA_POSTGRES_OWNER` and `finvia_app` runs
+everything else. That wiring exists in `PlatformHarness` and in the runner and is exercised by nothing
+yet.
 
 ## Not executed, and why
 
-1. **PostgreSQL conformance and RLS verification.** Correctly reported as skipped. Blocked only on the
-   one-time provisioning above; the suite and the migrations are ready.
-2. **PostgreSQL row-level-security behaviour under a second role.** Cannot be proved until 1 is done.
+1. **Role separation.** Script complete, deliberately not run: it changes privileges on a shared local
+   server and needs the owner's approval first.
+2. **The tamper tests under separated roles.** They drop a trigger, which requires table ownership. Under
+   separation the runtime role does not own the tables, so those two tests must run on the owner
+   connection. This is the first thing to fix when the roles are approved — before the first
+   `-SeparatedRoles` run, not after a failure.
 
 ## Carried forward (not started)
 
-1. npm-side licence gate (the NuGet side is now automated by `LicenseAllowlistTests`).
+1. npm-side licence gate (the NuGet side is automated by `LicenseAllowlistTests`).
 2. `CHECK` bounds for posted voucher amounts — no table carries an amount until M3.
 3. Extending `03-DATABASE-DESIGN.md` §22 as later modules create their tables.
 
@@ -97,9 +147,9 @@ Expected: the skip disappears and the test runs. The migrations apply from
 cd ~/OneDrive/Desktop/finvia
 git log --oneline -3
 dotnet build Finvia.slnx -c Release
-dotnet test Finvia.slnx -c Release      # expect 119 passed, 0 failed, 1 skipped
+dotnet test Finvia.slnx -c Release      # expect 119 passed, 0 failed, 20 skipped
 bash scripts/check-secrets.sh --all
 ```
 
-Then run the two commands in "Owner action required", record the PostgreSQL result, and only after that
-criterion passes consider M1 closed. Do not begin M2 without owner approval.
+Then, for the PostgreSQL result, run `scripts/run-conformance.ps1` and enter the password at the prompt.
+Do not begin M2 without owner approval.
