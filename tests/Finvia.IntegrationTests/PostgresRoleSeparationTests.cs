@@ -160,8 +160,12 @@ public sealed class PostgresRoleSeparationTests
 
         Assert.Empty(memberships);
 
+        var identity = Assert.Single(await ReadAsync(db, "SELECT current_user || '|' || session_user"));
+        Assert.Equal("finvia_app|finvia_app", identity);
+
         await AssertRefusedAsync(db, "SET ROLE finvia_owner");
-        await AssertRefusedAsync(db, "SET ROLE finvia_app");
+        await AssertRefusedAsync(db, "SET ROLE finvia_test");
+        await AssertRefusedAsync(db, "SET ROLE postgres");
     }
 
     [SkippableFact]

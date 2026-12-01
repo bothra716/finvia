@@ -146,4 +146,26 @@ public sealed class SessionAndCheckpointTests
 
         Assert.Contains("AUDIT_APPEND_ONLY", failure.Message, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task Audit_entries_truncate_timestamps_to_microseconds_and_verify_without_tracking()
+    {
+        await using var harness = await PlatformHarness.CreateAsync();
+        using var scope = harness.EnterCompanyScope();
+
+        var trail = harness.Get<AuditTrail>();
+        var bus = harness.Get<Finvia.Kernel.Commands.ICommandBus>();
+
+        await bus.SendAsync(new PingCommand(Ulid.New(), "precision", new DateOnly(2026, 5, 1)), harness.OwnerContext);
+
+        var db = harness.Get<FinviaDbContext>();
+        var entries = await db.Set<AuditEvent>().ToListAsync();
+        Assert.NotEmpty(entries);
+        Assert.All(entries, entry => Assert.Equal(0, entry.OccurredAt.Ticks % TimeSpan.TicksPerMicrosecond));
+
+        db.ChangeTracker.Clear();
+
+        var verification = await trail.VerifyAsync();
+        Assert.True(verification.IsValid);
+    }
 }

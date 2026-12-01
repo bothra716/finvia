@@ -71,7 +71,9 @@ public sealed class AuditTrail
 
         var head = await LoadHeadAsync(cancellationToken).ConfigureAwait(false);
         var seq = head.HeadSeq + 1;
-        var occurredAt = _clock.UtcNow;
+        // PostgreSQL timestamptz stores microsecond precision (10 ticks = 1 us); truncating here keeps
+        // EntryHash identical before and after a database round-trip.
+        var occurredAt = TruncateToMicroseconds(_clock.UtcNow);
         var afterHash = Hashing.Sha256Hex(string.Concat(entityType, "|", entityId, "|", operation, "|", fieldDeltaJson));
 
         var entry = new AuditEvent
@@ -141,13 +143,15 @@ public sealed class AuditTrail
     {
         var entries = await _db
             .Set<AuditEvent>()
+            .AsNoTracking()
             .OrderBy(entry => entry.Seq)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        var head = await _db.Set<AuditChainHead>().SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        var head = await _db.Set<AuditChainHead>().AsNoTracking().SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
         var checkpoints = await _db
             .Set<AuditCheckpoint>()
+            .AsNoTracking()
             .OrderBy(checkpoint => checkpoint.CheckpointSeq)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -203,6 +207,12 @@ public sealed class AuditTrail
 
         var headAgrees = head.HeadSeq == expected - 1 && HashesEqual(head.HeadHash, previous);
         return new AuditVerificationResult(headAgrees, entries.Count, headAgrees ? null : expected - 1);
+    }
+
+    private static DateTimeOffset TruncateToMicroseconds(DateTimeOffset instant)
+    {
+        var utc = instant.ToUniversalTime();
+        return new DateTimeOffset(utc.Ticks - (utc.Ticks % TimeSpan.TicksPerMicrosecond), TimeSpan.Zero);
     }
 
     private static string ComputeEntryHash(
