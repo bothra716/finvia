@@ -112,8 +112,9 @@ function Assert-DisposableEvidence {
         $stdOut = Get-Content -LiteralPath $ConsoleLogPath -Raw
     }
 
-    if ($stdOut -notlike '*LIVE_DISPOSABLE_ROLLBACK_EVIDENCE:*') {
-        throw 'Missing LIVE_DISPOSABLE_ROLLBACK_EVIDENCE marker; refusing SQL-inspection fallback as live verification.'
+    $expectedMarker = 'LIVE_DISPOSABLE_ROLLBACK_EVIDENCE: db=finvia_disposable_m1, initial=5, rollback_to_0_app_tables=0, rollback_to_0_migrations=0, rollback_to_0_fn=0, rollback_to_0_triggers=0, reapplied=5'
+    if ($stdOut -notlike "*$expectedMarker*") {
+        throw "Missing or incomplete live rollback evidence marker (expected '$expectedMarker'); refusing SQL-inspection fallback as live verification."
     }
 
     $expectedMigrations = @(

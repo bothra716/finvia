@@ -101,14 +101,14 @@ public sealed class VerificationScriptTests
 
             // Missing test identity.
             var missingIdTrx = Path.Combine(tempDir, "missing-id.trx");
-            WriteDisposableTrx(missingIdTrx, includeIdentity: false, stdOut: "LIVE_DISPOSABLE_ROLLBACK_EVIDENCE: ok");
+            WriteDisposableTrx(missingIdTrx, includeIdentity: false, stdOut: "LIVE_DISPOSABLE_ROLLBACK_EVIDENCE: db=finvia_disposable_m1, initial=5, rollback_to_0_app_tables=0, rollback_to_0_migrations=0, rollback_to_0_fn=0, rollback_to_0_triggers=0, reapplied=5");
             var (missingIdExit, missingIdOut) = RunAssertDisposableEvidence(missingIdTrx, consolePath, exactMigrations);
             Assert.NotEqual(0, missingIdExit);
             Assert.Contains("missing passed test identity", missingIdOut, StringComparison.Ordinal);
 
             // Wrong migration list.
             var validTrx = Path.Combine(tempDir, "valid.trx");
-            WriteDisposableTrx(validTrx, includeIdentity: true, stdOut: "LIVE_DISPOSABLE_ROLLBACK_EVIDENCE: ok");
+            WriteDisposableTrx(validTrx, includeIdentity: true, stdOut: "LIVE_DISPOSABLE_ROLLBACK_EVIDENCE: db=finvia_disposable_m1, initial=5, rollback_to_0_app_tables=0, rollback_to_0_migrations=0, rollback_to_0_fn=0, rollback_to_0_triggers=0, reapplied=5");
             var (wrongMigExit, wrongMigOut) = RunAssertDisposableEvidence(validTrx, consolePath, exactMigrations.Take(4).ToArray());
             Assert.NotEqual(0, wrongMigExit);
             Assert.Contains("Applied migrations mismatch", wrongMigOut, StringComparison.Ordinal);
@@ -122,6 +122,28 @@ public sealed class VerificationScriptTests
             Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void AssertPostRollbackState_allows_only_empty_EFMigrationsHistory_table() =>
+        PostgresRoleSeparationTests.AssertPostRollbackState(["__EFMigrationsHistory"], [], [], []);
+
+    [Theory]
+    [InlineData(new[] { "__EFMigrationsHistory", "plt_company" }, new string[0], new string[0], new string[0])]
+    [InlineData(new string[0], new string[0], new string[0], new string[0])]
+    [InlineData(new[] { "__EFMigrationsHistory" }, new[] { "20261130122056_InitialCreate" }, new string[0], new string[0])]
+    [InlineData(new[] { "__EFMigrationsHistory" }, new string[0], new[] { "plt_audit_event_append_only" }, new string[0])]
+    [InlineData(new[] { "__EFMigrationsHistory" }, new string[0], new string[0], new[] { "trg_plt_audit_event_no_update" })]
+    public void AssertPostRollbackState_rejects_remaining_application_tables_migrations_functions_or_triggers(
+        string[] remainingTables,
+        string[] appliedMigrations,
+        string[] remainingFunctions,
+        string[] remainingTriggers) =>
+        Assert.ThrowsAny<Xunit.Sdk.XunitException>(() =>
+            PostgresRoleSeparationTests.AssertPostRollbackState(
+                remainingTables,
+                appliedMigrations,
+                remainingFunctions,
+                remainingTriggers));
 
     [Fact]
     public void Get_AuditReconciliationReport_reconciles_valid_and_invalid_entries_and_fails_closed()

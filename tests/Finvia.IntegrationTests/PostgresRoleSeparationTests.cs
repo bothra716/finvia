@@ -71,6 +71,28 @@ public sealed class PostgresRoleSeparationTests
         Environment.GetEnvironmentVariable("FINVIA_POSTGRES_OWNER") ?? string.Empty;
 
     /// <summary>
+    /// Verifies post-rollback state after <c>MigrateAsync("0")</c>: EF Core legitimately retains an
+    /// empty <c>__EFMigrationsHistory</c> table, while zero application tables, applied migrations,
+    /// trigger functions, and application triggers may remain.
+    /// </summary>
+    public static void AssertPostRollbackState(
+        IReadOnlyCollection<string> remainingTables,
+        IReadOnlyCollection<string> appliedMigrationsAtZero,
+        IReadOnlyCollection<string> remainingFunctions,
+        IReadOnlyCollection<string> remainingTriggers)
+    {
+        ArgumentNullException.ThrowIfNull(remainingTables);
+        ArgumentNullException.ThrowIfNull(appliedMigrationsAtZero);
+        ArgumentNullException.ThrowIfNull(remainingFunctions);
+        ArgumentNullException.ThrowIfNull(remainingTriggers);
+
+        Assert.Equal(["__EFMigrationsHistory"], remainingTables.Order(StringComparer.Ordinal).ToArray());
+        Assert.Empty(appliedMigrationsAtZero);
+        Assert.Empty(remainingFunctions);
+        Assert.Empty(remainingTriggers);
+    }
+
+    /// <summary>
     /// Validates a disposable PostgreSQL connection string and explicit authorization token before any
     /// destructive migration operation is attempted.
     /// </summary>
@@ -545,18 +567,24 @@ public sealed class PostgresRoleSeparationTests
 
             await disposableMigrator.MigrateAsync("0");
 
+            var appliedAtZero = (await disposableDb.Database.GetAppliedMigrationsAsync()).ToList();
             var remainingFunctions = await ReadAsync(
                 disposableDb,
                 "SELECT p.proname FROM pg_proc p " +
                 "JOIN pg_namespace n ON n.oid = p.pronamespace " +
-                "WHERE n.nspname = 'public' AND p.proname = 'plt_audit_event_append_only'");
-            Assert.Empty(remainingFunctions);
-
+                "WHERE n.nspname = 'public'");
+            var remainingTriggers = await ReadAsync(
+                disposableDb,
+                "SELECT t.tgname FROM pg_trigger t " +
+                "JOIN pg_class c ON c.oid = t.tgrelid " +
+                "JOIN pg_namespace n ON n.oid = c.relnamespace " +
+                "WHERE n.nspname = 'public' AND NOT t.tgisinternal");
             var remainingTables = await ReadAsync(
                 disposableDb,
                 "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace " +
                 "WHERE n.nspname = 'public' AND c.relkind IN ('r','p')");
-            Assert.Empty(remainingTables);
+
+            AssertPostRollbackState(remainingTables, appliedAtZero, remainingFunctions, remainingTriggers);
 
             await disposableMigrator.MigrateAsync();
             var reapplied = (await disposableDb.Database.GetAppliedMigrationsAsync()).ToList();
@@ -570,7 +598,7 @@ public sealed class PostgresRoleSeparationTests
             Assert.Single(restored);
 
             _output.WriteLine(
-                $"LIVE_DISPOSABLE_ROLLBACK_EVIDENCE: db={liveDbName}, initial={appliedInitial.Count}, rollback_to_0_tables=0, rollback_to_0_fn=0, reapplied={reapplied.Count}");
+                $"LIVE_DISPOSABLE_ROLLBACK_EVIDENCE: db={liveDbName}, initial={appliedInitial.Count}, rollback_to_0_app_tables=0, rollback_to_0_migrations=0, rollback_to_0_fn=0, rollback_to_0_triggers=0, reapplied={reapplied.Count}");
             return;
         }
 
