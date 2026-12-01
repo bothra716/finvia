@@ -332,7 +332,8 @@ function Assert-TrxEvidence {
         [Parameter(Mandatory)][string]$TrxPath,
         [Parameter(Mandatory)][string]$ProjectName,
         [Parameter(Mandatory)][bool]$SeparatedRolesMode,
-        [Parameter(Mandatory)][bool]$FullSuiteMode
+        [Parameter(Mandatory)][bool]$FullSuiteMode,
+        [int]$ExpectedTotalOverride = 0
     )
 
     if (-not (Test-Path -LiteralPath $TrxPath)) {
@@ -388,7 +389,21 @@ function Assert-TrxEvidence {
         throw "TRX for $ProjectName has $($resultNodes.Count) result row(s), expected $total matching Counters.total."
     }
 
-    $seenNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    $definitionNodes = @($trx.SelectNodes('//trx:TestDefinitions/trx:UnitTest', $ns))
+    if ($definitionNodes.Count -eq 0) {
+        $definitionNodes = @($trx.SelectNodes('//TestDefinitions/UnitTest'))
+    }
+
+    $definedTestIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($defNode in $definitionNodes) {
+        $defId = [string]$defNode.GetAttribute('id')
+        if (-not [string]::IsNullOrWhiteSpace($defId)) {
+            [void]$definedTestIds.Add($defId)
+        }
+    }
+
+    $seenExecutionIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $seenTestIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $passedNames = New-Object 'System.Collections.Generic.List[string]'
     $rowPassed = 0
     $rowNotExecuted = 0
@@ -396,15 +411,33 @@ function Assert-TrxEvidence {
     $allowNotExecuted = (-not $SeparatedRolesMode) -and ($ProjectName -eq 'Finvia.IntegrationTests')
 
     foreach ($node in $resultNodes) {
+        $executionId = [string]$node.GetAttribute('executionId')
+        $testId = [string]$node.GetAttribute('testId')
         $testName = [string]$node.GetAttribute('testName')
         $rowOutcome = [string]$node.GetAttribute('outcome')
+
+        if ([string]::IsNullOrWhiteSpace($executionId)) {
+            throw "TRX for $ProjectName contains a result row with an empty executionId."
+        }
+
+        if ([string]::IsNullOrWhiteSpace($testId)) {
+            throw "TRX for $ProjectName contains a result row with an empty testId."
+        }
 
         if ([string]::IsNullOrWhiteSpace($testName)) {
             throw "TRX for $ProjectName contains a result row with an empty testName."
         }
 
-        if (-not $seenNames.Add($testName)) {
-            throw "TRX for $ProjectName contains duplicate result row for '$testName'."
+        if (-not $seenExecutionIds.Add($executionId)) {
+            throw "TRX for $ProjectName contains duplicate executionId '$executionId' ('$testName')."
+        }
+
+        if (-not $seenTestIds.Add($testId)) {
+            throw "TRX for $ProjectName contains duplicate testId '$testId' ('$testName')."
+        }
+
+        if ($definedTestIds.Count -gt 0 -and -not $definedTestIds.Contains($testId)) {
+            throw "TRX for $ProjectName contains result row '$testName' whose testId '$testId' is absent from TestDefinitions."
         }
 
         if ($rowOutcome -eq 'Passed') {
@@ -427,12 +460,17 @@ function Assert-TrxEvidence {
     }
 
     # Exact expected inventory per assembly and execution mode.
-    $expectedTotal = switch ($ProjectName) {
-        'Finvia.UnitTests' { 49 }
-        'Finvia.ArchitectureTests' { 30 }
-        'Finvia.AcceptanceTests' { 14 }
-        'Finvia.IntegrationTests' { if ($FullSuiteMode) { 110 } else { 35 } }
-        default { throw "Unexpected test project '$ProjectName'." }
+    $expectedTotal = if ($ExpectedTotalOverride -gt 0) {
+        $ExpectedTotalOverride
+    }
+    else {
+        switch ($ProjectName) {
+            'Finvia.UnitTests' { 49 }
+            'Finvia.ArchitectureTests' { 30 }
+            'Finvia.AcceptanceTests' { 14 }
+            'Finvia.IntegrationTests' { if ($FullSuiteMode) { 112 } else { 35 } }
+            default { throw "Unexpected test project '$ProjectName'." }
+        }
     }
 
     if ($total -ne $expectedTotal) {
@@ -441,10 +479,10 @@ function Assert-TrxEvidence {
 
     if ($ProjectName -eq 'Finvia.IntegrationTests') {
         $expectedPassed = if ($SeparatedRolesMode) {
-            if ($FullSuiteMode) { 110 } else { 35 }
+            $expectedTotal
         }
         else {
-            if ($FullSuiteMode) { 97 } else { 22 }
+            if ($FullSuiteMode) { $expectedTotal - 13 } else { 22 }
         }
 
         if ($SeparatedRolesMode -and $notExecuted -ne 0) {

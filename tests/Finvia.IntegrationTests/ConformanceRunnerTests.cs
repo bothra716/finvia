@@ -115,16 +115,81 @@ public sealed class ConformanceRunnerTests
             Assert.Contains("10 result row(s), expected 35", mismatchOut, StringComparison.Ordinal);
 
             var duplicateTrx = Path.Combine(tempDir, "duplicate.trx");
-            WriteTrx(duplicateTrx, outcome: "Completed", total: 35, executed: 35, passed: 35, failed: 0, aborted: 0, notExecuted: 0, duplicateFirstRow: true);
+            WriteTrx(duplicateTrx, outcome: "Completed", total: 35, executed: 35, passed: 35, failed: 0, aborted: 0, notExecuted: 0, duplicateFirstTestId: true);
             var (duplicateExit, duplicateOut) = RunAssertTrxEvidence(duplicateTrx, separatedRoles: true);
             Assert.NotEqual(0, duplicateExit);
-            Assert.Contains("duplicate result row", duplicateOut, StringComparison.Ordinal);
+            Assert.Contains("duplicate testId", duplicateOut, StringComparison.Ordinal);
 
             var disallowedTrx = Path.Combine(tempDir, "disallowed-outcome.trx");
             WriteTrx(disallowedTrx, outcome: "Completed", total: 35, executed: 35, passed: 35, failed: 0, aborted: 0, notExecuted: 0, overrideLastOutcome: "Inconclusive");
             var (disallowedExit, disallowedOut) = RunAssertTrxEvidence(disallowedTrx, separatedRoles: true);
             Assert.NotEqual(0, disallowedExit);
             Assert.Contains("disallowed outcome 'Inconclusive'", disallowedOut, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Assert_TrxEvidence_accepts_distinct_parameterized_tests_with_identical_truncated_display_names()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"finvia-runner-theory-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var theoryTrx = Path.Combine(tempDir, "theory-truncated.trx");
+            WriteTrx(
+                theoryTrx,
+                outcome: "Completed",
+                total: 35,
+                executed: 35,
+                passed: 35,
+                failed: 0,
+                aborted: 0,
+                notExecuted: 0,
+                duplicateTruncatedTheoryDisplayNames: true);
+
+            var (exit, output) = RunAssertTrxEvidence(theoryTrx, separatedRoles: true);
+            Assert.True(exit == 0, $"Expected exit 0 for distinct parameterized testIds sharing truncated display name, got {exit}: {output}");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Assert_TrxEvidence_rejects_duplicate_executionId_and_undefined_testId()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"finvia-runner-execid-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var dupExecTrx = Path.Combine(tempDir, "dup-exec.trx");
+            WriteTrx(dupExecTrx, outcome: "Completed", total: 35, executed: 35, passed: 35, failed: 0, aborted: 0, notExecuted: 0, duplicateFirstExecutionId: true);
+            var (dupExecExit, dupExecOut) = RunAssertTrxEvidence(dupExecTrx, separatedRoles: true);
+            Assert.NotEqual(0, dupExecExit);
+            Assert.Contains("duplicate executionId", dupExecOut, StringComparison.Ordinal);
+
+            var undefTestTrx = Path.Combine(tempDir, "undef-test.trx");
+            WriteTrx(undefTestTrx, outcome: "Completed", total: 35, executed: 35, passed: 35, failed: 0, aborted: 0, notExecuted: 0, omitLastTestDefinition: true);
+            var (undefExit, undefOut) = RunAssertTrxEvidence(undefTestTrx, separatedRoles: true);
+            Assert.NotEqual(0, undefExit);
+            Assert.Contains("absent from TestDefinitions", undefOut, StringComparison.Ordinal);
         }
         finally
         {
@@ -223,11 +288,11 @@ public sealed class ConformanceRunnerTests
         using var process = Process.Start(startInfo);
         Assert.NotNull(process);
 
-        var stdout = process!.StandardOutput.ReadToEnd();
-        var stderr = process.StandardError.ReadToEnd();
+        var stdoutTask = process!.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
         process.WaitForExit();
 
-        return (process.ExitCode, stdout + Environment.NewLine + stderr);
+        return (process.ExitCode, stdoutTask.GetAwaiter().GetResult() + Environment.NewLine + stderrTask.GetAwaiter().GetResult());
     }
 
     private static void WriteTrx(
@@ -241,7 +306,10 @@ public sealed class ConformanceRunnerTests
         int notExecuted,
         bool includeRequiredIdentities = true,
         int? rowCountOverride = null,
-        bool duplicateFirstRow = false,
+        bool duplicateFirstTestId = false,
+        bool duplicateFirstExecutionId = false,
+        bool duplicateTruncatedTheoryDisplayNames = false,
+        bool omitLastTestDefinition = false,
         string? overrideLastOutcome = null)
     {
         var requiredNames = includeRequiredIdentities
@@ -262,6 +330,9 @@ public sealed class ConformanceRunnerTests
 
         var targetRows = rowCountOverride ?? total;
         var rows = new List<string>(targetRows);
+        var definitions = new List<string>(targetRows);
+        var firstTestId = Guid.NewGuid();
+        var firstExecutionId = Guid.NewGuid();
 
         for (var i = 0; i < targetRows; i++)
         {
@@ -269,10 +340,13 @@ public sealed class ConformanceRunnerTests
                 ? $"Finvia.IntegrationTests.{requiredNames[i]}"
                 : $"Finvia.IntegrationTests.SyntheticTest_{i}";
 
-            if (duplicateFirstRow && i == 1 && rows.Count > 0)
+            if (duplicateTruncatedTheoryDisplayNames && i is 10 or 11)
             {
-                testName = $"Finvia.IntegrationTests.{requiredNames[0]}";
+                testName = "Finvia.IntegrationTests.VerificationScriptTests.ValidateDisposableTarget_rejects_protected_or_unauthorized_targets(connectionString: \"Host=127.0.0.1;Port=5432;Database=finvia_disposabl\"···)";
             }
+
+            var testId = i == 0 ? firstTestId : (duplicateFirstTestId && i == 1 ? firstTestId : Guid.NewGuid());
+            var executionId = i == 0 ? firstExecutionId : (duplicateFirstExecutionId && i == 1 ? firstExecutionId : Guid.NewGuid());
 
             var rowOutcome = i < passed ? "Passed" : "NotExecuted";
             if (overrideLastOutcome is not null && i == targetRows - 1)
@@ -280,10 +354,17 @@ public sealed class ConformanceRunnerTests
                 rowOutcome = overrideLastOutcome;
             }
 
-            rows.Add($"    <UnitTestResult executionId=\"{Guid.NewGuid()}\" testId=\"{Guid.NewGuid()}\" testName=\"{testName}\" outcome=\"{rowOutcome}\" />");
+            var escapedName = System.Security.SecurityElement.Escape(testName);
+            rows.Add($"    <UnitTestResult executionId=\"{executionId}\" testId=\"{testId}\" testName=\"{escapedName}\" outcome=\"{rowOutcome}\" />");
+
+            if (!(omitLastTestDefinition && i == targetRows - 1))
+            {
+                definitions.Add($"    <UnitTest name=\"{escapedName}\" storage=\"Finvia.IntegrationTests.dll\" id=\"{testId}\" />");
+            }
         }
 
         var resultsXml = string.Join(Environment.NewLine, rows);
+        var definitionsXml = string.Join(Environment.NewLine, definitions);
 
         var xml = $"""
             <?xml version="1.0" encoding="utf-8"?>
@@ -291,6 +372,9 @@ public sealed class ConformanceRunnerTests
               <ResultSummary outcome="{outcome}">
                 <Counters total="{total}" executed="{executed}" passed="{passed}" failed="{failed}" error="0" timeout="0" aborted="{aborted}" inconclusive="0" passedButRunAborted="0" notRunnable="0" notExecuted="{notExecuted}" disconnected="0" warning="0" completed="0" inProgress="0" pending="0" />
               </ResultSummary>
+              <TestDefinitions>
+            {definitionsXml}
+              </TestDefinitions>
               <Results>
             {resultsXml}
               </Results>
