@@ -248,6 +248,40 @@ BEGIN
         RAISE EXCEPTION USING MESSAGE = format('assertion failed: revert incomplete: %s', offender);
     END IF;
 
+    -- Verify associated TOAST tables and TOAST indexes also moved back to finvia_test.
+    SELECT string_agg(format('%s.%s owned by %s', tn.nspname, tc.relname, pg_get_userbyid(tc.relowner)), ', ')
+    INTO offender
+    FROM pg_class p
+    JOIN pg_namespace pn ON pn.oid = p.relnamespace
+    JOIN pg_class tc ON tc.oid = p.reltoastrelid
+    JOIN pg_namespace tn ON tn.oid = tc.relnamespace
+    WHERE pn.nspname = 'public'
+      AND p.relkind = 'r'
+      AND p.relname = ANY (approved)
+      AND p.reltoastrelid <> 0
+      AND pg_get_userbyid(tc.relowner) <> 'finvia_test';
+
+    IF offender IS NOT NULL THEN
+        RAISE EXCEPTION USING MESSAGE = format('assertion failed: TOAST table ownership after revert (%s)', offender);
+    END IF;
+
+    SELECT string_agg(format('%s.%s owned by %s', in_ns.nspname, ic.relname, pg_get_userbyid(ic.relowner)), ', ')
+    INTO offender
+    FROM pg_class p
+    JOIN pg_namespace pn ON pn.oid = p.relnamespace
+    JOIN pg_index ix ON ix.indrelid = p.reltoastrelid
+    JOIN pg_class ic ON ic.oid = ix.indexrelid
+    JOIN pg_namespace in_ns ON in_ns.oid = ic.relnamespace
+    WHERE pn.nspname = 'public'
+      AND p.relkind = 'r'
+      AND p.relname = ANY (approved)
+      AND p.reltoastrelid <> 0
+      AND pg_get_userbyid(ic.relowner) <> 'finvia_test';
+
+    IF offender IS NOT NULL THEN
+        RAISE EXCEPTION USING MESSAGE = format('assertion failed: TOAST index ownership after revert (%s)', offender);
+    END IF;
+
     IF (SELECT pg_get_userbyid(p.proowner)
         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
         WHERE n.nspname = 'public' AND p.oid::regprocedure::text = 'plt_audit_event_append_only()')

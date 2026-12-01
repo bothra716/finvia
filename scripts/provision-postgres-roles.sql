@@ -98,12 +98,37 @@ BEGIN
             missing);
     END IF;
 
-    -- Nothing owned by finvia_test may live outside schema public: this script will not look there.
+    -- Nothing owned by finvia_test may live outside schema public, except PostgreSQL-managed internal
+    -- TOAST tables (relkind = 't') and their TOAST indexes (relkind = 'i') in pg_toast that belong to
+    -- an approved public table.
     SELECT string_agg(format('%s.%s', n.nspname, c.relname), ', ' ORDER BY c.relname) INTO stray
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE pg_get_userbyid(c.relowner) = 'finvia_test'
-      AND n.nspname <> 'public';
+      AND n.nspname <> 'public'
+      AND NOT (
+          n.nspname = 'pg_toast'
+          AND (
+              (c.relkind = 't' AND EXISTS (
+                  SELECT 1
+                  FROM pg_class p
+                  JOIN pg_namespace pn ON pn.oid = p.relnamespace
+                  WHERE pn.nspname = 'public'
+                    AND p.relkind = 'r'
+                    AND p.relname = ANY (approved)
+                    AND p.reltoastrelid = c.oid))
+              OR
+              (c.relkind = 'i' AND EXISTS (
+                  SELECT 1
+                  FROM pg_index ix
+                  JOIN pg_class p ON p.reltoastrelid = ix.indrelid
+                  JOIN pg_namespace pn ON pn.oid = p.relnamespace
+                  WHERE ix.indexrelid = c.oid
+                    AND pn.nspname = 'public'
+                    AND p.relkind = 'r'
+                    AND p.relname = ANY (approved)))
+          )
+      );
 
     IF stray IS NOT NULL THEN
         RAISE EXCEPTION USING MESSAGE = format(
@@ -346,6 +371,41 @@ BEGIN
 
     IF offender IS NOT NULL THEN
         RAISE EXCEPTION USING MESSAGE = format('assertion failed: unexpected table ownership (%s)', offender);
+    END IF;
+
+    -- PostgreSQL moves TOAST tables and their indexes automatically on ALTER TABLE ... OWNER TO;
+    -- verify that none of the approved tables' TOAST relations were left behind.
+    SELECT string_agg(format('%s.%s owned by %s', tn.nspname, tc.relname, pg_get_userbyid(tc.relowner)), ', ')
+    INTO offender
+    FROM pg_class p
+    JOIN pg_namespace pn ON pn.oid = p.relnamespace
+    JOIN pg_class tc ON tc.oid = p.reltoastrelid
+    JOIN pg_namespace tn ON tn.oid = tc.relnamespace
+    WHERE pn.nspname = 'public'
+      AND p.relkind = 'r'
+      AND p.relname = ANY (approved)
+      AND p.reltoastrelid <> 0
+      AND pg_get_userbyid(tc.relowner) <> 'finvia_owner';
+
+    IF offender IS NOT NULL THEN
+        RAISE EXCEPTION USING MESSAGE = format('assertion failed: TOAST table ownership (%s)', offender);
+    END IF;
+
+    SELECT string_agg(format('%s.%s owned by %s', in_ns.nspname, ic.relname, pg_get_userbyid(ic.relowner)), ', ')
+    INTO offender
+    FROM pg_class p
+    JOIN pg_namespace pn ON pn.oid = p.relnamespace
+    JOIN pg_index ix ON ix.indrelid = p.reltoastrelid
+    JOIN pg_class ic ON ic.oid = ix.indexrelid
+    JOIN pg_namespace in_ns ON in_ns.oid = ic.relnamespace
+    WHERE pn.nspname = 'public'
+      AND p.relkind = 'r'
+      AND p.relname = ANY (approved)
+      AND p.reltoastrelid <> 0
+      AND pg_get_userbyid(ic.relowner) <> 'finvia_owner';
+
+    IF offender IS NOT NULL THEN
+        RAISE EXCEPTION USING MESSAGE = format('assertion failed: TOAST index ownership (%s)', offender);
     END IF;
 
     IF (SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public') <> 'finvia_owner' THEN

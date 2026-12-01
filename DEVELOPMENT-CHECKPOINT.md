@@ -37,10 +37,10 @@ the PostgreSQL tests report as skipped rather than passing):
 | `dotnet format --verify-no-changes` | clean |
 | `dotnet restore --locked-mode` (CI=true) | succeeded |
 | `dotnet build -c Release` | succeeded, **0 warnings, 0 errors** |
-| `dotnet test -c Release` | **119 passed, 0 failed, 29 skipped** |
+| `dotnet test -c Release` | **122 passed, 0 failed, 29 skipped** |
 | · Finvia.UnitTests | 41 passed |
 | · Finvia.ArchitectureTests | 30 passed (includes the licence gate) |
-| · Finvia.IntegrationTests | 39 passed, **29 skipped** (20 PostgreSQL, 9 role separation) |
+| · Finvia.IntegrationTests | 42 passed, **29 skipped** (20 PostgreSQL, 9 role separation) |
 | · Finvia.AcceptanceTests | 9 passed |
 | Migration drift, SQLite and PostgreSQL | no pending changes |
 | SQLite `database update` on a scratch file | `InitialCreate`, `AddAuditCheckpoint`, `AddStatutoryParameterRangeChecks` applied |
@@ -154,10 +154,11 @@ grant that stops being sufficient, fails the build rather than a customer's firs
 
 Checked against `src/Finvia.Persistence.Postgres/Migrations` rather than against memory: 15 application
 tables plus `__EFMigrationsHistory`, one trigger function `plt_audit_event_append_only`, and no
-`SECURITY DEFINER` function. The script's approved list matches exactly. Identity sequences are covered by
-the sequence grant and follow the table's owner on `ALTER TABLE … OWNER TO`. Every table is `FORCE ROW
-LEVEL SECURITY` with one policy, so the owner is not exempt either — which is why the tamper tests run on
-the owner connection and behave the same as before.
+`SECURITY DEFINER` function. The script's approved list matches exactly. No mapped column uses an
+identity sequence, so schema `public` holds no sequences and the runtime needs no sequence grant;
+Section 1 refuses the run if a sequence appears. Every table is `FORCE ROW LEVEL SECURITY` with one
+policy, so the owner is not exempt either — which is why the tamper tests run on the owner connection
+and behave the same as before.
 
 ### Before provisioning: the restore point
 
@@ -183,9 +184,11 @@ Verify the dump before trusting it, into a **new** database rather than over the
 & "...\dropdb.exe" -h 127.0.0.1 -U postgres finvia_restore_check
 ```
 
-If a restore is ever needed into `finvia_test` itself, restore as an administrator and then re-run
-`scripts/provision-postgres-roles.sql`, because `--no-acl` means the dump carries no runtime grants. The
-script refuses while the two roles exist, so run `scripts/revert-postgres-roles.sql` first.
+If a restore is ever needed into `finvia_test` itself, restore as an administrator (using
+`--role=finvia_test` if restoring into a freshly recreated database so `finvia_test` owns the restored
+objects) and then re-run `scripts/provision-postgres-roles.sql`, because `--no-acl` means the dump
+carries no runtime grants. The script refuses while the two roles exist, so run
+`scripts/revert-postgres-roles.sql` first if those roles are present.
 
 ### If a new role cannot authenticate
 
@@ -229,7 +232,7 @@ script. It has not been executed either.
 cd ~/OneDrive/Desktop/finvia
 git log --oneline -3
 dotnet build Finvia.slnx -c Release
-dotnet test Finvia.slnx -c Release      # expect 119 passed, 0 failed, 20 skipped
+dotnet test Finvia.slnx -c Release      # expect 122 passed, 0 failed, 29 skipped
 bash scripts/check-secrets.sh --all
 ```
 
