@@ -150,6 +150,99 @@ function Assert-DatabaseIdentity {
     }
 }
 
+function Assert-SeparatedPosturePreflight {
+    param(
+        [Parameter(Mandatory)][System.Security.SecureString]$AppPassword
+    )
+
+    $env:PGPASSWORD = ConvertFrom-SecureStringToPlain -Secret $AppPassword
+
+    $sql = @"
+DO `$preflight`$
+DECLARE
+    amendable constant text[] := ARRAY[
+        'plt_company', 'plt_company_period', 'plt_statutory_parameter', 'plt_statutory_domain_record',
+        'sec_role', 'sec_role_permission', 'sec_user', 'sec_user_role', 'sec_session',
+        'plt_sequence', 'plt_command_idempotency', 'plt_outbox', 'plt_audit_chain'
+    ];
+    append_only constant text[] := ARRAY['plt_audit_event', 'plt_audit_checkpoint'];
+    tenant constant text[] := ARRAY[
+        'plt_company', 'plt_company_period', 'plt_audit_event', 'plt_audit_chain',
+        'plt_audit_checkpoint', 'plt_outbox', 'plt_command_idempotency', 'plt_sequence',
+        'plt_statutory_parameter', 'plt_statutory_domain_record',
+        'sec_role', 'sec_role_permission', 'sec_user_role', 'sec_session'
+    ];
+    tbl text;
+    offender text;
+    missing text;
+    policy_count int;
+BEGIN
+    SELECT string_agg(t, ', ' ORDER BY t) INTO missing
+    FROM unnest(amendable || append_only || ARRAY['__EFMigrationsHistory']) AS t
+    WHERE NOT EXISTS (
+        SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = t);
+    IF missing IS NOT NULL THEN
+        RAISE EXCEPTION 'Preflight failed: missing table(s) in public: %', missing;
+    END IF;
+
+    SELECT string_agg(format('%s (%s)', c.relname, pg_get_userbyid(c.relowner)), ', ' ORDER BY c.relname) INTO offender
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relkind = 'r'
+      AND c.relname = ANY (amendable || append_only || ARRAY['__EFMigrationsHistory'])
+      AND pg_get_userbyid(c.relowner) <> 'finvia_owner';
+    IF offender IS NOT NULL THEN
+        RAISE EXCEPTION 'Preflight failed: invalid table ownership (expected finvia_owner): %', offender;
+    END IF;
+
+    SELECT string_agg(c.relname, ', ' ORDER BY c.relname) INTO offender
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = ANY (tenant)
+      AND (NOT c.relrowsecurity OR NOT c.relforcerowsecurity);
+    IF offender IS NOT NULL THEN
+        RAISE EXCEPTION 'Preflight failed: missing ENABLE/FORCE ROW LEVEL SECURITY on: %', offender;
+    END IF;
+
+    SELECT count(*) INTO policy_count FROM pg_policies WHERE schemaname = 'public';
+    IF policy_count <> array_length(tenant, 1) THEN
+        RAISE EXCEPTION 'Preflight failed: expected % RLS policies, found %', array_length(tenant, 1), policy_count;
+    END IF;
+
+    FOREACH tbl IN ARRAY amendable LOOP
+        IF NOT has_table_privilege('finvia_app', format('public.%I', tbl), 'SELECT')
+           OR NOT has_table_privilege('finvia_app', format('public.%I', tbl), 'INSERT')
+           OR NOT has_table_privilege('finvia_app', format('public.%I', tbl), 'UPDATE')
+           OR has_table_privilege('finvia_app', format('public.%I', tbl), 'DELETE') THEN
+            RAISE EXCEPTION 'Preflight failed: missing or invalid finvia_app grants on %', tbl;
+        END IF;
+    END LOOP;
+
+    FOREACH tbl IN ARRAY append_only LOOP
+        IF NOT has_table_privilege('finvia_app', format('public.%I', tbl), 'SELECT')
+           OR NOT has_table_privilege('finvia_app', format('public.%I', tbl), 'INSERT')
+           OR has_table_privilege('finvia_app', format('public.%I', tbl), 'UPDATE')
+           OR has_table_privilege('finvia_app', format('public.%I', tbl), 'DELETE') THEN
+            RAISE EXCEPTION 'Preflight failed: missing or invalid finvia_app grants on append-only table %', tbl;
+        END IF;
+    END LOOP;
+
+    IF has_table_privilege('finvia_app', 'public."__EFMigrationsHistory"', 'SELECT')
+       OR has_table_privilege('finvia_app', 'public."__EFMigrationsHistory"', 'INSERT') THEN
+        RAISE EXCEPTION 'Preflight failed: finvia_app must have no access to __EFMigrationsHistory';
+    END IF;
+END
+`$preflight`$;
+"@
+
+    & $PsqlPath -X -q -t -A -w -h 127.0.0.1 -p 5432 -U finvia_app -d finvia_test `
+        -v ON_ERROR_STOP=1 -c $sql 2> $stderrFile
+
+    if ($LASTEXITCODE -ne 0) {
+        $diagnostic = if (Test-Path -LiteralPath $stderrFile) { Get-Content -LiteralPath $stderrFile -Raw } else { '' }
+        throw ("Separated-role preflight failed (exit {0}): {1}" -f $LASTEXITCODE, $diagnostic)
+    }
+}
+
 function Invoke-DotnetTest {
     param(
         [Parameter(Mandatory)][string[]]$Arguments,
@@ -262,6 +355,48 @@ function Assert-TrxEvidence {
         if ($passed -lt $expectedMinPassed) {
             throw "TRX for $ProjectName recorded $passed passed test(s); expected at least $expectedMinPassed."
         }
+
+        $passedNames = @()
+        if ($null -ne $trx.TestRun.Results -and $null -ne $trx.TestRun.Results.UnitTestResult) {
+            $passedNames = @($trx.TestRun.Results.UnitTestResult |
+                Where-Object { $_.outcome -eq 'Passed' } |
+                ForEach-Object { [string]$_.testName })
+        }
+
+        $requiredIdentities = @(
+            'The_ping_pipeline_behaves_identically_on_postgresql',
+            'Every_tenant_table_enables_and_forces_row_level_security',
+            'Every_migration_is_applied_and_none_is_pending',
+            'Postgres_InitialCreate_rollback_script_drops_append_only_trigger_function'
+        )
+
+        if ($SeparatedRolesMode) {
+            $requiredIdentities += @(
+                'The_runtime_role_holds_exactly_the_approved_grants',
+                'The_runtime_role_owns_nothing_in_schema_public',
+                'InitialCreate_rollback_drops_append_only_function_and_reapplication_succeeds',
+                'Api_starts_under_runtime_role_without_migration_privileges_and_serves_ready',
+                'Session_login_refresh_ping_and_logout_work_under_rls_and_isolate_pooled_connections',
+                'Concurrent_refresh_and_replay_over_http_revoke_token_family_on_postgresql'
+            )
+        }
+
+        if ($FullSuiteMode) {
+            $requiredIdentities += @(
+                'Idempotency_replay_rejects_different_actor_and_different_command_type',
+                'Concurrent_conflicting_replay_allows_at_most_one_execution_and_refuses_conflict',
+                'Verify_detects_tampered_audit_payload_even_when_stored_hashes_are_untouched',
+                'Verify_accepts_sequence_zero_checkpoint_on_empty_chain',
+                'The_database_refuses_an_amount_outside_the_portable_domain'
+            )
+        }
+
+        foreach ($required in $requiredIdentities) {
+            $matched = @($passedNames | Where-Object { $_ -like "*$required*" })
+            if ($matched.Count -eq 0) {
+                throw "TRX for $ProjectName is missing required passed test identity '$required'."
+            }
+        }
     }
     elseif ($notExecuted -ne 0 -or $passed -ne $total) {
         throw "TRX for $ProjectName recorded passed=$passed, notExecuted=$notExecuted out of total=$total."
@@ -287,6 +422,7 @@ try {
 
         Assert-DatabaseIdentity -User 'finvia_owner' -Password $ownerSecret -ExpectedRole 'finvia_owner'
         Assert-DatabaseIdentity -User 'finvia_app' -Password $appSecret -ExpectedRole 'finvia_app'
+        Assert-SeparatedPosturePreflight -AppPassword $appSecret
 
         # Process-scoped only: the tests see both, and neither survives this script.
         $env:FINVIA_POSTGRES_OWNER = $ownerConnectionString

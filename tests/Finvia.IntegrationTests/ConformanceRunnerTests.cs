@@ -60,6 +60,21 @@ public sealed class ConformanceRunnerTests
             WriteTrx(validTrx, outcome: "Completed", total: 35, executed: 35, passed: 35, failed: 0, aborted: 0, notExecuted: 0);
             var (validExit, validOut) = RunAssertTrxEvidence(validTrx, separatedRoles: true);
             Assert.True(validExit == 0, $"Expected exit code 0 for valid TRX, got {validExit}: {validOut}");
+
+            var missingIdentityTrx = Path.Combine(tempDir, "missing-identity.trx");
+            WriteTrx(
+                missingIdentityTrx,
+                outcome: "Completed",
+                total: 35,
+                executed: 35,
+                passed: 35,
+                failed: 0,
+                aborted: 0,
+                notExecuted: 0,
+                includeRequiredIdentities: false);
+            var (missingIdExit, missingIdOut) = RunAssertTrxEvidence(missingIdentityTrx, separatedRoles: true);
+            Assert.NotEqual(0, missingIdExit);
+            Assert.Contains("missing required passed test identity", missingIdOut, StringComparison.Ordinal);
         }
         finally
         {
@@ -109,14 +124,39 @@ public sealed class ConformanceRunnerTests
         int passed,
         int failed,
         int aborted,
-        int notExecuted)
+        int notExecuted,
+        bool includeRequiredIdentities = true)
     {
+        var requiredNames = includeRequiredIdentities
+            ? new[]
+            {
+                "The_ping_pipeline_behaves_identically_on_postgresql",
+                "Every_tenant_table_enables_and_forces_row_level_security",
+                "Every_migration_is_applied_and_none_is_pending",
+                "Postgres_InitialCreate_rollback_script_drops_append_only_trigger_function",
+                "The_runtime_role_holds_exactly_the_approved_grants",
+                "The_runtime_role_owns_nothing_in_schema_public",
+                "InitialCreate_rollback_drops_append_only_function_and_reapplication_succeeds",
+                "Api_starts_under_runtime_role_without_migration_privileges_and_serves_ready",
+                "Session_login_refresh_ping_and_logout_work_under_rls_and_isolate_pooled_connections",
+                "Concurrent_refresh_and_replay_over_http_revoke_token_family_on_postgresql",
+            }
+            : Array.Empty<string>();
+
+        var resultsXml = string.Join(
+            Environment.NewLine,
+            requiredNames.Select(name =>
+                $"    <UnitTestResult executionId=\"{Guid.NewGuid()}\" testId=\"{Guid.NewGuid()}\" testName=\"Finvia.IntegrationTests.{name}\" outcome=\"Passed\" />"));
+
         var xml = $"""
             <?xml version="1.0" encoding="utf-8"?>
             <TestRun id="{Guid.NewGuid()}" name="test" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
               <ResultSummary outcome="{outcome}">
                 <Counters total="{total}" executed="{executed}" passed="{passed}" failed="{failed}" error="0" timeout="0" aborted="{aborted}" inconclusive="0" passedButRunAborted="0" notRunnable="0" notExecuted="{notExecuted}" disconnected="0" warning="0" completed="0" inProgress="0" pending="0" />
               </ResultSummary>
+              <Results>
+            {resultsXml}
+              </Results>
             </TestRun>
             """;
 

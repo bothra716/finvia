@@ -11,6 +11,12 @@ if (args.Contains("--migrate", StringComparer.OrdinalIgnoreCase) ||
     return;
 }
 
+if (args.Contains("--verify-audit", StringComparer.OrdinalIgnoreCase))
+{
+    Environment.ExitCode = await AuditVerificationCommand.RunAsync(app.Services, args);
+    return;
+}
+
 await app.RunAsync();
 
 /// <summary>

@@ -463,10 +463,30 @@ public sealed class PostgresRoleSeparationTests
         Assert.Contains("DROP FUNCTION IF EXISTS plt_audit_event_append_only();", downScript, StringComparison.Ordinal);
         Assert.Contains("CREATE FUNCTION plt_audit_event_append_only()", upScript, StringComparison.Ordinal);
 
-        // When an isolated disposable database is configured, also execute the live rollback + reapplication.
+        // When an isolated disposable database is configured, verify its identity and run live rollback + reapplication.
         var disposableConnectionString = Environment.GetEnvironmentVariable("FINVIA_POSTGRES_DISPOSABLE");
         if (!string.IsNullOrWhiteSpace(disposableConnectionString))
         {
+            var disposableBuilder = new NpgsqlConnectionStringBuilder(disposableConnectionString);
+            var ownerBuilder = new NpgsqlConnectionStringBuilder(OwnerConnectionString);
+            var runtimeBuilder = new NpgsqlConnectionStringBuilder(RuntimeConnectionString);
+            var candidateDb = disposableBuilder.Database ?? string.Empty;
+
+            if (string.IsNullOrWhiteSpace(candidateDb)
+                || candidateDb.Equals("finvia_test", StringComparison.OrdinalIgnoreCase)
+                || candidateDb.Equals("finvia_restore_check", StringComparison.OrdinalIgnoreCase)
+                || candidateDb.Equals("postgres", StringComparison.OrdinalIgnoreCase)
+                || candidateDb.Equals("template0", StringComparison.OrdinalIgnoreCase)
+                || candidateDb.Equals("template1", StringComparison.OrdinalIgnoreCase)
+                || candidateDb.Equals(ownerBuilder.Database, StringComparison.OrdinalIgnoreCase)
+                || candidateDb.Equals(runtimeBuilder.Database, StringComparison.OrdinalIgnoreCase)
+                || !candidateDb.StartsWith("finvia_disposable", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing destructive migration test on database '{candidateDb}'. " +
+                    "FINVIA_POSTGRES_DISPOSABLE must target a dedicated disposable database named 'finvia_disposable*'.");
+            }
+
             var disposableOptions = Finvia.Persistence.Providers.FinviaDbContextOptions.Build(
                 Finvia.Persistence.PersistenceProvider.PostgreSql,
                 disposableConnectionString);
@@ -480,6 +500,15 @@ public sealed class PostgresRoleSeparationTests
                     new Finvia.Modules.Security.Infrastructure.SecurityModel(),
                 ],
                 Finvia.Persistence.PersistenceProvider.PostgreSql);
+
+            var liveDbName = Assert.Single(await ReadAsync(disposableDb, "SELECT current_database()"));
+            if (!liveDbName.StartsWith("finvia_disposable", StringComparison.OrdinalIgnoreCase)
+                || liveDbName.Equals("finvia_test", StringComparison.OrdinalIgnoreCase)
+                || liveDbName.Equals("finvia_restore_check", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing destructive migration test: server reported current_database() = '{liveDbName}'.");
+            }
 
             var disposableMigrator = disposableDb.GetService<IMigrator>();
             await disposableMigrator.MigrateAsync();

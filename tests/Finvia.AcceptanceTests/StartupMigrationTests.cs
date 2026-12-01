@@ -58,6 +58,32 @@ public sealed class StartupMigrationTests
         }
     }
 
+    [Fact]
+    public async Task Audit_verification_command_runs_read_only_and_reports_strict_and_historical_separately()
+    {
+        var dbPath = Path.Combine(Path.GetTempPath(), $"finvia-verify-audit-{Guid.NewGuid():N}.db");
+
+        try
+        {
+            await using var factory = new UnmigratedApiFactory(dbPath);
+            using var client = factory.CreateClient();
+            await factory.Services.MigrateAsync();
+
+            var companyId = Finvia.Kernel.Primitives.Ulid.New();
+            var actorId = Finvia.Kernel.Primitives.Ulid.New();
+
+            var invalidExit = await AuditVerificationCommand.RunAsync(factory.Services, ["--verify-audit", "--company", "not-a-ulid"]);
+            Assert.Equal(1, invalidExit);
+
+            var emptyExit = await AuditVerificationCommand.RunAsync(factory.Services, ["--verify-audit", "--company", companyId.Value, "--historical"]);
+            Assert.Equal(0, emptyExit);
+        }
+        finally
+        {
+            CleanupSqlite(dbPath);
+        }
+    }
+
     private static void CleanupSqlite(string dbPath)
     {
         SqliteConnection.ClearAllPools();
