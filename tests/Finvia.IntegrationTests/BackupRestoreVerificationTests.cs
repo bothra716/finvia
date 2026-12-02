@@ -1299,8 +1299,6 @@ public sealed class BackupRestoreVerificationTests
 
             byte[] expectedBinary = [0x50, 0x47, 0x44, 0x4D, 0x50, 0x00, 0x0A, 0x0D, 0xFF, 0x80, 0x7F, 0x4F, 0x4B];
             Assert.Equal(expectedBinary, File.ReadAllBytes(dumpFiles[0]));
-            var expectedEvidenceBytes = File.ReadAllBytes(evFiles[0]);
-            var expectedEvidenceSha = Convert.ToHexString(SHA256.HashData(expectedEvidenceBytes));
 
             // 15. Deterministic overall deadline expiry immediately after publication: directory & all 3 artifacts preserved,
             // exact published path reported, no success marker emitted, and failure reported.
@@ -1338,10 +1336,38 @@ public sealed class BackupRestoreVerificationTests
 
             var deadEvBytes = File.ReadAllBytes(deadEvFiles[0]);
             var deadEvSha = Convert.ToHexString(SHA256.HashData(deadEvBytes));
-            Assert.Equal(expectedEvidenceSha, deadEvSha);
-            Assert.Equal(expectedEvidenceBytes, deadEvBytes);
             using var deadEvDoc = JsonDocument.Parse(deadEvBytes);
             var deadEvRoot = deadEvDoc.RootElement;
+            var deadCapturedAt = deadEvRoot.GetProperty("capturedAtUtc").GetString();
+            Assert.False(string.IsNullOrWhiteSpace(deadCapturedAt));
+            Assert.True(DateTimeOffset.TryParseExact(deadCapturedAt, "o", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out _));
+
+            // Independently derive expected evidence JSON bytes and SHA-256 from the controlled synthetic fixture (valid5File)
+            // plus the run's capturedAtUtc timestamp, rather than hashing the published file twice.
+            var expectedEvOutPath = Path.Combine(tempDir, "expected-dead-evidence.json");
+            var expectedEvPs1 = Path.Combine(tempDir, "build-expected-ev.ps1");
+            File.WriteAllText(expectedEvPs1, string.Join(Environment.NewLine,
+                "$ErrorActionPreference = 'Stop'",
+                $"$payload = Get-Content -LiteralPath '{valid5File.Replace("'", "''", StringComparison.Ordinal)}' -Raw | ConvertFrom-Json",
+                "$ev = [ordered]@{",
+                "  format = 'finvia-postgres-evidence-v1'",
+                "  evidenceOrigin = 'BackupSnapshot'",
+                $"  capturedAtUtc = '{deadCapturedAt!.Replace("'", "''", StringComparison.Ordinal)}'",
+                "  connection = $payload.connection",
+                "  migrations = @($payload.migrations)",
+                "  tableDigests = @($payload.tableDigests)",
+                "  aggregateSha256 = $payload.aggregateSha256",
+                "  securityMetadata = $payload.securityMetadata",
+                "}",
+                "$json = $ev | ConvertTo-Json -Depth 12",
+                $"$bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($json)",
+                $"[System.IO.File]::WriteAllBytes('{expectedEvOutPath.Replace("'", "''", StringComparison.Ordinal)}', $bytes)"), Encoding.UTF8);
+            var (evBuildExit, evBuildOut) = RunScript(expectedEvPs1, Array.Empty<string>());
+            Assert.True(evBuildExit == 0, $"Failed to build independent expected evidence bytes: {evBuildOut}");
+            var expectedEvBytes = File.ReadAllBytes(expectedEvOutPath);
+            var expectedEvSha = Convert.ToHexString(SHA256.HashData(expectedEvBytes));
+            Assert.Equal(expectedEvSha, deadEvSha);
+            Assert.Equal(expectedEvBytes, deadEvBytes);
             Assert.Equal("finvia-postgres-evidence-v1", deadEvRoot.GetProperty("format").GetString());
             Assert.Equal("BackupSnapshot", deadEvRoot.GetProperty("evidenceOrigin").GetString());
             var deadEvConn = deadEvRoot.GetProperty("connection");
