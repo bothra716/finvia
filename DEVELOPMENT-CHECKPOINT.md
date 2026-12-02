@@ -62,18 +62,28 @@ runs only those two tests in a separate, narrowly filtered test host, verifies t
 first, and removes the owner and runtime connection strings for its whole lifetime.
 
 Current inventory: Phase A `242` (`49` unit, `30` architecture, `14` acceptance, `149` integration), Phase B
-`2`, `244` unique. Phase A skips `34` in the single-role posture (`13` role-separation plus `21` that need the
-live PostgreSQL runtime/owner connection) and `0` in the separated posture; Phase B skips nothing. TRX counts
+`2`, `244` unique. Phase A skips depend on the posture, not on the tests: with no PostgreSQL credentials at all
+it skips `34` (`13` tests that need the separated posture - `10` role-separation plus `3` API - and `21` that
+need a live runtime/owner connection), an executed single-role Phase A skips those `13` only, and a
+separated-role Phase A skips `0`. The two administrator-backed
+tests are excluded from every Phase A filter, so they are never counted as Phase A skips; Phase B skips nothing.
+TRX counts
 are normalised from the actual result rows because the xUnit adapter reports a skip by reducing
 `Counters.executed` and leaving `Counters.notExecuted` at `0`; raw counters are retained verbatim next to each
 unmodified TRX in `trx-evidence.json`. `TestDefinitions` are mandatory and every result row must resolve to a
 unique definition id and `Execution` mapping.
 
-Child processes never inherit credentials. `scripts/FinviaChildProcess.ps1` captures and removes every
-`FINVIA_POSTGRES*`, `PG*` and `ConnectionStrings__*` variable before the build starts, then gives each child an
-explicit environment: none for build/preflight, the runtime (and owner) string for Phase A, only
-`FINVIA_POSTGRES_ADMIN` for Phase B. `scripts/test-disposable-rollback.ps1` uses the same helper and validates
-its disposable connection string and authorization token in `New-DisposableChildEnvironment`.
+Child processes never inherit credentials. `scripts/FinviaChildProcess.ps1` matches sensitive names by
+case-insensitive prefix — `FINVIA_POSTGRES*`, `PG*`, `ConnectionStrings__*` — because Windows environment
+variable names are case-insensitive, so `finvia_postgres_admin`, `pgpassword` and `connectionstrings__default`
+name the same variables as their uppercase spellings. The same predicate drives capture, removal before the
+build starts, each child's explicit environment (none for build/preflight, the runtime and owner string for
+Phase A, only `FINVIA_POSTGRES_ADMIN` for Phase B) and restoration. `Restore-FinviaSensitiveEnvironment` first
+clears whatever sensitive variable is present, then restores the captured snapshot, so a value introduced after
+capture is removed and unrelated variables are untouched.
+`scripts/test-disposable-rollback.ps1` uses the same helper, never assigns `PGPASSWORD` in its own process (its
+psql children receive it in their explicit environments), and validates its disposable connection string and
+authorization token in `New-DisposableChildEnvironment`.
 
 Authoritative evidence requires a clean tracked tree and index, captures `HEAD` and the `HEAD` tree before
 execution, and verifies both plus tracked cleanliness again before publishing success; those checks are

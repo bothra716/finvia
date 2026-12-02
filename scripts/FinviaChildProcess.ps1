@@ -17,42 +17,37 @@
     current process, so a call path that forgot to pass a dictionary still cannot leak them.
 
     Restoring the caller's environment is the caller's job, in finally, after every child has exited.
+    Restore-FinviaSensitiveEnvironment removes whatever sensitive variable is present at that point before
+    putting the captured snapshot back, so a value introduced after capture is not left behind.
 #>
 
-# Exact names, plus patterns, that carry a credential or override a PostgreSQL connection. libpq reads
-# every PG* variable (PGPASSWORD, PGPASSFILE, PGSERVICE, PGHOST, PGPORT, PGUSER, PGDATABASE, PGOPTIONS,
-# PGSSLMODE, PGTARGETSESSIONATTRS, ...), and .NET configuration accepts connection strings from
-# ConnectionStrings__*. None of them may be inherited by an unintended child.
-$script:FinviaSensitiveEnvironmentNames = @(
+# Prefixes whose variables carry a credential or override a PostgreSQL connection. Windows environment
+# variable names are case-insensitive, and libpq and .NET configuration read them that way too, so a name
+# is sensitive when it *starts with* one of these prefixes in any casing. 'FINVIA_POSTGRES' covers the
+# runtime, owner, administrator, disposable and authorized names; 'PG' covers every libpq variable
+# (PGPASSWORD, PGPASSFILE, PGSERVICE, PGHOST, PGPORT, PGUSER, PGDATABASE, PGOPTIONS, PGSSLMODE,
+# PGTARGETSESSIONATTRS, ...); 'ConnectionStrings__' covers .NET connection strings.
+$script:FinviaSensitiveEnvironmentPrefixes = @(
     'FINVIA_POSTGRES'
-    'FINVIA_POSTGRES_OWNER'
-    'FINVIA_POSTGRES_ADMIN'
-    'FINVIA_POSTGRES_DISPOSABLE'
-    'FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED'
-    'PGPASSWORD'
-    'PGPASSFILE'
-)
-
-$script:FinviaSensitiveEnvironmentPatterns = @(
-    '^PG[A-Za-z0-9_]*$'
-    '^ConnectionStrings__'
+    'PG'
+    'ConnectionStrings__'
 )
 
 function Test-FinviaSensitiveEnvironmentName {
     <#
     .SYNOPSIS
         Reports whether a variable name carries a credential or a connection override.
+
+    .DESCRIPTION
+        Matching is a case-insensitive prefix test, because 'finvia_postgres_admin', 'pgpassword' and
+        'connectionstrings__default' name the same variables as their uppercase spellings on Windows.
     #>
     param(
         [Parameter(Mandatory)][AllowEmptyString()][string]$Name
     )
 
-    foreach ($exact in $script:FinviaSensitiveEnvironmentNames) {
-        if ($Name -ceq $exact) { return $true }
-    }
-
-    foreach ($pattern in $script:FinviaSensitiveEnvironmentPatterns) {
-        if ($Name -cmatch $pattern) { return $true }
+    foreach ($prefix in $script:FinviaSensitiveEnvironmentPrefixes) {
+        if ($Name.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
     }
 
     return $false
@@ -92,9 +87,14 @@ function Clear-FinviaInheritedCredentialEnvironment {
     )
 
     $cleared = New-Object System.Collections.Generic.List[string]
+    $present = New-Object System.Collections.Generic.List[string]
     foreach ($entry in [Environment]::GetEnvironmentVariables($Target).GetEnumerator()) {
         $name = [string]$entry.Key
         if (-not (Test-FinviaSensitiveEnvironmentName -Name $name)) { continue }
+        $present.Add($name)
+    }
+
+    foreach ($name in $present) {
         [Environment]::SetEnvironmentVariable($name, $null, $Target)
         $cleared.Add($name)
     }
@@ -110,11 +110,18 @@ function Restore-FinviaSensitiveEnvironment {
     .DESCRIPTION
         Call this only in finally, after every child process has exited: a restored credential must never
         be visible to a later child.
+
+        Every sensitive variable currently present is cleared first. Restoring only the captured keys would
+        leave behind a credential that was introduced after capture — by a failed operation, an interrupted
+        child or an operator — and the caller would be handed back an environment it never had. Unrelated
+        variables are not touched.
     #>
     param(
         [Parameter(Mandatory)]$Snapshot,
         [ValidateSet('Process', 'User', 'Machine')][string]$Target = 'Process'
     )
+
+    $null = Clear-FinviaInheritedCredentialEnvironment -Target $Target
 
     foreach ($name in @($Snapshot.Keys)) {
         [Environment]::SetEnvironmentVariable([string]$name, [string]$Snapshot[$name], $Target)

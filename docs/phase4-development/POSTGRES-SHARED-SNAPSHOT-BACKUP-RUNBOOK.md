@@ -310,17 +310,22 @@ separate invocations.
 
 | Phase | Unit | Architecture | Acceptance | Integration | Total | Skipped |
 |:--|--:|--:|--:|--:|--:|--:|
-| A, separated (`-FullSuite`) | 49 | 30 | 14 | 149 | 242 | 0 |
-| A, single role (`-FullSuite`) | 49 | 30 | 14 | 149 | 242 | 34 |
-| A, focused (`~Postgres`) | — | — | — | 60 | 60 | 34 |
+| A, separated (`-FullSuite -SeparatedRoles`) | 49 | 30 | 14 | 149 | 242 | 0 |
+| A, single role (`-FullSuite`) | 49 | 30 | 14 | 149 | 242 | 13 |
+| A, no PostgreSQL credentials at all | 49 | 30 | 14 | 149 | 242 | 34 |
+| A, focused (`~Postgres`), no credentials | — | — | — | 60 | 60 | 34 |
 | B | — | — | — | 2 | 2 | 0 |
 | Unique across A and B | 49 | 30 | 14 | 151 | 244 | — |
 
-The 34 Phase A skips in the single-role posture are the 13 role-separation tests, which need a boundary that
-does not exist in one role, plus the 21 tests that need the live PostgreSQL runtime/owner connection that
-posture is not given here. Phase B skips nothing by construction: its two tests require exactly the
-credentials the phase supplies, so a skip there fails the run. Zero failures and zero unexplained skips are
-required in both phases.
+The Phase A skip count is a property of the posture, not of the tests. With no PostgreSQL credentials at all,
+Phase A skips `34`: the `13` tests that need the separated posture (`10` in `PostgresRoleSeparationTests` plus
+the `3` `PostgresApiIntegrationTests` that run under the runtime role), which need an owner boundary that does
+not exist in one role, plus the `21` tests that need the live runtime/owner connection. An executed single-role
+Phase A, which supplies the runtime credential but not the owner, skips those `13`; a separated-role Phase A
+supplies both strings and skips none. The two administrator-backed tests are excluded by filter in every Phase A invocation, so they are
+never counted as Phase A skips and their omission is not a skip. Phase B skips nothing by construction: its two
+tests require exactly the credentials the phase supplies, so a skip there fails the run. Zero failures and zero
+unexplained skips are required in both phases.
 
 ### TRX counters and normalisation
 
@@ -348,16 +353,24 @@ the run root records the git revision, tree, phases run and per-assembly normali
 guarded disposable rollback workflow. Nothing relies on a credential being absent from the caller's
 evironment:
 
-- Every credential-bearing or connection-override variable (`FINVIA_POSTGRES*`, every `PG*` variable
-  including `PGPASSWORD`, `PGPASSFILE`, `PGHOST`, `PGSSLMODE`, and `ConnectionStrings__*`) is captured, then
-  removed from the runner's process environment before the build, which is the first child it starts.
+- Sensitive names are matched by **case-insensitive prefix**, because Windows environment-variable names are
+  case-insensitive: `FINVIA_POSTGRES*`, `PG*` (every libpq variable, including `PGPASSWORD`, `PGPASSFILE`,
+  `PGHOST`, `PGSSLMODE`, and any mixed-case spelling of them) and `ConnectionStrings__*`. Lowercase
+  `finvia_postgres_admin`, `pgpassword` and `connectionstrings__default` are the same variables as their
+  uppercase spellings and are treated identically.
+- The same predicate is used to capture, to remove the variables from the runner's process environment before
+  the build (the first child it starts), to build each child's environment dictionary, and to restore.
 - Each child is started with an explicit environment dictionary: the caller's environment minus those names,
   plus only the additions that one operation is authorised to see. A build or preflight receives none; Phase A
   receives its runtime/owner string; Phase B receives only `FINVIA_POSTGRES_ADMIN`.
 - `psql` receives `PGPASSWORD` in its own explicit environment for one query, so no other child can observe
-  it. No password is ever placed on a command line.
-- The caller's values are restored in `finally`, after every child has exited, so a restored credential can
-  never reach a later process.
+  it. No password is ever placed on a command line. The disposable workflow uses the same path: it never
+  assigns `PGPASSWORD` in its own process and gives it only to the psql children that need it.
+- Restoration first clears every sensitive variable present at that moment, then puts the captured snapshot
+  back. A credential introduced after capture — by a failed operation, an interrupted child or an operator —
+  is removed instead of being handed back as if it were the caller's, while unrelated variables are untouched.
+  Restoration runs in `finally`, after every child has exited, so a restored credential can never reach a later
+  process.
 
 `scripts/test-disposable-rollback.ps1` uses the same helper. Its test host receives only
 `FINVIA_POSTGRES_DISPOSABLE` and `FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED`, built and validated by
@@ -376,9 +389,10 @@ commit that produced it, and is not a cryptographic attestation of the process t
 
 ### Cleanup guarantees
 
-Every credential and connection variable the caller exported is restored in `finally`, and every disposable
-setting is removed from child environments entirely, so neither phase can reach the destructive disposable
-rollback branch; the separately guarded `scripts/test-disposable-rollback.ps1` workflow is unaffected.
+Every credential and connection variable the caller exported is restored in `finally`, after any sensitive
+variable introduced during the run has been cleared, and every disposable setting is removed from child
+environments entirely, so neither phase can reach the destructive disposable rollback branch; the separately
+guarded `scripts/test-disposable-rollback.ps1` workflow is unaffected.
 Passwords are read with `Read-Host -AsSecureString`, never placed on a command line, never printed, and freed
 with `ZeroFreeBSTR`.
 

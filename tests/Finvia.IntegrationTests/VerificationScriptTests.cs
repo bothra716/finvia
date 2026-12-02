@@ -214,6 +214,12 @@ public sealed class VerificationScriptTests
         {
             var disposableScript = FindScriptPath("test-disposable-rollback.ps1");
             var helperPath = Path.Combine(Path.GetDirectoryName(disposableScript)!, "FinviaChildProcess.ps1");
+
+            // The workflow never puts the password into its own environment: psql receives it in a child
+            // environment built by the sanitising helper.
+            var disposableSource = File.ReadAllText(disposableScript);
+            Assert.DoesNotContain("$env:PGPASSWORD", disposableSource, StringComparison.Ordinal);
+            Assert.Contains("PGPASSWORD = (ConvertFrom-SecureStringToPlain -Secret $Password)", disposableSource, StringComparison.Ordinal);
             var harnessPath = Path.Combine(tempDir, "disposable-env.ps1");
 
             var escapedScript = disposableScript.Replace("'", "''", StringComparison.Ordinal);

@@ -63,7 +63,6 @@ $previousSensitiveEnvironment = Get-FinviaSensitiveEnvironment -Target 'Process'
 $null = Clear-FinviaInheritedCredentialEnvironment -Target 'Process'
 
 $allocations = New-Object System.Collections.Generic.List[IntPtr]
-$stderrFile = Join-Path ([System.IO.Path]::GetTempPath()) ("finvia-disposable-psql-{0}.err" -f [Guid]::NewGuid().ToString('N'))
 $exitCode = 1
 
 function ConvertFrom-SecureStringToPlain {
@@ -88,6 +87,32 @@ function New-ConnectionString {
     $builder['Username'] = $User
     $builder['Password'] = ConvertFrom-SecureStringToPlain -Secret $Password
     return $builder.ConnectionString
+}
+
+function Invoke-DisposablePsql {
+    <#
+    .SYNOPSIS
+        Runs one psql statement set as a sanitised child process.
+
+    .DESCRIPTION
+        psql is the only process that needs the owner password, so it is the only process that receives it, in
+        an explicit environment that carries nothing else the caller exported. PGPASSWORD is never assigned in
+        this workflow's own process, so an interrupted run cannot leave it behind for a later child.
+    #>
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Sql,
+        [Parameter(Mandatory)][System.Security.SecureString]$Password
+    )
+
+    return Invoke-FinviaSanitizedChildProcess `
+        -FilePath $PsqlPath `
+        -Arguments (ConvertTo-FinviaArgumentString -Arguments @(
+            '-X', '-q', '-t', '-A', '-w', '-h', '127.0.0.1', '-p', '5432', '-U', 'finvia_owner',
+            '-d', $Database, '-v', 'ON_ERROR_STOP=1')) `
+        -ChildEnvironment (New-FinviaSanitizedChildEnvironment -Additions @{
+            PGPASSWORD = (ConvertFrom-SecureStringToPlain -Secret $Password) }) `
+        -StandardInput $Sql `
+        -WorkingDirectory $repoRoot
 }
 
 function New-DisposableChildEnvironment {
@@ -192,8 +217,6 @@ try {
         throw 'Password was empty.'
     }
 
-    $env:PGPASSWORD = ConvertFrom-SecureStringToPlain -Secret $ownerSecret
-
     if (-not [string]::IsNullOrWhiteSpace($ValidateOnlyEvidenceDir)) {
         $resolvedEvidence = (Resolve-Path -LiteralPath $ValidateOnlyEvidenceDir).Path
         $trxPath = Join-Path $resolvedEvidence 'DisposableRollback.trx'
@@ -250,10 +273,9 @@ END
 `$preflight`$;
 "@
 
-        $preflightSql | & $PsqlPath -X -q -t -A -w -h 127.0.0.1 -p 5432 -U finvia_owner -d $Database -v ON_ERROR_STOP=1 2> $stderrFile
-        if ($LASTEXITCODE -ne 0) {
-            $diag = if (Test-Path -LiteralPath $stderrFile) { Get-Content -LiteralPath $stderrFile -Raw } else { '' }
-            throw ("Disposable preflight failed (exit {0}): {1}" -f $LASTEXITCODE, $diag)
+        $preflightResult = Invoke-DisposablePsql -Sql $preflightSql -Password $ownerSecret
+        if ($preflightResult.ExitCode -ne 0) {
+            throw ("Disposable preflight failed (exit {0}): {1}" -f $preflightResult.ExitCode, $preflightResult.StandardError)
         }
 
         Write-Host 'Preflight passed: finvia_disposable_m1 is empty and owned by finvia_owner.' -ForegroundColor Green
@@ -361,11 +383,12 @@ SELECT "MigrationId" FROM public."__EFMigrationsHistory" ORDER BY "MigrationId";
 COMMIT;
 "@
 
-    $postOut = @($postVerifySql | & $PsqlPath -X -q -t -A -w -h 127.0.0.1 -p 5432 -U finvia_owner -d $Database -v ON_ERROR_STOP=1 2> $stderrFile)
-    if ($LASTEXITCODE -ne 0) {
-        $diag = if (Test-Path -LiteralPath $stderrFile) { Get-Content -LiteralPath $stderrFile -Raw } else { '' }
-        throw ("Post-reapplication verification failed (exit {0}): {1}" -f $LASTEXITCODE, $diag)
+    $postResult = Invoke-DisposablePsql -Sql $postVerifySql -Password $ownerSecret
+    if ($postResult.ExitCode -ne 0) {
+        throw ("Post-reapplication verification failed (exit {0}): {1}" -f $postResult.ExitCode, $postResult.StandardError)
     }
+
+    $postOut = @($postResult.StandardOutput -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
     Assert-DisposableEvidence -TrxPath $trxPath -ConsoleLogPath $consoleLog -AppliedMigrations $postOut
     if ([string]::IsNullOrWhiteSpace($ValidateOnlyEvidenceDir)) {
@@ -397,10 +420,6 @@ finally {
     # Restored only now, after every child process has exited, so a restored credential can never reach a
     # later child. Nothing after this starts a process.
     Restore-FinviaSensitiveEnvironment -Snapshot $previousSensitiveEnvironment -Target 'Process'
-
-    if (Test-Path -LiteralPath $stderrFile) {
-        Remove-Item -LiteralPath $stderrFile -Force -ErrorAction SilentlyContinue
-    }
 }
 
 exit $exitCode

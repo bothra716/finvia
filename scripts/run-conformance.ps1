@@ -860,10 +860,11 @@ function Assert-TrxEvidence {
         return $normalization
     }
 
-    # 13 integration tests skip in Phase A of the single-role posture: the role-separation tests, which
-    # need FINVIA_POSTGRES_OWNER for a boundary that does not exist in one role. The separated posture
-    # supplies them and must skip nothing. The native ACL test runs with runtime credentials, so it passes
-    # in both postures and its absence from the passed set fails this check.
+    # 13 integration tests skip in Phase A of the single-role posture: the 10 PostgresRoleSeparationTests
+    # plus the 3 PostgresApiIntegrationTests that run under the runtime role, all of which need
+    # FINVIA_POSTGRES_OWNER for a boundary that does not exist in one role. The separated posture supplies
+    # them and must skip nothing. The native ACL test runs with runtime credentials, so it passes in both
+    # postures and its absence from the passed set fails this check.
     $expectedSkips = if ($SeparatedRolesMode) { 0 } else { 13 }
     $expectedPassed = $expectedTotal - $expectedSkips
 
