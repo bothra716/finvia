@@ -333,6 +333,7 @@ try {
         "-ManifestPath `"$stagedManifestPath`" " +
         "-DatabaseIdentity `"$Database`" " +
         "-EvidenceOrigin BackupSnapshot " +
+        "-SnapshotId `"$snapshotId`" " +
         "-BackupCreatedAtUtc `"$backupCreatedAtUtc`" " +
         "-LogicalDataChecksum `"$($evidence.aggregateSha256)`" " +
         "-Migrations `"$migArg`" " +
@@ -381,6 +382,15 @@ try {
         $manVerProc.Dispose()
     }
 
+    # Verify exact three regular files inside staging (no unexpected files, subdirectories, or reparse points)
+    # and compute all required SHA-256 hashes BEFORE publication, bounded by overall deadline.
+    $null = Get-RemainingBudgetMs -Stopwatch $overallSw -OverallTimeoutMs $overallTimeoutMs -PhaseMaxSeconds 10
+    [Finvia.BackupNative.FsGuard]::AssertExactRegularFilesInDirectory($stagingDir, @("$baseName.dump", "$baseName.evidence.json", "$baseName.manifest.json"))
+
+    $backupSha256 = Get-FileSha256HexLocal -Path $stagedBackupPath
+    $evidenceSha256 = Get-FileSha256HexLocal -Path $stagedEvidencePath
+    $manifestFileSha256 = Get-FileSha256HexLocal -Path $stagedManifestPath
+
     # Check overall deadline before publication; verify destination does not exist, then rename staging directory atomically.
     $null = Get-RemainingBudgetMs -Stopwatch $overallSw -OverallTimeoutMs $overallTimeoutMs -PhaseMaxSeconds 10
     if (Test-Path -LiteralPath $publishedDir) {
@@ -390,15 +400,17 @@ try {
     [System.IO.Directory]::Move($stagingDir, $publishedDir)
     $published = $true
 
+    # Enforce overall deadline immediately after Directory.Move and before emitting success.
+    if (($overallTimeoutMs - [int]$overallSw.ElapsedMilliseconds) -le 0) {
+        throw "Overall deadline expired after publication of '$publishedDir'; directory preserved for owner inspection."
+    }
+
     $publishedBackupPath = Join-Path $publishedDir "$baseName.dump"
     $publishedEvidencePath = Join-Path $publishedDir "$baseName.evidence.json"
     $publishedManifestPath = Join-Path $publishedDir "$baseName.manifest.json"
 
-    $backupSha256 = Get-FileSha256HexLocal -Path $publishedBackupPath
-    $evidenceSha256 = Get-FileSha256HexLocal -Path $publishedEvidencePath
-
-    Write-Output ("POSTGRES_CONSISTENT_BACKUP_CREATED: db={0} snapshotId={1} publishedDir={2} backupPath={3} backupSha256={4} evidencePath={5} evidenceSha256={6} manifestPath={7} aggregateSha256={8}" -f `
-            $Database, $snapshotId, $publishedDir, $publishedBackupPath, $backupSha256, $publishedEvidencePath, $evidenceSha256, $publishedManifestPath, $evidence.aggregateSha256)
+    Write-Output ("POSTGRES_CONSISTENT_BACKUP_CREATED: db={0} snapshotId={1} publishedDir={2} backupPath={3} backupSha256={4} evidencePath={5} evidenceSha256={6} manifestPath={7} manifestSha256={8} aggregateSha256={9}" -f `
+            $Database, $snapshotId, $publishedDir, $publishedBackupPath, $backupSha256, $publishedEvidencePath, $evidenceSha256, $publishedManifestPath, $manifestFileSha256, $evidence.aggregateSha256)
 }
 catch {
     if ($snapshotProc -and -not $snapshotProc.HasExited) {

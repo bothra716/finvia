@@ -491,6 +491,37 @@ if ([string]$sourceEvidence.evidenceOrigin -cne [string]$manifest.evidenceOrigin
 if ([string]$sourceEvidence.evidenceOrigin -notin @('PreservedSourcePostHoc', 'BackupSnapshot')) {
     throw "Unsupported evidenceOrigin '$($sourceEvidence.evidenceOrigin)'."
 }
+
+$srcSnapProp = $sourceEvidence.connection.PSObject.Properties['importedSnapshotId']
+$srcSnapshotId = if ($srcSnapProp) { [string]$sourceEvidence.connection.importedSnapshotId } else { '' }
+$manSnapProp = $manifest.PSObject.Properties['snapshotId']
+$manSnapshotId = if ($manSnapProp) { [string]$manifest.snapshotId } else { '' }
+
+if ([string]$sourceEvidence.evidenceOrigin -ceq 'BackupSnapshot') {
+    if ([string]::IsNullOrWhiteSpace($srcSnapshotId) -or ($srcSnapshotId -notmatch '^[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9]+$')) {
+        throw "BackupSnapshot source evidence requires a valid importedSnapshotId (got '$srcSnapshotId')."
+    }
+    if ([string]::IsNullOrWhiteSpace($manSnapshotId) -or ($manSnapshotId -notmatch '^[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9]+$')) {
+        throw "BackupSnapshot manifest requires a valid snapshotId (got '$manSnapshotId')."
+    }
+    if ($srcSnapshotId -cne $manSnapshotId) {
+        throw "Snapshot identity mismatch: sourceEvidence='$srcSnapshotId' manifest='$manSnapshotId'."
+    }
+}
+elseif (-not [string]::IsNullOrWhiteSpace($srcSnapshotId) -or -not [string]::IsNullOrWhiteSpace($manSnapshotId)) {
+    throw "PreservedSourcePostHoc evidence and manifest must not carry snapshotId (source='$srcSnapshotId', manifest='$manSnapshotId')."
+}
+
+if (-not [string]::IsNullOrWhiteSpace($PostRestoreEvidenceOutputPath)) {
+    [Finvia.BackupNative.FsGuard]::AssertNoReparsePoint($PostRestoreEvidenceOutputPath)
+    $restoredEvDir = [System.IO.Path]::GetFullPath((Split-Path -Parent ([System.IO.Path]::GetFullPath($PostRestoreEvidenceOutputPath)))).TrimEnd('\') + '\'
+    foreach ($srcArt in @($BackupPath, $ManifestPath, $SourceEvidencePath)) {
+        $srcArtDir = [System.IO.Path]::GetFullPath((Split-Path -Parent ([System.IO.Path]::GetFullPath($srcArt)))).TrimEnd('\') + '\'
+        if ($restoredEvDir.StartsWith($srcArtDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "PostRestoreEvidenceOutputPath '$PostRestoreEvidenceOutputPath' must be outside the source backup directory '$srcArtDir'."
+        }
+    }
+}
 Test-SupportedMigrationProfile -Migrations $sourceEvidence.migrations -Label 'SourceEvidence'
 Test-SupportedMigrationProfile -Migrations $manifest.migrations -Label 'Manifest'
 $srcMigsSorted = (@($sourceEvidence.migrations | ForEach-Object { [string]$_ } | Sort-Object -Unique) -join ',')
@@ -703,7 +734,7 @@ catch {
 }
 finally {
     foreach ($ownedFile in @($stagingBackupPath, $preflightSqlPath)) {
-        if (Test-Path -LiteralPath $ownedFile) {
+        if ([Finvia.BackupNative.FsGuard]::IsOwnedByCurrentUserRegularFile($ownedFile)) {
             Remove-Item -LiteralPath $ownedFile -Force -ErrorAction SilentlyContinue
         }
     }

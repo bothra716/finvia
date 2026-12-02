@@ -1,5 +1,8 @@
 using System;
+using System.Collections;
+using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
@@ -14,10 +17,15 @@ namespace Finvia.BackupNative
     public static class FsGuard
     {
         private const int ERROR_ALREADY_EXISTS = 183;
+        private const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
+        private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool CreateDirectoryW(string lpPathName, IntPtr lpSecurityAttributes);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFileAttributesW(string lpFileName);
 
         public static void AssertNoReparsePoint(string pathToCheck)
         {
@@ -26,18 +34,27 @@ namespace Finvia.BackupNative
 
             string resolved = Path.GetFullPath(pathToCheck);
             string root = Path.GetPathRoot(resolved);
+            var components = new List<string>();
             string current = resolved;
             while (!string.IsNullOrEmpty(current) && !string.Equals(current, root, StringComparison.OrdinalIgnoreCase))
             {
-                if (File.Exists(current) || Directory.Exists(current))
-                {
-                    FileAttributes attrs = File.GetAttributes(current);
-                    if ((attrs & FileAttributes.ReparsePoint) != 0)
-                    {
-                        throw new IOException("Refusing reparse point/symlink path: " + current);
-                    }
-                }
+                components.Add(current);
                 current = Path.GetDirectoryName(current);
+            }
+            if (!string.IsNullOrEmpty(root))
+            {
+                components.Add(root);
+            }
+
+            // Check from root down to leaf using Win32 GetFileAttributesW (detects dangling reparse points too).
+            for (int i = components.Count - 1; i >= 0; i--)
+            {
+                string comp = components[i];
+                uint attrs = GetFileAttributesW(comp);
+                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                {
+                    throw new IOException("Refusing reparse point/symlink path component: " + comp);
+                }
             }
         }
 
@@ -141,6 +158,64 @@ namespace Finvia.BackupNative
                 fs.Flush();
             }
         }
+
+        public static bool IsOwnedByCurrentUserRegularFile(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                return false;
+
+            uint attrs = GetFileAttributesW(path);
+            if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                return false;
+
+            try
+            {
+                SecurityIdentifier currentSid = WindowsIdentity.GetCurrent().User;
+                FileSecurity sec = File.GetAccessControl(path, AccessControlSections.Owner);
+                IdentityReference owner = sec.GetOwner(typeof(SecurityIdentifier));
+                return owner != null && owner.Equals(currentSid);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static void AssertExactRegularFilesInDirectory(string dirPath, string[] expectedFileNames)
+        {
+            AssertNoReparsePoint(dirPath);
+            string[] subDirs = Directory.GetDirectories(dirPath);
+            if (subDirs.Length > 0)
+            {
+                throw new IOException("Staging directory contains unexpected subdirectories: " + string.Join(", ", subDirs));
+            }
+
+            string[] actualFiles = Directory.GetFiles(dirPath);
+            var expectedSet = new HashSet<string>(expectedFileNames, StringComparer.OrdinalIgnoreCase);
+            if (actualFiles.Length != expectedSet.Count)
+            {
+                throw new IOException("Staging directory expected " + expectedSet.Count + " files, found " + actualFiles.Length + ".");
+            }
+
+            foreach (string file in actualFiles)
+            {
+                uint attrs = GetFileAttributesW(file);
+                if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                {
+                    throw new IOException("Staging file is missing or is a reparse point: " + file);
+                }
+                string name = Path.GetFileName(file);
+                if (!expectedSet.Remove(name))
+                {
+                    throw new IOException("Staging directory contains unexpected file: " + name);
+                }
+            }
+
+            if (expectedSet.Count > 0)
+            {
+                throw new IOException("Staging directory is missing expected files: " + string.Join(", ", expectedSet));
+            }
+        }
     }
 
     public sealed class JobContainedProcess : IDisposable
@@ -148,13 +223,15 @@ namespace Finvia.BackupNative
         private const uint CREATE_SUSPENDED = 0x00000004;
         private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
         private const uint CREATE_NO_WINDOW = 0x08000000;
+        private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
         private const uint STARTF_USESHOWWINDOW = 0x00000001;
         private const uint STARTF_USESTDHANDLES = 0x00000100;
         private const uint HANDLE_FLAG_INHERIT = 0x00000001;
         private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+        private const int JobObjectBasicAccountingInformation = 1;
         private const int JobObjectExtendedLimitInformation = 9;
         private const uint WAIT_OBJECT_0 = 0x00000000;
-        private const uint STILL_ACTIVE = 259;
+        private static readonly IntPtr PROC_THREAD_ATTRIBUTE_HANDLE_LIST = (IntPtr)0x00020002;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct SECURITY_ATTRIBUTES
@@ -188,6 +265,13 @@ namespace Finvia.BackupNative
             public IntPtr hStdError;
         }
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct STARTUPINFOEXW
+        {
+            public STARTUPINFOW StartupInfo;
+            public IntPtr lpAttributeList;
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         private struct PROCESS_INFORMATION
         {
@@ -195,6 +279,19 @@ namespace Finvia.BackupNative
             public IntPtr hThread;
             public int dwProcessId;
             public int dwThreadId;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+        {
+            public long TotalUserTime;
+            public long TotalKernelTime;
+            public long ThisPeriodTotalUserTime;
+            public long ThisPeriodTotalKernelTime;
+            public uint TotalPageFaultCount;
+            public uint TotalProcesses;
+            public uint ActiveProcesses;
+            public uint TotalTerminatedProcesses;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -242,6 +339,10 @@ namespace Finvia.BackupNative
 
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool QueryInformationJobObject(IntPtr hJob, int JobObjectInfoClass, out JOBOBJECT_BASIC_ACCOUNTING_INFORMATION lpJobObjectInfo, int cbJobObjectInfoLength, out int lpReturnLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -250,11 +351,26 @@ namespace Finvia.BackupNative
 
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool CreatePipe(out IntPtr hReadPipe, out IntPtr hWritePipe, ref SECURITY_ATTRIBUTES lpPipeAttributes, uint nSize);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool InitializeProcThreadAttributeList(IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool UpdateProcThreadAttribute(IntPtr lpAttributeList, uint dwFlags, IntPtr Attribute, IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -267,7 +383,7 @@ namespace Finvia.BackupNative
             uint dwCreationFlags,
             IntPtr lpEnvironment,
             string lpCurrentDirectory,
-            ref STARTUPINFOW lpStartupInfo,
+            ref STARTUPINFOEXW lpStartupInfo,
             out PROCESS_INFORMATION lpProcessInformation);
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -321,7 +437,73 @@ namespace Finvia.BackupNative
             });
         }
 
+        private static string BuildControlledEnvironmentBlock()
+        {
+            var allowKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "SystemRoot", "SystemDrive", "WINDIR", "ComSpec", "PATH", "PATHEXT",
+                "TEMP", "TMP", "ProgramFiles", "ProgramFiles(x86)", "CommonProgramFiles",
+                "LOCALAPPDATA", "APPDATA", "USERPROFILE", "OS", "NUMBER_OF_PROCESSORS",
+                "PGPASSWORD", "PGPASSFILE", "PGSSLMODE"
+            };
+
+            var sorted = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())
+            {
+                string key = entry.Key as string;
+                string val = entry.Value as string;
+                if (string.IsNullOrEmpty(key) || val == null) continue;
+                if (allowKeys.Contains(key) || key.StartsWith("FINVIA_MOCK_", StringComparison.OrdinalIgnoreCase))
+                {
+                    sorted[key] = val;
+                }
+            }
+
+            var sb = new StringBuilder();
+            foreach (var kvp in sorted)
+            {
+                sb.Append(kvp.Key).Append('=').Append(kvp.Value).Append('\0');
+            }
+            sb.Append('\0');
+            return sb.ToString();
+        }
+
+        private static void TerminateUnassignedProcessAndVerify(IntPtr hProcess)
+        {
+            if (hProcess == IntPtr.Zero) return;
+            if (!TerminateProcess(hProcess, 1))
+            {
+                int termErr = Marshal.GetLastWin32Error();
+                if (WaitForSingleObject(hProcess, 0) != WAIT_OBJECT_0)
+                {
+                    throw new Win32Exception(termErr, "TerminateProcess failed for unassigned suspended process.");
+                }
+            }
+            if (WaitForSingleObject(hProcess, 5000) != WAIT_OBJECT_0)
+            {
+                throw new TimeoutException("Unassigned suspended process did not terminate within 5000ms.");
+            }
+        }
+
         public static JobContainedProcess Start(string fileName, string arguments)
+        {
+            return StartInternal(fileName, arguments, false, false);
+        }
+
+        public static JobContainedProcess StartWithFaultInjection(
+            string fileName,
+            string arguments,
+            bool simulateAssignFailure,
+            bool simulateResumeFailure)
+        {
+            return StartInternal(fileName, arguments, simulateAssignFailure, simulateResumeFailure);
+        }
+
+        private static JobContainedProcess StartInternal(
+            string fileName,
+            string arguments,
+            bool simulateAssignFailure,
+            bool simulateResumeFailure)
         {
             IntPtr hJob = CreateJobObjectW(IntPtr.Zero, null);
             if (hJob == IntPtr.Zero)
@@ -330,6 +512,9 @@ namespace Finvia.BackupNative
             IntPtr stdinRead = IntPtr.Zero, stdinWrite = IntPtr.Zero;
             IntPtr stdoutRead = IntPtr.Zero, stdoutWrite = IntPtr.Zero;
             IntPtr stderrRead = IntPtr.Zero, stderrWrite = IntPtr.Zero;
+            IntPtr attrList = IntPtr.Zero;
+            IntPtr handleListMem = IntPtr.Zero;
+            IntPtr envMem = IntPtr.Zero;
             var pi = new PROCESS_INFORMATION();
 
             try
@@ -351,15 +536,31 @@ namespace Finvia.BackupNative
                     !SetHandleInformation(stderrRead, HANDLE_FLAG_INHERIT, 0))
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "SetHandleInformation failed.");
 
-                var si = new STARTUPINFOW
+                // Restrict inherited handles explicitly to stdinRead, stdoutWrite, stderrWrite.
+                IntPtr attrSize = IntPtr.Zero;
+                InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attrSize);
+                attrList = Marshal.AllocHGlobal(attrSize);
+                if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref attrSize))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "InitializeProcThreadAttributeList failed.");
+
+                IntPtr[] inheritedHandles = new IntPtr[] { stdinRead, stdoutWrite, stderrWrite };
+                int handleListBytes = IntPtr.Size * inheritedHandles.Length;
+                handleListMem = Marshal.AllocHGlobal(handleListBytes);
+                Marshal.Copy(inheritedHandles, 0, handleListMem, inheritedHandles.Length);
+                if (!UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handleListMem, (IntPtr)handleListBytes, IntPtr.Zero, IntPtr.Zero))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "UpdateProcThreadAttribute failed.");
+
+                var siEx = new STARTUPINFOEXW();
+                siEx.StartupInfo = new STARTUPINFOW
                 {
-                    cb = Marshal.SizeOf(typeof(STARTUPINFOW)),
+                    cb = Marshal.SizeOf(typeof(STARTUPINFOEXW)),
                     dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES,
                     wShowWindow = 0,
                     hStdInput = stdinRead,
                     hStdOutput = stdoutWrite,
                     hStdError = stderrWrite
                 };
+                siEx.lpAttributeList = attrList;
 
                 StringBuilder cmdLine;
                 if (fileName.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) ||
@@ -372,22 +573,33 @@ namespace Finvia.BackupNative
                 {
                     cmdLine = new StringBuilder("\"" + fileName + "\" " + (arguments ?? string.Empty));
                 }
-                uint flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
-                if (!CreateProcessW(null, cmdLine, IntPtr.Zero, IntPtr.Zero, true, flags, IntPtr.Zero, null, ref si, out pi))
+
+                string envBlock = BuildControlledEnvironmentBlock();
+                envMem = Marshal.StringToHGlobalUni(envBlock);
+
+                uint flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
+                if (!CreateProcessW(null, cmdLine, IntPtr.Zero, IntPtr.Zero, true, flags, envMem, null, ref siEx, out pi))
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcessW failed for: " + fileName);
 
                 // Assign to Job Object BEFORE resuming thread so no child can escape containment.
-                if (!AssignProcessToJobObject(hJob, pi.hProcess))
+                if (simulateAssignFailure || !AssignProcessToJobObject(hJob, pi.hProcess))
                 {
-                    int err = Marshal.GetLastWin32Error();
-                    TerminateJobObject(hJob, 1);
+                    int err = simulateAssignFailure ? 5 : Marshal.GetLastWin32Error();
+                    TerminateUnassignedProcessAndVerify(pi.hProcess);
                     throw new Win32Exception(err, "AssignProcessToJobObject failed.");
                 }
 
-                if (ResumeThread(pi.hThread) == unchecked((uint)-1))
+                if (simulateResumeFailure || ResumeThread(pi.hThread) == unchecked((uint)-1))
                 {
-                    int err = Marshal.GetLastWin32Error();
-                    TerminateJobObject(hJob, 1);
+                    int err = simulateResumeFailure ? 5 : Marshal.GetLastWin32Error();
+                    if (!TerminateJobObject(hJob, 1))
+                    {
+                        TerminateUnassignedProcessAndVerify(pi.hProcess);
+                    }
+                    if (WaitForSingleObject(pi.hProcess, 5000) != WAIT_OBJECT_0)
+                    {
+                        throw new TimeoutException("Process failed to terminate after ResumeThread failure.");
+                    }
                     throw new Win32Exception(err, "ResumeThread failed.");
                 }
 
@@ -415,6 +627,13 @@ namespace Finvia.BackupNative
             }
             finally
             {
+                if (attrList != IntPtr.Zero)
+                {
+                    DeleteProcThreadAttributeList(attrList);
+                    Marshal.FreeHGlobal(attrList);
+                }
+                if (handleListMem != IntPtr.Zero) Marshal.FreeHGlobal(handleListMem);
+                if (envMem != IntPtr.Zero) Marshal.FreeHGlobal(envMem);
                 if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
                 if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
                 if (stdinRead != IntPtr.Zero) CloseHandle(stdinRead);
@@ -438,6 +657,18 @@ namespace Finvia.BackupNative
                 if (_hProcess == IntPtr.Zero) return true;
                 return WaitForSingleObject(_hProcess, 0) == WAIT_OBJECT_0;
             }
+        }
+
+        public uint GetActiveJobProcessCount()
+        {
+            if (_hJob == IntPtr.Zero) return 0;
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acct;
+            int retLen;
+            if (!QueryInformationJobObject(_hJob, JobObjectBasicAccountingInformation, out acct, Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)), out retLen))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "QueryInformationJobObject failed.");
+            }
+            return acct.ActiveProcesses;
         }
 
         public void WriteStdinLine(string text)
@@ -471,28 +702,9 @@ namespace Finvia.BackupNative
             copyTask.GetAwaiter().GetResult();
         }
 
-        public string DrainStdoutText(int timeoutMs)
-        {
-            Task<string> t = _stdoutReader.ReadToEndAsync();
-            if (!t.Wait(Math.Max(1, timeoutMs)))
-            {
-                throw new TimeoutException("Timed out draining stdout.");
-            }
-            return t.GetAwaiter().GetResult();
-        }
-
-        public string DrainStderrText(int timeoutMs)
-        {
-            if (!_stderrTask.Wait(Math.Max(1, timeoutMs)))
-            {
-                throw new TimeoutException("Timed out draining stderr.");
-            }
-            return _stderrTask.GetAwaiter().GetResult();
-        }
-
         public int RunAndDrainText(int timeoutMs, out string stdoutText, out string stderrText)
         {
-            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var sw = Stopwatch.StartNew();
             Task<string> outTask = _stdoutReader.ReadToEndAsync();
             if (!Task.WaitAll(new Task[] { outTask, _stderrTask }, Math.Max(1, timeoutMs)))
             {
@@ -511,6 +723,15 @@ namespace Finvia.BackupNative
                 TerminateAndVerify(3000);
                 throw;
             }
+        }
+
+        public string DrainStderrText(int timeoutMs)
+        {
+            if (!_stderrTask.Wait(Math.Max(1, timeoutMs)))
+            {
+                throw new TimeoutException("Timed out draining stderr.");
+            }
+            return _stderrTask.GetAwaiter().GetResult();
         }
 
         public int WaitForExit(int timeoutMs)
@@ -533,15 +754,27 @@ namespace Finvia.BackupNative
         {
             if (_hJob != IntPtr.Zero)
             {
-                TerminateJobObject(_hJob, 1);
-            }
-            if (_hProcess != IntPtr.Zero)
-            {
-                uint wait = WaitForSingleObject(_hProcess, (uint)Math.Max(100, verifyTimeoutMs));
-                if (wait != WAIT_OBJECT_0)
+                if (!TerminateJobObject(_hJob, 1))
                 {
-                    throw new TimeoutException("Owned process tree failed to terminate within verification timeout.");
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "TerminateJobObject failed.");
                 }
+
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < Math.Max(100, verifyTimeoutMs))
+                {
+                    if (GetActiveJobProcessCount() == 0 && WaitForSingleObject(_hProcess, 0) == WAIT_OBJECT_0)
+                    {
+                        return;
+                    }
+                    Thread.Sleep(25);
+                }
+
+                uint remaining = GetActiveJobProcessCount();
+                throw new TimeoutException("Job Object still has " + remaining + " active process(es) after " + verifyTimeoutMs + "ms.");
+            }
+            if (_hProcess != IntPtr.Zero && WaitForSingleObject(_hProcess, (uint)Math.Max(100, verifyTimeoutMs)) != WAIT_OBJECT_0)
+            {
+                throw new TimeoutException("Owned process failed to terminate within verification timeout.");
             }
         }
 

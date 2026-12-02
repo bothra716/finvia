@@ -30,6 +30,8 @@ param(
 
     [string]$ManifestPath = '',
 
+    [string]$SnapshotId = '',
+
     [string]$PgRestorePath = 'C:\Program Files\PostgreSQL\18\bin\pg_restore.exe',
 
     [string]$SqliteAssemblyPath = ''
@@ -85,6 +87,10 @@ function Get-CanonicalManifestHash {
         else {
             [void]$sb.Append((Format-CanonicalToken -Value ([string]$Fields[$key])))
         }
+    }
+    if ($Fields.Contains('snapshotId') -and -not [string]::IsNullOrWhiteSpace([string]$Fields['snapshotId'])) {
+        [void]$sb.Append((Format-CanonicalToken -Value 'snapshotId'))
+        [void]$sb.Append((Format-CanonicalToken -Value ([string]$Fields['snapshotId'])))
     }
 
     $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -222,6 +228,15 @@ else {
     Test-SqliteArtifactIntegrity -DbPath $item.FullName -AssemblyPath $SqliteAssemblyPath
 }
 
+if ($Provider -eq 'PostgreSql' -and $EvidenceOrigin -ceq 'BackupSnapshot') {
+    if ([string]::IsNullOrWhiteSpace($SnapshotId) -or ($SnapshotId -notmatch '^[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9]+$')) {
+        throw "PostgreSql BackupSnapshot manifest requires a valid exported -SnapshotId (got '$SnapshotId')."
+    }
+}
+elseif (-not [string]::IsNullOrWhiteSpace($SnapshotId)) {
+    throw "SnapshotId '$SnapshotId' is only permitted for PostgreSql BackupSnapshot manifests."
+}
+
 $manifestCreatedAtUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ', [System.Globalization.CultureInfo]::InvariantCulture)
 
 $manifestObject = [ordered]@{
@@ -237,6 +252,9 @@ $manifestObject = [ordered]@{
     logicalDataChecksum  = $LogicalDataChecksum.Trim().ToUpperInvariant()
     backupCreatedAtUtc   = $parsedBackupTs.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ', [System.Globalization.CultureInfo]::InvariantCulture)
     manifestCreatedAtUtc = $manifestCreatedAtUtc
+}
+if (-not [string]::IsNullOrWhiteSpace($SnapshotId)) {
+    $manifestObject['snapshotId'] = $SnapshotId.Trim()
 }
 
 $manifestSha256 = Get-CanonicalManifestHash -Fields $manifestObject

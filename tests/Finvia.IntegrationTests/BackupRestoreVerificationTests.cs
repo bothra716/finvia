@@ -545,6 +545,11 @@ public sealed class BackupRestoreVerificationTests
         }
         finally
         {
+            var jLinkCleanup = Path.Combine(tempDir, "j-link");
+            if (Directory.Exists(jLinkCleanup))
+            {
+                Directory.Delete(jLinkCleanup, recursive: false);
+            }
             if (Directory.Exists(tempDir))
             {
                 Directory.Delete(tempDir, recursive: true);
@@ -785,6 +790,11 @@ public sealed class BackupRestoreVerificationTests
         }
         finally
         {
+            var jLinkCleanup = Path.Combine(tempDir, "j-link");
+            if (Directory.Exists(jLinkCleanup))
+            {
+                Directory.Delete(jLinkCleanup, recursive: false);
+            }
             if (Directory.Exists(tempDir))
             {
                 Directory.Delete(tempDir, recursive: true);
@@ -853,6 +863,11 @@ public sealed class BackupRestoreVerificationTests
         }
         finally
         {
+            var jLinkCleanup = Path.Combine(tempDir, "j-link");
+            if (Directory.Exists(jLinkCleanup))
+            {
+                Directory.Delete(jLinkCleanup, recursive: false);
+            }
             if (Directory.Exists(tempDir))
             {
                 Directory.Delete(tempDir, recursive: true);
@@ -910,6 +925,11 @@ public sealed class BackupRestoreVerificationTests
         }
         finally
         {
+            var jLinkCleanup = Path.Combine(tempDir, "j-link");
+            if (Directory.Exists(jLinkCleanup))
+            {
+                Directory.Delete(jLinkCleanup, recursive: false);
+            }
             if (Directory.Exists(tempDir))
             {
                 Directory.Delete(tempDir, recursive: true);
@@ -1247,6 +1267,7 @@ public sealed class BackupRestoreVerificationTests
                 $"  for ($i = 0; $i -lt 50; $i++) {{ if (Test-Path -LiteralPath '{pidFile.Replace("'", "''", StringComparison.Ordinal)}') {{ break }}; Start-Sleep -Milliseconds 100 }}",
                 $"  $descPid = [int](Get-Content -LiteralPath '{pidFile.Replace("'", "''", StringComparison.Ordinal)}' -Raw)",
                 "  $jp.TerminateAndVerify(3000)",
+                "  if ($jp.GetActiveJobProcessCount() -ne 0) { throw 'Expected ActiveProcesses=0 after TerminateAndVerify' }",
                 "  Start-Sleep -Milliseconds 200",
                 "  $alive = Get-Process -Id $descPid -ErrorAction SilentlyContinue",
                 "  if ($alive) { throw ('Descendant process survived Job Object termination: ' + $descPid) }",
@@ -1280,6 +1301,200 @@ public sealed class BackupRestoreVerificationTests
         }
         finally
         {
+            var jLinkCleanup = Path.Combine(tempDir, "j-link");
+            if (Directory.Exists(jLinkCleanup))
+            {
+                Directory.Delete(jLinkCleanup, recursive: false);
+            }
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [SkippableFact]
+    public void Fix_A_through_F_structural_security_and_provenance_guards()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "PowerShell 5.1 native Win32 guards require Windows.");
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"finvia-fix-af-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var nativeCsPath = FindScriptPath("FinviaBackupNative.cs").Replace("'", "''", StringComparison.Ordinal);
+            var newManifestScript = FindScriptPath("New-FinviaBackupManifest.ps1");
+            var testManifestScript = FindScriptPath("Test-FinviaBackupManifest.ps1");
+            var restoreScript = FindScriptPath("Test-FinviaPostgresRestore.ps1");
+
+            // 1. Job assignment failure & ResumeThread failure cleanup (fault-injected real suspended processes).
+            var faultPs1 = Path.Combine(tempDir, "test-faults.ps1");
+            File.WriteAllText(faultPs1, string.Join(Environment.NewLine,
+                "$ErrorActionPreference = 'Stop'",
+                $"if (-not ('Finvia.BackupNative.JobContainedProcess' -as [type])) {{ Add-Type -Path '{nativeCsPath}' }}",
+                "$ps = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'",
+                "[Environment]::SetEnvironmentVariable('FINVIA_UNRELATED_ENV', 'DO_NOT_PROPAGATE', 'Process')",
+                "$assignFailed = $false",
+                "try { [Finvia.BackupNative.JobContainedProcess]::StartWithFaultInjection($ps, '-NoProfile -Command Start-Sleep -Seconds 30', $true, $false) | Out-Null } catch { $assignFailed = $true }",
+                "if (-not $assignFailed) { throw 'Expected AssignProcessToJobObject fault injection to throw' }",
+                "$resumeFailed = $false",
+                "try { [Finvia.BackupNative.JobContainedProcess]::StartWithFaultInjection($ps, '-NoProfile -Command Start-Sleep -Seconds 30', $false, $true) | Out-Null } catch { $resumeFailed = $true }",
+                "if (-not $resumeFailed) { throw 'Expected ResumeThread fault injection to throw' }",
+                "$jp = [Finvia.BackupNative.JobContainedProcess]::Start($ps, '-NoProfile -Command \"Write-Output ([Environment]::GetEnvironmentVariable(''FINVIA_UNRELATED_ENV''))\"')",
+                "try {",
+                "  $o = ''; $e = ''; $code = $jp.RunAndDrainText(5000, [ref]$o, [ref]$e)",
+                "  if ($code -ne 0) { throw ('Controlled env child exited ' + $code) }",
+                "  if (-not [string]::IsNullOrWhiteSpace($o.Trim())) { throw ('Unrelated env var leaked to child: ' + $o) }",
+                "} finally { $jp.Dispose() }",
+                "Write-Output 'FAULT_AND_ENV_OK'"), Encoding.UTF8);
+            var (fltExit, fltOut) = RunScript(faultPs1, Array.Empty<string>());
+            Assert.True(fltExit == 0, $"Fault/env test failed: {fltOut}");
+            Assert.Contains("FAULT_AND_ENV_OK", fltOut, StringComparison.Ordinal);
+
+            // 2. Real Windows directory junction & dangling reparse-point rejection + unexpected staging file/dir rejection + owned-file check.
+            var jTarget = Path.Combine(tempDir, "j-target");
+            var jLink = Path.Combine(tempDir, "j-link");
+            Directory.CreateDirectory(jTarget);
+            var mklinkProc = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{jLink}\" \"{jTarget}\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            });
+            mklinkProc!.WaitForExit();
+            Assert.Equal(0, mklinkProc.ExitCode);
+
+            var ownedFile = Path.Combine(tempDir, "owned.sql");
+            File.WriteAllText(ownedFile, "SELECT 1;", Encoding.UTF8);
+            var stageCheckDir = Path.Combine(tempDir, "stage-check");
+            Directory.CreateDirectory(stageCheckDir);
+            File.WriteAllText(Path.Combine(stageCheckDir, "a.dump"), "1");
+            File.WriteAllText(Path.Combine(stageCheckDir, "a.evidence.json"), "2");
+            File.WriteAllText(Path.Combine(stageCheckDir, "a.manifest.json"), "3");
+            File.WriteAllText(Path.Combine(stageCheckDir, "unexpected.txt"), "4");
+
+            var fsPs1 = Path.Combine(tempDir, "test-fs-guards.ps1");
+            File.WriteAllText(fsPs1, string.Join(Environment.NewLine,
+                "$ErrorActionPreference = 'Stop'",
+                $"if (-not ('Finvia.BackupNative.FsGuard' -as [type])) {{ Add-Type -Path '{nativeCsPath}' }}",
+                "$jBlocked = $false",
+                $"try {{ [Finvia.BackupNative.FsGuard]::AssertNoReparsePoint('{jLink.Replace("'", "''", StringComparison.Ordinal)}') }} catch {{ $jBlocked = $true }}",
+                "if (-not $jBlocked) { throw 'Expected live junction to be rejected' }",
+                $"Remove-Item -LiteralPath '{jTarget.Replace("'", "''", StringComparison.Ordinal)}' -Force",
+                "$danglingBlocked = $false",
+                $"try {{ [Finvia.BackupNative.FsGuard]::AssertNoReparsePoint('{jLink.Replace("'", "''", StringComparison.Ordinal)}') }} catch {{ $danglingBlocked = $true }}",
+                "if (-not $danglingBlocked) { throw 'Expected dangling junction to be rejected' }",
+                $"if (-not [Finvia.BackupNative.FsGuard]::IsOwnedByCurrentUserRegularFile('{ownedFile.Replace("'", "''", StringComparison.Ordinal)}')) {{ throw 'Expected owned file check true' }}",
+                $"if ([Finvia.BackupNative.FsGuard]::IsOwnedByCurrentUserRegularFile('{Path.Combine(tempDir, "missing.sql").Replace("'", "''", StringComparison.Ordinal)}')) {{ throw 'Expected missing file check false' }}",
+                "$unexpBlocked = $false",
+                $"try {{ [Finvia.BackupNative.FsGuard]::AssertExactRegularFilesInDirectory('{stageCheckDir.Replace("'", "''", StringComparison.Ordinal)}', [string[]]@('a.dump','a.evidence.json','a.manifest.json')) }} catch {{ $unexpBlocked = $true }}",
+                "if (-not $unexpBlocked) { throw 'Expected unexpected staging file to be rejected' }",
+                "Write-Output 'FS_GUARDS_OK'"), Encoding.UTF8);
+            var (fsExit, fsOut) = RunScript(fsPs1, Array.Empty<string>());
+            Assert.True(fsExit == 0, $"FS guards test failed: {fsOut}");
+            Assert.Contains("FS_GUARDS_OK", fsOut, StringComparison.Ordinal);
+
+            // 3. Missing, malformed, and mismatched snapshotId at manifest & restore boundaries + historical compatibility + external PostRestoreEvidenceOutputPath.
+            var mockPgRestore = Path.Combine(tempDir, "pg_restore.cmd");
+            File.WriteAllText(mockPgRestore,
+                "@echo off\r\n" +
+                "if \"%1\"==\"--list\" (\r\n" +
+                "  echo ; Archive created\r\n" +
+                "  for /L %%i in (1,1,10) do echo %%i; 100%%i 200%%i TABLE public tbl_%%i finvia_owner\r\n" +
+                "  exit /b 0\r\n" +
+                ")\r\n" +
+                "exit /b 0\r\n",
+                Encoding.ASCII);
+
+            var dumpFile = Path.Combine(tempDir, "sample.dump");
+            var dumpBytes = Encoding.ASCII.GetBytes("PGDMP-FIX-A");
+            File.WriteAllBytes(dumpFile, dumpBytes);
+            var dumpSha = Convert.ToHexString(SHA256.HashData(dumpBytes)).ToLowerInvariant();
+            var aggSha = new string('a', 64);
+
+            // 3a. Missing SnapshotId for PostgreSql BackupSnapshot rejected by New-FinviaBackupManifest.ps1.
+            var (nmMissExit, nmMissOut) = RunScript(newManifestScript, [
+                "-Provider", "PostgreSql", "-BackupPath", dumpFile, "-ManifestPath", Path.Combine(tempDir, "miss.manifest.json"),
+                "-DatabaseIdentity", "finvia_test", "-EvidenceOrigin", "BackupSnapshot",
+                "-BackupCreatedAtUtc", "2026-12-01T00:00:00Z", "-LogicalDataChecksum", aggSha,
+                "-Migrations", string.Join(",", CurrentFiveMigrations), "-PgRestorePath", mockPgRestore
+            ]);
+            Assert.NotEqual(0, nmMissExit);
+            Assert.Contains("requires a valid exported -SnapshotId", nmMissOut, StringComparison.Ordinal);
+
+            // 3b. Malformed SnapshotId rejected by New-FinviaBackupManifest.ps1.
+            var (nmBadExit, nmBadOut) = RunScript(newManifestScript, [
+                "-Provider", "PostgreSql", "-BackupPath", dumpFile, "-ManifestPath", Path.Combine(tempDir, "bad.manifest.json"),
+                "-DatabaseIdentity", "finvia_test", "-EvidenceOrigin", "BackupSnapshot", "-SnapshotId", "bad-snap",
+                "-BackupCreatedAtUtc", "2026-12-01T00:00:00Z", "-LogicalDataChecksum", aggSha,
+                "-Migrations", string.Join(",", CurrentFiveMigrations), "-PgRestorePath", mockPgRestore
+            ]);
+            Assert.NotEqual(0, nmBadExit);
+            Assert.Contains("requires a valid exported -SnapshotId", nmBadOut, StringComparison.Ordinal);
+
+            // 3c. Historical PreservedSourcePostHoc without SnapshotId remains accepted.
+            var histManPath = Path.Combine(tempDir, "hist.manifest.json");
+            var (histExit, histOut) = RunScript(newManifestScript, [
+                "-Provider", "PostgreSql", "-BackupPath", dumpFile, "-ManifestPath", histManPath,
+                "-DatabaseIdentity", "finvia_restore_check", "-EvidenceOrigin", "PreservedSourcePostHoc",
+                "-BackupCreatedAtUtc", "2026-12-01T00:00:00Z", "-LogicalDataChecksum", aggSha,
+                "-Migrations", string.Join(",", HistoricalThreeMigrations), "-PgRestorePath", mockPgRestore
+            ]);
+            Assert.True(histExit == 0, $"Historical manifest generation failed: {histOut}");
+            var (histVerExit, histVerOut) = RunScript(testManifestScript, [
+                "-BackupPath", dumpFile, "-ManifestPath", histManPath, "-PgRestorePath", mockPgRestore
+            ]);
+            Assert.True(histVerExit == 0, $"Historical manifest verification failed: {histVerOut}");
+
+            // 3d. Mismatched snapshotId between BackupSnapshot evidence and manifest rejected by Test-FinviaPostgresRestore.ps1,
+            //     and PostRestoreEvidenceOutputPath inside source backup directory is rejected.
+            var snapManPath = Path.Combine(tempDir, "snap.manifest.json");
+            var (snapManExit, snapManOut) = RunScript(newManifestScript, [
+                "-Provider", "PostgreSql", "-BackupPath", dumpFile, "-ManifestPath", snapManPath,
+                "-DatabaseIdentity", "finvia_test", "-EvidenceOrigin", "BackupSnapshot", "-SnapshotId", "00000003-00000042-1",
+                "-BackupCreatedAtUtc", "2026-12-01T00:00:00Z", "-LogicalDataChecksum", aggSha,
+                "-Migrations", string.Join(",", CurrentFiveMigrations), "-PgRestorePath", mockPgRestore
+            ]);
+            Assert.True(snapManExit == 0, $"Snapshot manifest generation failed: {snapManOut}");
+
+            var (evMismatchJson, _) = BuildValidPostgresEvidenceJson("finvia_test", "finvia_owner", CurrentFiveMigrations, evidenceOrigin: "BackupSnapshot", importedSnapshotId: "00000003-00000099-1");
+            var evMismatchPath = Path.Combine(tempDir, "ev-mismatch.json");
+            var evMismatchBytes = Encoding.UTF8.GetBytes(evMismatchJson);
+            File.WriteAllBytes(evMismatchPath, evMismatchBytes);
+            var evMismatchSha = Convert.ToHexString(SHA256.HashData(evMismatchBytes)).ToLowerInvariant();
+
+            var (smExit, smOut) = RunScript(restoreScript, [
+                "-BackupPath", dumpFile, "-ManifestPath", snapManPath, "-SourceEvidencePath", evMismatchPath,
+                "-ExpectedSourceDatabase", "finvia_test", "-ExpectedSourceEvidenceSha256", evMismatchSha,
+                "-ExpectedArtifactSha256", dumpSha, "-TargetDatabase", "finvia_ag01_verify_snap",
+                "-ConfirmDisposableRestore", "I_APPROVE_DISPOSABLE_RESTORE_ON_finvia_ag01_verify_snap"
+            ]);
+            Assert.NotEqual(0, smExit);
+            Assert.Contains("Snapshot identity mismatch", smOut, StringComparison.Ordinal);
+
+            var (evMatchJson, _) = BuildValidPostgresEvidenceJson("finvia_test", "finvia_owner", CurrentFiveMigrations, evidenceOrigin: "BackupSnapshot", importedSnapshotId: "00000003-00000042-1");
+            var evMatchPath = Path.Combine(tempDir, "ev-match.json");
+            var evMatchBytes = Encoding.UTF8.GetBytes(evMatchJson);
+            File.WriteAllBytes(evMatchPath, evMatchBytes);
+            var evMatchSha = Convert.ToHexString(SHA256.HashData(evMatchBytes)).ToLowerInvariant();
+
+            var (extExit, extOut) = RunScript(restoreScript, [
+                "-BackupPath", dumpFile, "-ManifestPath", snapManPath, "-SourceEvidencePath", evMatchPath,
+                "-ExpectedSourceDatabase", "finvia_test", "-ExpectedSourceEvidenceSha256", evMatchSha,
+                "-ExpectedArtifactSha256", dumpSha, "-TargetDatabase", "finvia_ag01_verify_snap",
+                "-ConfirmDisposableRestore", "I_APPROVE_DISPOSABLE_RESTORE_ON_finvia_ag01_verify_snap",
+                "-PostRestoreEvidenceOutputPath", Path.Combine(tempDir, "inside-source-dir.json")
+            ]);
+            Assert.NotEqual(0, extExit);
+            Assert.Contains("must be outside the source backup directory", extOut, StringComparison.Ordinal);
+        }
+        finally
+        {
+            var jLinkCleanup = Path.Combine(tempDir, "j-link");
+            if (Directory.Exists(jLinkCleanup))
+            {
+                Directory.Delete(jLinkCleanup, recursive: false);
+            }
             if (Directory.Exists(tempDir))
             {
                 Directory.Delete(tempDir, recursive: true);

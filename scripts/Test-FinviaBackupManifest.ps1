@@ -159,6 +159,17 @@ foreach ($mig in $migrations) {
     }
 }
 
+$hasSnapshotProp = $null -ne $manifest.PSObject.Properties['snapshotId']
+$manifestSnapshotId = if ($hasSnapshotProp) { [string]$manifest.snapshotId } else { '' }
+if ([string]$manifest.provider -ceq 'PostgreSql' -and [string]$manifest.evidenceOrigin -ceq 'BackupSnapshot') {
+    if ([string]::IsNullOrWhiteSpace($manifestSnapshotId) -or ($manifestSnapshotId -notmatch '^[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9]+$')) {
+        throw "PostgreSql BackupSnapshot manifest requires a valid snapshotId (got '$manifestSnapshotId')."
+    }
+}
+elseif (-not [string]::IsNullOrWhiteSpace($manifestSnapshotId)) {
+    throw "Manifest snapshotId '$manifestSnapshotId' is only permitted for PostgreSql BackupSnapshot manifests."
+}
+
 $sb = New-Object System.Text.StringBuilder
 foreach ($key in @(
     'schemaVersion', 'provider', 'databaseIdentity', 'evidenceOrigin',
@@ -179,6 +190,10 @@ foreach ($key in @(
     else {
         [void]$sb.Append((Format-CanonicalToken -Value ([string]$manifest.$key)))
     }
+}
+if (-not [string]::IsNullOrWhiteSpace($manifestSnapshotId)) {
+    [void]$sb.Append((Format-CanonicalToken -Value 'snapshotId'))
+    [void]$sb.Append((Format-CanonicalToken -Value $manifestSnapshotId))
 }
 
 $sha = [System.Security.Cryptography.SHA256]::Create()

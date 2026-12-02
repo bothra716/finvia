@@ -60,18 +60,7 @@ if (-not ('Finvia.BackupNative.FsGuard' -as [type])) {
 
 function Assert-NoReparsePoint {
     param([Parameter(Mandatory = $true)][string]$PathToCheck)
-    $resolved = [System.IO.Path]::GetFullPath($PathToCheck)
-    $root = [System.IO.Path]::GetPathRoot($resolved)
-    $current = $resolved
-    while ($current -and ($current -ne $root)) {
-        if (Test-Path -LiteralPath $current) {
-            $item = Get-Item -LiteralPath $current -Force
-            if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-                throw "Refusing reparse point/symlink path: $current"
-            }
-        }
-        $current = Split-Path -Parent $current
-    }
+    [Finvia.BackupNative.FsGuard]::AssertNoReparsePoint($PathToCheck)
 }
 
 function Write-CreateOnlyUtf8File {
@@ -488,7 +477,7 @@ COMMIT;
         if ($proc) {
             $proc.Dispose()
         }
-        if ($tempSqlCreated -and (Test-Path -LiteralPath $tempSql)) {
+        if ($tempSqlCreated -and [Finvia.BackupNative.FsGuard]::IsOwnedByCurrentUserRegularFile($tempSql)) {
             Remove-Item -LiteralPath $tempSql -Force -ErrorAction SilentlyContinue
         }
         if ($sqlDirCreated -and (Test-Path -LiteralPath $sqlDir)) {
