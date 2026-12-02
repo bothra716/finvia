@@ -38,15 +38,33 @@
     the run, and freed with ZeroFreeBSTR in finally. No password is ever printed, written to a file,
     placed on a command line, or stored in a user or machine environment variable.
 
-    Limitation: a connection string still travels through the process environment of the test host this
-    script starts, so any process running as the same account can read it while the run is in progress.
-    Phase B removes the owner and runtime strings before it starts its test host, and every variable is
-    restored or cleared in finally, but the same-account exposure during a phase cannot be removed without
-    an external secret store.
+    Environment isolation (scripts/FinviaChildProcess.ps1)
 
-    Inherited FINVIA_POSTGRES_DISPOSABLE and FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED are cleared before any
+      Every credential-bearing or connection-override variable the caller exported is captured and then
+      removed from this process before any build, discovery pass, preflight or test host starts. Children
+      do not inherit the ambient environment block at all: each is started with an explicit dictionary
+      that contains no sensitive name, plus only the additions that one operation is authorised to see.
+
+        build, Phase A preflight      no administrator credential, no inherited PGPASSWORD/PG*/override
+        Phase A test host             FINVIA_POSTGRES (and FINVIA_POSTGRES_OWNER in the separated posture)
+        Phase B test host             FINVIA_POSTGRES_ADMIN only
+
+      psql receives one credential (PGPASSWORD) through its own explicit environment for one query. The
+      caller's environment is restored in finally, after every child has exited, so a restored value can
+      never reach a later child.
+
+    Limitation: a connection string still travels through the environment block of the test host this
+    script starts, so any process running as the same account can read it while that phase is in progress.
+    That same-account exposure cannot be removed without an external secret store.
+
+    Inherited FINVIA_POSTGRES_DISPOSABLE and FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED are removed before any
     test host starts, so neither phase can reach the destructive disposable rollback branch. The separately
     guarded workflow in scripts/test-disposable-rollback.ps1 is unaffected.
+
+    Revision linkage: authoritative evidence records HEAD, the HEAD tree and tracked-tree cleanliness
+    before execution and verifies all three again before it publishes success, and refuses to run at all
+    when the tracked tree or index is dirty. Git metadata links evidence to a revision; it is not a
+    cryptographic attestation of the process that executed the tests.
 
     Results are written under artifacts/postgres/<UTC run stamp>/, so a later run can never overwrite
     the evidence of an earlier one.
@@ -120,47 +138,121 @@ $adminBackedTestNames = @(
 $phaseAExclusions = ($adminBackedTestNames | ForEach-Object { "FullyQualifiedName!~$_" }) -join '&'
 $phaseBFilter = ($adminBackedTestNames | ForEach-Object { "FullyQualifiedName~$_" }) -join '|'
 
-$gitHead = 'unavailable'
-$gitTree = 'unavailable'
-try {
-    $gitHead = (& git -C $repoRoot rev-parse HEAD 2>$null | Select-Object -First 1)
-    $gitTree = (& git -C $repoRoot rev-parse 'HEAD^{tree}' 2>$null | Select-Object -First 1)
-}
-catch {
-    $gitHead = 'unavailable'
-    $gitTree = 'unavailable'
+$childProcessHelper = Join-Path $PSScriptRoot 'FinviaChildProcess.ps1'
+if (-not (Test-Path -LiteralPath $childProcessHelper)) {
+    throw "FinviaChildProcess.ps1 was not found at '$childProcessHelper'; it carries the credential-sanitised child-process plumbing."
 }
 
-function Clear-InheritedDisposableEnvironment {
+. $childProcessHelper
+
+function Get-GitLineageState {
     <#
     .SYNOPSIS
-        Removes the disposable rollback configuration this script inherited from its caller.
+        Captures the commit, the HEAD tree and the tracked-tree cleanliness of one repository.
 
     .DESCRIPTION
-        The ordinary and administrator-only phases must never be able to activate the destructive
-        disposable rollback branch through an exported variable. The caller's values are captured before
-        this runs and restored in finally, so this script neither inherits nor leaks them.
+        Only tracked state counts: untracked scratch files are reported as excluded, never deleted,
+        staged or cleaned, because they are not part of the revision the evidence claims.
     #>
-    foreach ($name in @('FINVIA_POSTGRES_DISPOSABLE', 'FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED')) {
-        [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+    param(
+        [Parameter(Mandatory)][string]$RepositoryRoot
+    )
+
+    if ($null -eq (Get-Command git -ErrorAction SilentlyContinue)) {
+        throw 'git was not found on PATH; an authoritative evidence run requires Git revision linkage.'
+    }
+
+    # Deliberately not piped through Select-Object: stopping a native command's pipeline early makes the
+    # captured value and $LASTEXITCODE unreliable. rev-parse --verify fails with a non-zero exit code when
+    # the reference does not resolve, which is exactly the condition to refuse.
+    $head = [string](& git -C $RepositoryRoot rev-parse --verify HEAD 2>$null)
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($head)) {
+        throw "git rev-parse HEAD failed in '$RepositoryRoot'; authoritative evidence requires a Git work tree."
+    }
+
+    $tree = [string](& git -C $RepositoryRoot rev-parse --verify 'HEAD^{tree}' 2>$null)
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($tree)) {
+        throw "git rev-parse HEAD^{tree} failed in '$RepositoryRoot'."
+    }
+
+    $status = @(& git -C $RepositoryRoot status --porcelain --untracked-files=no 2>$null)
+    if ($LASTEXITCODE -ne 0) {
+        throw "git status failed in '$RepositoryRoot' (exit $LASTEXITCODE)."
+    }
+
+    $trackedChanges = @($status | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+
+    return [pscustomobject]@{
+        Head              = ([string]$head).Trim()
+        Tree              = ([string]$tree).Trim()
+        TrackedChanges    = $trackedChanges
+        TrackedTreeClean  = ($trackedChanges.Count -eq 0)
+        UntrackedExcluded = $true
     }
 }
 
-# --- environment captured before anything is changed, restored in finally ----------------------
-$previousPostgres = [Environment]::GetEnvironmentVariable('FINVIA_POSTGRES', 'Process')
-$previousOwnerPostgres = [Environment]::GetEnvironmentVariable('FINVIA_POSTGRES_OWNER', 'Process')
-$previousAdminPostgres = [Environment]::GetEnvironmentVariable('FINVIA_POSTGRES_ADMIN', 'Process')
-$previousPgPassword = [Environment]::GetEnvironmentVariable('PGPASSWORD', 'Process')
-$previousPsqlPathVariable = [Environment]::GetEnvironmentVariable('FINVIA_PSQL_PATH', 'Process')
-$previousDisposable = [Environment]::GetEnvironmentVariable('FINVIA_POSTGRES_DISPOSABLE', 'Process')
-$previousDisposableAuthorization = [Environment]::GetEnvironmentVariable('FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED', 'Process')
+function Assert-GitLineageClean {
+    <#
+    .SYNOPSIS
+        Refuses to produce authoritative evidence from a modified tracked tree or index.
+    #>
+    param(
+        [Parameter(Mandatory)]$Lineage,
+        [Parameter(Mandatory)][string]$Stage
+    )
 
-# Before anything else: no phase of this script may inherit the destructive disposable rollback branch.
-Clear-InheritedDisposableEnvironment
+    if (-not $Lineage.TrackedTreeClean) {
+        throw ("The tracked working tree or index has {0} uncommitted change(s) {1}: {2}. Authoritative evidence must describe the commit it ran, so commit or revert them first. Untracked files are ignored and are never staged or removed." -f
+            $Lineage.TrackedChanges.Count, $Stage, ($Lineage.TrackedChanges -join '; '))
+    }
+}
+
+function Assert-GitLineageUnchanged {
+    <#
+    .SYNOPSIS
+        Proves the tracked sources did not move while the evidence was being produced.
+    #>
+    param(
+        [Parameter(Mandatory)]$Before,
+        [Parameter(Mandatory)]$After
+    )
+
+    if ($After.Head -cne $Before.Head) {
+        throw ("HEAD changed during execution: {0} -> {1}. The evidence would not describe the revision that was verified." -f $Before.Head, $After.Head)
+    }
+
+    if ($After.Tree -cne $Before.Tree) {
+        throw ("The HEAD tree changed during execution: {0} -> {1}." -f $Before.Tree, $After.Tree)
+    }
+
+    Assert-GitLineageClean -Lineage $After -Stage 'after execution'
+}
+
+function Clear-InheritedCredentialEnvironment {
+    <#
+    .SYNOPSIS
+        Removes every inherited credential, connection override and disposable rollback setting.
+
+    .DESCRIPTION
+        No phase of this script may inherit an administrator credential, a libpq override or the
+        destructive disposable rollback configuration. The caller's values are captured before this runs
+        and restored in finally, after every child has exited.
+    #>
+    return (Clear-FinviaInheritedCredentialEnvironment -Target 'Process')
+}
+
+# --- environment captured before anything is changed, restored in finally ----------------------
+# Every credential-bearing or connection-override variable the caller exported is captured here and then
+# removed from this process, so no build, preflight or test host can inherit it.
+$previousSensitiveEnvironment = Get-FinviaSensitiveEnvironment -Target 'Process'
+$previousPsqlPathVariable = [Environment]::GetEnvironmentVariable('FINVIA_PSQL_PATH', 'Process')
+
+# Before anything else: no phase of this script may inherit an administrator credential, a libpq override,
+# or the destructive disposable rollback configuration.
+$clearedSensitiveEnvironment = Clear-InheritedCredentialEnvironment
 
 # Unmanaged allocations, freed in finally. Nothing here is a managed copy that can be zeroed reliably.
 $allocations = New-Object System.Collections.Generic.List[IntPtr]
-$stderrFile = Join-Path ([System.IO.Path]::GetTempPath()) ("finvia-psql-{0}.err" -f [Guid]::NewGuid().ToString('N'))
 $exitCode = 1
 
 function ConvertFrom-SecureStringToPlain {
@@ -197,8 +289,6 @@ function Assert-DatabaseIdentity {
         [Parameter(Mandatory)][string]$ExpectedRole
     )
 
-    $env:PGPASSWORD = ConvertFrom-SecureStringToPlain -Secret $Password
-
     # Identity, endpoint and attributes in one read: the database, the role actually connected, the
     # server address and port the connection really reached, then the attributes M1 forbids.
     $sql = "SELECT current_database() || '|' || current_user || '|' || COALESCE(inet_server_addr()::text, '') || '|' || " +
@@ -206,15 +296,22 @@ function Assert-DatabaseIdentity {
         "rolcreatedb::text || '|' || rolcreaterole::text || '|' || rolbypassrls::text " +
         "FROM pg_roles WHERE rolname = current_user;"
 
-    $output = & $PsqlPath -X -q -t -A -w -h 127.0.0.1 -p 5432 -U $User -d finvia_test `
-        -v ON_ERROR_STOP=1 -c $sql 2> $stderrFile
+    # psql is the one process that needs this credential, so it is the only process that receives it, in
+    # an explicit environment that carries nothing else the caller exported.
+    $result = Invoke-FinviaSanitizedChildProcess `
+        -FilePath $PsqlPath `
+        -Arguments (ConvertTo-FinviaArgumentString -Arguments @(
+            '-X', '-q', '-t', '-A', '-w', '-h', '127.0.0.1', '-p', '5432', '-U', $User, '-d', 'finvia_test',
+            '-v', 'ON_ERROR_STOP=1', '-c', $sql)) `
+        -ChildEnvironment (New-FinviaSanitizedChildEnvironment -Additions @{
+            PGPASSWORD = (ConvertFrom-SecureStringToPlain -Secret $Password) }) `
+        -WorkingDirectory $repoRoot
 
-    if ($LASTEXITCODE -ne 0) {
-        $diagnostic = if (Test-Path -LiteralPath $stderrFile) { Get-Content -LiteralPath $stderrFile -Raw } else { '' }
-        throw ("The preflight for {0} failed with exit code {1}. psql said: {2}" -f $User, $LASTEXITCODE, $diagnostic)
+    if ($result.ExitCode -ne 0) {
+        throw ("The preflight for {0} failed with exit code {1}. psql said: {2}" -f $User, $result.ExitCode, $result.StandardError)
     }
 
-    $line = @($output | Where-Object { $_ -match '\|' }) | Select-Object -First 1
+    $line = @($result.StandardOutput -split "`r?`n" | Where-Object { $_ -match '\|' }) | Select-Object -First 1
     if ([string]::IsNullOrWhiteSpace($line)) {
         throw "The preflight for $User returned no identity row."
     }
@@ -265,21 +362,24 @@ function Assert-AdministratorIdentity {
         [Parameter(Mandatory)][System.Security.SecureString]$Password
     )
 
-    $env:PGPASSWORD = ConvertFrom-SecureStringToPlain -Secret $Password
-
     $sql = "SELECT current_database() || '|' || current_user || '|' || COALESCE(inet_server_addr()::text, '') || '|' || " +
         "COALESCE(inet_server_port(), 0)::text || '|' || rolsuper::text " +
         "FROM pg_roles WHERE rolname = current_user;"
 
-    $output = & $PsqlPath -X -q -t -A -w -h 127.0.0.1 -p 5432 -U postgres -d finvia_test `
-        -v ON_ERROR_STOP=1 -c $sql 2> $stderrFile
+    $result = Invoke-FinviaSanitizedChildProcess `
+        -FilePath $PsqlPath `
+        -Arguments (ConvertTo-FinviaArgumentString -Arguments @(
+            '-X', '-q', '-t', '-A', '-w', '-h', '127.0.0.1', '-p', '5432', '-U', 'postgres', '-d', 'finvia_test',
+            '-v', 'ON_ERROR_STOP=1', '-c', $sql)) `
+        -ChildEnvironment (New-FinviaSanitizedChildEnvironment -Additions @{
+            PGPASSWORD = (ConvertFrom-SecureStringToPlain -Secret $Password) }) `
+        -WorkingDirectory $repoRoot
 
-    if ($LASTEXITCODE -ne 0) {
-        $diagnostic = if (Test-Path -LiteralPath $stderrFile) { Get-Content -LiteralPath $stderrFile -Raw } else { '' }
-        throw ("The administrator preflight failed with exit code {0}. psql said: {1}" -f $LASTEXITCODE, $diagnostic)
+    if ($result.ExitCode -ne 0) {
+        throw ("The administrator preflight failed with exit code {0}. psql said: {1}" -f $result.ExitCode, $result.StandardError)
     }
 
-    $line = @($output | Where-Object { $_ -match '\|' }) | Select-Object -First 1
+    $line = @($result.StandardOutput -split "`r?`n" | Where-Object { $_ -match '\|' }) | Select-Object -First 1
     if ([string]::IsNullOrWhiteSpace($line)) {
         throw 'The administrator preflight returned no identity row.'
     }
@@ -314,8 +414,6 @@ function Assert-SeparatedPosturePreflight {
     param(
         [Parameter(Mandatory)][System.Security.SecureString]$AppPassword
     )
-
-    $env:PGPASSWORD = ConvertFrom-SecureStringToPlain -Secret $AppPassword
 
     $sql = @"
 DO `$preflight`$
@@ -400,65 +498,49 @@ END
 `$preflight`$;
 "@
 
-    $sql | & $PsqlPath -X -q -t -A -w -h 127.0.0.1 -p 5432 -U finvia_app -d finvia_test `
-        -v ON_ERROR_STOP=1 2> $stderrFile
+    $result = Invoke-FinviaSanitizedChildProcess `
+        -FilePath $PsqlPath `
+        -Arguments (ConvertTo-FinviaArgumentString -Arguments @(
+            '-X', '-q', '-t', '-A', '-w', '-h', '127.0.0.1', '-p', '5432', '-U', 'finvia_app', '-d', 'finvia_test',
+            '-v', 'ON_ERROR_STOP=1')) `
+        -ChildEnvironment (New-FinviaSanitizedChildEnvironment -Additions @{
+            PGPASSWORD = (ConvertFrom-SecureStringToPlain -Secret $AppPassword) }) `
+        -StandardInput $sql `
+        -WorkingDirectory $repoRoot
 
-    if ($LASTEXITCODE -ne 0) {
-        $diagnostic = if (Test-Path -LiteralPath $stderrFile) { Get-Content -LiteralPath $stderrFile -Raw } else { '' }
-        throw ("Separated-role preflight failed (exit {0}): {1}" -f $LASTEXITCODE, $diagnostic)
+    if ($result.ExitCode -ne 0) {
+        throw ("Separated-role preflight failed (exit {0}): {1}" -f $result.ExitCode, $result.StandardError)
     }
 }
 
 function Invoke-DotnetTest {
+    <#
+    .SYNOPSIS
+        Runs one dotnet test host with an explicit, credential-sanitised environment.
+
+    .DESCRIPTION
+        The child is started with exactly the dictionary the caller supplies, never with the ambient
+        environment block, so an inherited administrator credential, PGPASSWORD or libpq override cannot
+        reach it. The caller decides which connection string that one process is allowed to see.
+    #>
     param(
         [Parameter(Mandatory)][string[]]$Arguments,
-        [Parameter(Mandatory)][string]$LogPath
+        [Parameter(Mandatory)][string]$LogPath,
+        [Parameter(Mandatory)][hashtable]$ChildEnvironment
     )
 
-    $quoted = $Arguments | ForEach-Object {
-        if ($_ -match '[\s";]') {
-            '"' + ($_ -replace '"', '\"') + '"'
-        }
-        else {
-            $_
-        }
+    $result = Invoke-FinviaSanitizedChildProcess `
+        -FilePath 'dotnet' `
+        -Arguments (ConvertTo-FinviaArgumentString -Arguments $Arguments) `
+        -ChildEnvironment $ChildEnvironment `
+        -LogPath $LogPath `
+        -WorkingDirectory $repoRoot
+
+    if ($null -eq $result) {
+        throw 'dotnet test did not exit cleanly.'
     }
 
-    $stdoutFile = "$LogPath.stdout"
-    $stderrFile = "$LogPath.stderr"
-
-    try {
-        $proc = Start-Process -FilePath 'dotnet' `
-            -ArgumentList ($quoted -join ' ') `
-            -NoNewWindow -Wait -PassThru `
-            -RedirectStandardOutput $stdoutFile `
-            -RedirectStandardError $stderrFile
-
-        $combined = @()
-        if (Test-Path -LiteralPath $stdoutFile) {
-            $stdoutText = Get-Content -LiteralPath $stdoutFile -Raw
-            if (-not [string]::IsNullOrEmpty($stdoutText)) {
-                $combined += $stdoutText.TrimEnd("`r", "`n")
-            }
-        }
-        if (Test-Path -LiteralPath $stderrFile) {
-            $stderrText = Get-Content -LiteralPath $stderrFile -Raw
-            if (-not [string]::IsNullOrWhiteSpace($stderrText)) {
-                $combined += $stderrText.TrimEnd("`r", "`n")
-            }
-        }
-
-        Set-Content -LiteralPath $LogPath -Value ($combined -join [Environment]::NewLine) -Encoding UTF8
-
-        if ($null -eq $proc -or -not $proc.HasExited) {
-            throw 'dotnet test did not exit cleanly.'
-        }
-
-        return [int]$proc.ExitCode
-    }
-    finally {
-        Remove-Item -LiteralPath $stdoutFile, $stderrFile -Force -ErrorAction SilentlyContinue
-    }
+    return [int]$result.ExitCode
 }
 
 function New-ConformanceEvidenceDirectory {
@@ -537,17 +619,71 @@ function Assert-TrxEvidence {
         throw "TRX for $ProjectName at '$TrxPath' contains no result rows."
     }
 
-    $definitionNodes = @($trx.SelectNodes('//trx:TestDefinitions/trx:UnitTest', $ns))
-    if ($definitionNodes.Count -eq 0) {
-        $definitionNodes = @($trx.SelectNodes('//TestDefinitions/UnitTest'))
+    # TestDefinitions are mandatory. A result row that cannot be tied to a defined test is not evidence:
+    # it could describe a test that no longer exists, a hand-written row, or a definition set that was
+    # truncated, so the run fails instead of normalising what it cannot verify.
+    $definitionContainer = $trx.SelectSingleNode('//trx:TestDefinitions', $ns)
+    if ($null -eq $definitionContainer) {
+        $definitionContainer = $trx.SelectSingleNode('//TestDefinitions')
     }
 
+    if ($null -eq $definitionContainer) {
+        throw "TRX for $ProjectName at '$TrxPath' has no TestDefinitions element; result rows cannot be tied to defined tests."
+    }
+
+    $definitionNodes = @($definitionContainer.SelectNodes('trx:UnitTest', $ns))
+    if ($definitionNodes.Count -eq 0) {
+        $definitionNodes = @($definitionContainer.SelectNodes('UnitTest'))
+    }
+
+    if ($definitionNodes.Count -eq 0) {
+        throw "TRX for $ProjectName at '$TrxPath' has $($resultNodes.Count) result row(s) but no valid test definitions; refusing evidence that cannot be verified against TestDefinitions."
+    }
+
+    $vstestIdPattern = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
     $definedTestIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $definedExecutionIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $executionToTestId = New-Object 'System.Collections.Generic.Dictionary[string, string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
     foreach ($defNode in $definitionNodes) {
+        $defName = [string]$defNode.GetAttribute('name')
         $defId = [string]$defNode.GetAttribute('id')
-        if (-not [string]::IsNullOrWhiteSpace($defId)) {
-            [void]$definedTestIds.Add($defId)
+
+        if ([string]::IsNullOrWhiteSpace($defId)) {
+            throw "TRX for $ProjectName contains a test definition with a missing id ('$defName')."
         }
+
+        if ($defId -cnotmatch $vstestIdPattern) {
+            throw "TRX for $ProjectName contains a test definition with an invalid id '$defId' ('$defName'); VSTest records GUID test ids."
+        }
+
+        if (-not $definedTestIds.Add($defId)) {
+            throw "TRX for $ProjectName contains a duplicate definition id '$defId' ('$defName')."
+        }
+
+        $executionNode = $defNode.SelectSingleNode('trx:Execution', $ns)
+        if ($null -eq $executionNode) {
+            $executionNode = $defNode.SelectSingleNode('Execution')
+        }
+
+        if ($null -eq $executionNode) {
+            throw "TRX for $ProjectName contains a test definition '$defName' with no Execution mapping."
+        }
+
+        $defExecutionId = [string]$executionNode.GetAttribute('id')
+        if ([string]::IsNullOrWhiteSpace($defExecutionId)) {
+            throw "TRX for $ProjectName contains a test definition '$defName' with a missing Execution id."
+        }
+
+        if ($defExecutionId -cnotmatch $vstestIdPattern) {
+            throw "TRX for $ProjectName contains a test definition '$defName' with an invalid Execution id '$defExecutionId'."
+        }
+
+        if (-not $definedExecutionIds.Add($defExecutionId)) {
+            throw "TRX for $ProjectName contains duplicate executionId '$defExecutionId' in TestDefinitions."
+        }
+
+        $executionToTestId[$defExecutionId] = $defId
     }
 
     $seenExecutionIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -586,8 +722,18 @@ function Assert-TrxEvidence {
             throw "TRX for $ProjectName contains duplicate testId '$testId' ('$testName')."
         }
 
-        if ($definedTestIds.Count -gt 0 -and -not $definedTestIds.Contains($testId)) {
+        if (-not $definedTestIds.Contains($testId)) {
             throw "TRX for $ProjectName contains result row '$testName' whose testId '$testId' is absent from TestDefinitions."
+        }
+
+        $mappedTestId = $null
+        if (-not $executionToTestId.TryGetValue($executionId, [ref]$mappedTestId)) {
+            throw "TRX for $ProjectName contains result row '$testName' whose executionId '$executionId' has no Execution mapping in TestDefinitions."
+        }
+
+        if ($mappedTestId -cne $testId) {
+            throw ("TRX for {0} contains a contradictory execution mapping: executionId '{1}' is defined for testId '{2}' but result row '{3}' claims testId '{4}'." -f
+                $ProjectName, $executionId, $mappedTestId, $testName, $testId)
         }
 
         switch ($rowOutcome) {
@@ -688,13 +834,13 @@ function Assert-TrxEvidence {
     }
 
     # Exact expected Phase A inventory per assembly and execution mode. The two administrator-backed tests
-    # are excluded by name from every Phase A invocation, so the full integration inventory is 142, not 144.
-    # Phase B adds those 2 back: 142 + 2 = 144 unique integration tests, 237 unique tests overall.
+    # are excluded by name from every Phase A invocation, so the full integration inventory is 149, not 151.
+    # Phase B adds those 2 back: 149 + 2 = 151 unique integration tests, 244 unique tests overall.
     $expectedTotal = switch ($ProjectName) {
         'Finvia.UnitTests' { 49 }
         'Finvia.ArchitectureTests' { 30 }
         'Finvia.AcceptanceTests' { 14 }
-        'Finvia.IntegrationTests' { if ($FullSuiteMode) { 142 } else { 58 } }
+        'Finvia.IntegrationTests' { if ($FullSuiteMode) { 149 } else { 60 } }
         default { throw "Unexpected test project '$ProjectName'." }
     }
 
@@ -828,14 +974,16 @@ function Invoke-PhaseA {
 
     .DESCRIPTION
         Never sets, reads or prompts for administrator credentials, and never sets the disposable rollback
-        configuration. The caller supplies the runtime connection string through the process environment
-        before calling this function; nothing here adds a credential.
+        configuration. The caller supplies the exact child environment: the runtime connection string (and
+        the owner string in the separated posture) plus FINVIA_PSQL_PATH. Nothing here adds a credential,
+        and no child inherits one.
     #>
     param(
         [Parameter(Mandatory)][string]$ResultsDirectory,
         [Parameter(Mandatory)][string]$TestFilter,
         [Parameter(Mandatory)][bool]$FullSuiteMode,
-        [Parameter(Mandatory)][bool]$SeparatedRolesMode
+        [Parameter(Mandatory)][bool]$SeparatedRolesMode,
+        [Parameter(Mandatory)][hashtable]$ChildEnvironment
     )
 
     $testProjects = @(
@@ -873,7 +1021,7 @@ function Invoke-PhaseA {
             $testArguments += @('--filter', $TestFilter)
         }
 
-        $projectExitCode = Invoke-DotnetTest -Arguments $testArguments -LogPath $consoleLog
+        $projectExitCode = Invoke-DotnetTest -Arguments $testArguments -LogPath $consoleLog -ChildEnvironment $ChildEnvironment
 
         if (Test-Path -LiteralPath $consoleLog) {
             Get-Content -LiteralPath $consoleLog -Tail 25 | Write-Host
@@ -907,12 +1055,13 @@ function Invoke-AdminEvidencePhase {
     .DESCRIPTION
         A separate, narrowly filtered test-host process. The owner and runtime connection strings are
         removed from the process environment for its whole lifetime, so the child process cannot inherit
-        them, and the disposable rollback configuration is removed as well. The caller sets
-        FINVIA_POSTGRES_ADMIN and FINVIA_PSQL_PATH before calling; both are restored in finally.
+        them, and the disposable rollback configuration is removed as well. The caller supplies the exact
+        child environment, which carries FINVIA_POSTGRES_ADMIN and FINVIA_PSQL_PATH and nothing else.
     #>
     param(
         [Parameter(Mandatory)][string]$ResultsDirectory,
-        [Parameter(Mandatory)][string]$TestFilter
+        [Parameter(Mandatory)][string]$TestFilter,
+        [Parameter(Mandatory)][hashtable]$ChildEnvironment
     )
 
     $scrubbedNames = @(
@@ -945,7 +1094,7 @@ function Invoke-AdminEvidencePhase {
             '--filter', $TestFilter
         )
 
-        $projectExitCode = Invoke-DotnetTest -Arguments $testArguments -LogPath $consoleLog
+        $projectExitCode = Invoke-DotnetTest -Arguments $testArguments -LogPath $consoleLog -ChildEnvironment $ChildEnvironment
 
         if (Test-Path -LiteralPath $consoleLog) {
             Get-Content -LiteralPath $consoleLog -Tail 25 | Write-Host
@@ -969,9 +1118,40 @@ try {
     Write-Host "Evidence: $resultsDirectory"
     Write-Host ("Phase A excludes: {0}" -f ($adminBackedTestNames -join ', '))
 
-    & dotnet build $solution --configuration $Configuration --nologo
-    if ($LASTEXITCODE -ne 0) {
-        throw "dotnet build failed with exit code $LASTEXITCODE."
+    # Revision linkage, captured before anything executes. The tracked tree and index must be clean: evidence
+    # may not claim a commit while the sources that produced it were modified.
+    $lineageBefore = Get-GitLineageState -RepositoryRoot $repoRoot
+    Assert-GitLineageClean -Lineage $lineageBefore -Stage 'before authoritative execution'
+    $gitHead = $lineageBefore.Head
+    $gitTree = $lineageBefore.Tree
+    Write-Host ("Revision: {0} (tree {1}); tracked working tree and index are clean." -f $gitHead, $gitTree)
+
+    $clearedCount = @($clearedSensitiveEnvironment).Count
+    if ($clearedCount -gt 0) {
+        Write-Host ("Sanitised {0} inherited credential/connection variable(s) before launching any process." -f $clearedCount)
+    }
+
+    $buildLog = Join-Path ([System.IO.Path]::GetTempPath()) ("finvia-build-{0}.log" -f [Guid]::NewGuid().ToString('N'))
+    try {
+        $buildResult = Invoke-FinviaSanitizedChildProcess `
+            -FilePath 'dotnet' `
+            -Arguments (ConvertTo-FinviaArgumentString -Arguments @('build', $solution, '--configuration', $Configuration, '--nologo')) `
+            -ChildEnvironment (New-FinviaSanitizedChildEnvironment) `
+            -LogPath $buildLog `
+            -WorkingDirectory $repoRoot
+
+        if (Test-Path -LiteralPath $buildLog) {
+            Get-Content -LiteralPath $buildLog -Tail 10 | Write-Host
+        }
+
+        if ($buildResult.ExitCode -ne 0) {
+            throw ("dotnet build failed with exit code {0}: {1}" -f $buildResult.ExitCode, $buildResult.StandardError)
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $buildLog) {
+            Remove-Item -LiteralPath $buildLog -Force -ErrorAction SilentlyContinue
+        }
     }
 
     $resultsDirectory = New-ConformanceEvidenceDirectory -RootDirectory $artifactsRoot -RunId $runId
@@ -1008,9 +1188,13 @@ try {
             Assert-DatabaseIdentity -User 'finvia_app' -Password $appSecret -ExpectedRole 'finvia_app'
             Assert-SeparatedPosturePreflight -AppPassword $appSecret
 
-            # Process-scoped only: the tests see both, and neither survives this script.
-            $env:FINVIA_POSTGRES_OWNER = $ownerConnectionString
-            $env:FINVIA_POSTGRES = $appConnectionString
+            # Explicit child environment only: the Phase A test hosts see both strings and nothing else,
+            # and neither string is ever written into this process's environment.
+            $phaseAEnvironment = New-FinviaSanitizedChildEnvironment -Additions @{
+                FINVIA_POSTGRES_OWNER = $ownerConnectionString
+                FINVIA_POSTGRES       = $appConnectionString
+                FINVIA_PSQL_PATH      = $PsqlPath
+            }
 
             Write-Host 'Phase A preflight passed: finvia_owner and finvia_app on finvia_test at 127.0.0.1:5432, no elevated privilege.' -ForegroundColor Green
         }
@@ -1026,13 +1210,13 @@ try {
 
             Assert-DatabaseIdentity -User 'finvia_test' -Password $securePassword -ExpectedRole 'finvia_test'
 
-            $env:FINVIA_POSTGRES = $connectionString
+            $phaseAEnvironment = New-FinviaSanitizedChildEnvironment -Additions @{
+                FINVIA_POSTGRES  = $connectionString
+                FINVIA_PSQL_PATH = $PsqlPath
+            }
 
             Write-Host 'Phase A preflight passed: finvia_test database, finvia_test role, no elevated privilege.' -ForegroundColor Green
         }
-
-        # The native ACL and evidence helper tests must use the psql validated above. Never another install.
-        $env:FINVIA_PSQL_PATH = $PsqlPath
 
         Write-Host ''
         Write-Host '--- Phase A: owner/runtime conformance, no administrator credentials ---' -ForegroundColor Cyan
@@ -1040,7 +1224,8 @@ try {
             -ResultsDirectory $resultsDirectory `
             -TestFilter $phaseAFilter `
             -FullSuiteMode ([bool]$FullSuite) `
-            -SeparatedRolesMode ([bool]$SeparatedRoles)
+            -SeparatedRolesMode ([bool]$SeparatedRoles) `
+            -ChildEnvironment $phaseAEnvironment
     }
 
     if ($runPhaseB) {
@@ -1054,12 +1239,19 @@ try {
 
         Assert-AdministratorIdentity -Password $adminSecret
 
-        $env:FINVIA_POSTGRES_ADMIN = New-ConnectionString -User 'postgres' -Password $adminSecret
-        $env:FINVIA_PSQL_PATH = $PsqlPath
+        # One credential, one phase, one child process: the administrator connection string exists only in
+        # the environment dictionary of the narrowly filtered Phase B test host.
+        $phaseBEnvironment = New-FinviaSanitizedChildEnvironment -Additions @{
+            FINVIA_POSTGRES_ADMIN = (New-ConnectionString -User 'postgres' -Password $adminSecret)
+            FINVIA_PSQL_PATH      = $PsqlPath
+        }
 
         Write-Host 'Phase B preflight passed: postgres on finvia_test at 127.0.0.1:5432.' -ForegroundColor Green
 
-        $records += Invoke-AdminEvidencePhase -ResultsDirectory $resultsDirectory -TestFilter $phaseBFilter
+        $records += Invoke-AdminEvidencePhase `
+            -ResultsDirectory $resultsDirectory `
+            -TestFilter $phaseBFilter `
+            -ChildEnvironment $phaseBEnvironment
     }
 
     $evidenceRecords = @()
@@ -1080,10 +1272,25 @@ try {
             -Posture $postureLabel
     }
 
+    # Revision linkage is verified again before success is published, so evidence can never claim a
+    # revision while the tracked sources that produced it had moved.
+    $lineageAfter = Get-GitLineageState -RepositoryRoot $repoRoot
+    Assert-GitLineageUnchanged -Before $lineageBefore -After $lineageAfter
+
     $runManifest = [ordered]@{
         generatedAtUtc = (Get-Date).ToUniversalTime().ToString('o')
         gitHead        = $gitHead
         gitTree        = $gitTree
+        lineage        = [ordered]@{
+            head                   = $lineageAfter.Head
+            tree                   = $lineageAfter.Tree
+            trackedTreeCleanBefore = $lineageBefore.TrackedTreeClean
+            trackedTreeCleanAfter  = $lineageAfter.TrackedTreeClean
+            headUnchanged          = ($lineageAfter.Head -ceq $lineageBefore.Head)
+            treeUnchanged          = ($lineageAfter.Tree -ceq $lineageBefore.Tree)
+            untrackedFilesExcluded = $true
+            attestation            = 'Git metadata links this evidence to the revision that produced it; it is not a cryptographic attestation of the executing process.'
+        }
         configuration  = $Configuration
         phases         = @(
             if ($runPhaseA) { 'A' }
@@ -1131,17 +1338,10 @@ finally {
 
     $allocations.Clear()
 
-    [Environment]::SetEnvironmentVariable('FINVIA_POSTGRES', $previousPostgres, 'Process')
-    [Environment]::SetEnvironmentVariable('FINVIA_POSTGRES_OWNER', $previousOwnerPostgres, 'Process')
-    [Environment]::SetEnvironmentVariable('FINVIA_POSTGRES_ADMIN', $previousAdminPostgres, 'Process')
-    [Environment]::SetEnvironmentVariable('PGPASSWORD', $previousPgPassword, 'Process')
+    # Restored only now, after every child process has exited, so a restored credential can never reach a
+    # later child. Nothing after this starts a process.
+    Restore-FinviaSensitiveEnvironment -Snapshot $previousSensitiveEnvironment -Target 'Process'
     [Environment]::SetEnvironmentVariable('FINVIA_PSQL_PATH', $previousPsqlPathVariable, 'Process')
-    [Environment]::SetEnvironmentVariable('FINVIA_POSTGRES_DISPOSABLE', $previousDisposable, 'Process')
-    [Environment]::SetEnvironmentVariable('FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED', $previousDisposableAuthorization, 'Process')
-
-    if (Test-Path -LiteralPath $stderrFile) {
-        Remove-Item -LiteralPath $stderrFile -Force -ErrorAction SilentlyContinue
-    }
 }
 
 exit $exitCode

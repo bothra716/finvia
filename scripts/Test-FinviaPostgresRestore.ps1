@@ -235,6 +235,37 @@ function Test-DigestInventory {
     }
 }
 
+function Assert-AclGrantableBoolean {
+    <#
+    .SYNOPSIS
+        Requires isGrantable to be an actual JSON boolean, in native and supplied ACL tuples alike.
+
+    .DESCRIPTION
+        PostgreSQL's aclexplode emits a real boolean, and a canonical tuple set is JSON, so "true", 1,
+        an empty array, an object, a missing property and null are all malformed evidence rather than
+        truthy or falsy values. Nothing here coerces: a string is never converted to a boolean.
+    #>
+    param(
+        [Parameter(Mandatory)]$Tuple,
+        [Parameter(Mandatory)][string]$ObjectLabel,
+        [Parameter(Mandatory)][string]$Origin
+    )
+
+    $property = $Tuple.PSObject.Properties['isGrantable']
+    if ($null -eq $property) {
+        throw "Malformed ACL tuple on '$ObjectLabel': $Origin tuple is missing isGrantable."
+    }
+
+    $value = $property.Value
+    if ($value -is [bool]) {
+        return
+    }
+
+    $actualType = if ($null -eq $value) { 'null' } else { $value.GetType().Name }
+    throw ("Malformed ACL tuple on '{0}': {1} isGrantable must be a JSON boolean, got {2} ('{3}')." -f
+        $ObjectLabel, $Origin, $actualType, [string]$value)
+}
+
 function Resolve-ObjectAclTuples {
     param(
         [Parameter(Mandatory)]$Entry,
@@ -272,6 +303,7 @@ function Resolve-ObjectAclTuples {
                 ($null -eq $tp.PSObject.Properties['isGrantable'])) {
                 throw "Malformed ACL tuple on '$ObjectLabel'."
             }
+            Assert-AclGrantableBoolean -Tuple $tp -ObjectLabel $ObjectLabel -Origin 'supplied aclTuples'
         }
         $sorted = @($Entry.aclTuples | Sort-Object grantor, granteeKind, grantee, privilegeType, isGrantable)
         return [pscustomobject]@{ AclState = $aclState; Tuples = $sorted }
@@ -342,6 +374,7 @@ ROLLBACK;
             ($null -eq $tp.PSObject.Properties['isGrantable'])) {
             throw "PostgreSQL-native legacy ACL canonicalization returned unexpected tuple shape for '$ObjectLabel'."
         }
+        Assert-AclGrantableBoolean -Tuple $tp -ObjectLabel $ObjectLabel -Origin 'PostgreSQL-native aclexplode output'
     }
     $sorted = @($parsedList | Sort-Object grantor, granteeKind, grantee, privilegeType, isGrantable)
     return [pscustomobject]@{ AclState = 'legacy_non_empty'; Tuples = $sorted }

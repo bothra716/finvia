@@ -199,6 +199,66 @@ public sealed class VerificationScriptTests
         Assert.Contains("EntryCountReconciled=False", mismatchOut, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void New_DisposableChildEnvironment_confines_inherited_credentials_and_requires_authorization()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"finvia-disposable-env-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var disposableScript = FindScriptPath("test-disposable-rollback.ps1");
+            var helperPath = Path.Combine(Path.GetDirectoryName(disposableScript)!, "FinviaChildProcess.ps1");
+            var harnessPath = Path.Combine(tempDir, "disposable-env.ps1");
+
+            var escapedScript = disposableScript.Replace("'", "''", StringComparison.Ordinal);
+            var escapedHelper = helperPath.Replace("'", "''", StringComparison.Ordinal);
+            var escapedHarness = harnessPath.Replace("'", "''", StringComparison.Ordinal);
+
+            File.WriteAllText(harnessPath, string.Join(Environment.NewLine,
+                "$ErrorActionPreference = 'Stop'",
+                $". '{escapedHelper}'",
+                $"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{escapedScript}', [ref]$null, [ref]$null)",
+                "$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'New-DisposableChildEnvironment' }, $true)",
+                "if ($null -eq $fn) { throw 'New-DisposableChildEnvironment not found' }",
+                ". ([scriptblock]::Create($fn.Extent.Text))",
+                "$disposableAuthorizationPhrase = 'I_APPROVE_DISPOSABLE_ROLLBACK_ON_finvia_disposable_m1'",
+                // Synthetic sentinels: the workflow itself is never executed by this test.
+                "$env:FINVIA_POSTGRES_ADMIN = 'ZZADMINTOKEN'",
+                "$env:FINVIA_POSTGRES = 'ZZRUNTIMETOKEN'",
+                "$env:FINVIA_POSTGRES_OWNER = 'ZZOWNERTOKEN'",
+                "[Environment]::SetEnvironmentVariable('PGPASSWORD', 'ZZPGPROBETOKEN')",
+                "$null = Clear-FinviaInheritedCredentialEnvironment",
+                "$environment = New-DisposableChildEnvironment -DisposableConnectionString 'Host=127.0.0.1;Port=5432;Database=finvia_disposable_m1;Username=finvia_owner' -AuthorizationToken $disposableAuthorizationPhrase",
+                "if ($environment['FINVIA_POSTGRES_DISPOSABLE'] -notmatch 'Database=finvia_disposable_m1') { throw 'The disposable connection string was not passed.' }",
+                "if ($environment['FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED'] -cne $disposableAuthorizationPhrase) { throw 'The authorization token was not passed.' }",
+                "foreach ($name in @('FINVIA_POSTGRES_ADMIN', 'FINVIA_POSTGRES', 'FINVIA_POSTGRES_OWNER', 'PGPASSWORD')) { if ($environment.ContainsKey($name)) { throw ('The disposable environment carries ' + $name) } }",
+                "$message = ''",
+                "try { $null = New-DisposableChildEnvironment -DisposableConnectionString 'Host=127.0.0.1;Port=5432;Database=finvia_disposable_m1;Username=finvia_owner' -AuthorizationToken 'wrong-phrase' } catch { $message = $_.Exception.Message }",
+                "if ($message -notmatch 'explicit disposable authorization token') { throw ('An unapproved token was accepted: ' + $message) }",
+                "$message = ''",
+                "try { $null = New-DisposableChildEnvironment -DisposableConnectionString 'Host=127.0.0.1;Port=5432;Database=finvia_test;Username=finvia_owner' -AuthorizationToken $disposableAuthorizationPhrase } catch { $message = $_.Exception.Message }",
+                "if ($message -notmatch 'Database=finvia_disposable_m1') { throw ('An unrelated database was accepted: ' + $message) }",
+                "Write-Output 'DISPOSABLE_ENVIRONMENT_ISOLATION_OK'"), Encoding.UTF8);
+
+            var (exitCode, output) = RunPowerShell(string.Join("; ",
+                "$ErrorActionPreference = 'Stop'",
+                $"& '{escapedHarness}'"));
+
+            Assert.True(exitCode == 0, $"Expected exit 0 isolating the disposable environment, got {exitCode}: {output}");
+            Assert.Contains("DISPOSABLE_ENVIRONMENT_ISOLATION_OK", output, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
     private static (int ExitCode, string Output) RunImportValidatedCompanyIds(string[] lines, int expectedCount)
     {
         var scriptPath = FindScriptPath("verify-historical-audit.ps1");

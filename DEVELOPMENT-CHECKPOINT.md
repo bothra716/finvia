@@ -61,11 +61,24 @@ runtime credentials (`finvia_app` on `finvia_test` at 127.0.0.1:5432, verified f
 runs only those two tests in a separate, narrowly filtered test host, verifies the administrator identity
 first, and removes the owner and runtime connection strings for its whole lifetime.
 
-Current inventory: Phase A `235` (`49` unit, `30` architecture, `14` acceptance, `142` integration), Phase B
-`2`, `237` unique. Phase A skips `13` in the single-role posture and `0` in the separated posture; Phase B
-skips nothing. TRX counts are normalised from the actual result rows because the xUnit adapter reports a skip
-by reducing `Counters.executed` and leaving `Counters.notExecuted` at `0`; raw counters are retained verbatim
-next to each unmodified TRX in `trx-evidence.json`.
+Current inventory: Phase A `242` (`49` unit, `30` architecture, `14` acceptance, `149` integration), Phase B
+`2`, `244` unique. Phase A skips `34` in the single-role posture (`13` role-separation plus `21` that need the
+live PostgreSQL runtime/owner connection) and `0` in the separated posture; Phase B skips nothing. TRX counts
+are normalised from the actual result rows because the xUnit adapter reports a skip by reducing
+`Counters.executed` and leaving `Counters.notExecuted` at `0`; raw counters are retained verbatim next to each
+unmodified TRX in `trx-evidence.json`. `TestDefinitions` are mandatory and every result row must resolve to a
+unique definition id and `Execution` mapping.
+
+Child processes never inherit credentials. `scripts/FinviaChildProcess.ps1` captures and removes every
+`FINVIA_POSTGRES*`, `PG*` and `ConnectionStrings__*` variable before the build starts, then gives each child an
+explicit environment: none for build/preflight, the runtime (and owner) string for Phase A, only
+`FINVIA_POSTGRES_ADMIN` for Phase B. `scripts/test-disposable-rollback.ps1` uses the same helper and validates
+its disposable connection string and authorization token in `New-DisposableChildEnvironment`.
+
+Authoritative evidence requires a clean tracked tree and index, captures `HEAD` and the `HEAD` tree before
+execution, and verifies both plus tracked cleanliness again before publishing success; those checks are
+recorded in `run-evidence.json`. Git metadata is revision linkage, not a cryptographic attestation of the
+executing process.
 
 | Measure | Result |
 |:--|:--|
@@ -297,7 +310,7 @@ script. It has not been executed either.
   - *Unavailable contemporaneous evidence*: No contemporaneous shell transcript or pre-reset diagnostic log of the reset command itself is preserved in the repository.
 - **Copilot `4ecb15a` review remediation**:
   - `PostgresRuntimeTests.A_forged_audit_entry_breaks_the_chain_on_postgresql` now inserts the forged `AuditEvent` and runs broken-chain verification inside a rollback-only transaction, then independently verifies the persisted chain remains valid after rollback (`IsValid = true`, `Entries = 1`, `FirstBrokenSeq = null`).
-  - `scripts/run-conformance.ps1` now creates unique `<UTC>-<8-char-GUID>` evidence directories, refuses directory reuse, reconciles TRX `<Counters>` against `<UnitTestResult>` rows (rejecting missing, incomplete, duplicate, or contradictory evidence), and enforces exact per-mode expected test counts (`235` in Phase A `-FullSuite` plus `2` in Phase B, `237` unique).
+  - `scripts/run-conformance.ps1` now creates unique `<UTC>-<8-char-GUID>` evidence directories, refuses directory reuse, reconciles TRX `<Counters>` against `<UnitTestResult>` rows (rejecting missing, incomplete, duplicate, or contradictory evidence), and enforces exact per-mode expected test counts (`242` in Phase A `-FullSuite` plus `2` in Phase B, `244` unique).
 - **Remaining M1 closure gates**:
   - Cline's backup/restore verification work (`m1/cline-backup` in `C:\Users\mukes\finvia-cline`).
   - Owner-executed separated-role PostgreSQL conformance rerun after this remediation commit.

@@ -287,8 +287,9 @@ separate invocations.
   credentials (`finvia_app` on `finvia_test` at 127.0.0.1:5432). The test asserts the connected database, the
   connected user, the server address and port actually reached, `transaction_read_only = on`, and that the
   role holds neither `SUPERUSER` nor `BYPASSRLS`.
-- Exports only `FINVIA_POSTGRES`, `FINVIA_POSTGRES_OWNER` and `FINVIA_PSQL_PATH` (`FINVIA_PSQL_PATH` is the
-  validated `-PsqlPath`, so no test rediscovers another installation).
+- Gives its test hosts an explicit environment containing only `FINVIA_POSTGRES`, `FINVIA_POSTGRES_OWNER`
+  (separated posture) and `FINVIA_PSQL_PATH` (the validated `-PsqlPath`, so no test rediscovers another
+  installation). Nothing is written into the runner's own environment and nothing is inherited.
 
 ### Phase B — administrator-backed evidence, strictly read-only
 
@@ -300,21 +301,24 @@ separate invocations.
 - Prompts for the `postgres` password, then proves it authenticates `postgres` (superuser) on `finvia_test`
   at 127.0.0.1:5432 before anything runs.
 - Runs one separate, narrowly filtered test-host process containing only the two administrator-backed tests.
-- Removes `FINVIA_POSTGRES`, `FINVIA_POSTGRES_OWNER`, `FINVIA_POSTGRES_DISPOSABLE` and
-  `FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED` from the process environment for the whole phase, so the child
-  process cannot inherit the owner or runtime connection strings.
+- Gives that test host an explicit environment containing only `FINVIA_POSTGRES_ADMIN` and
+  `FINVIA_PSQL_PATH`; the owner and runtime connection strings are not in it.
+- Defensively removes `FINVIA_POSTGRES`, `FINVIA_POSTGRES_OWNER`, `FINVIA_POSTGRES_DISPOSABLE` and
+  `FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED` from the process environment for the whole phase as well.
 
 ### Expected inventory and terminal outcomes
 
 | Phase | Unit | Architecture | Acceptance | Integration | Total | Skipped |
 |:--|--:|--:|--:|--:|--:|--:|
-| A, separated (`-FullSuite`) | 49 | 30 | 14 | 142 | 235 | 0 |
-| A, single role (`-FullSuite`) | 49 | 30 | 14 | 142 | 235 | 13 |
+| A, separated (`-FullSuite`) | 49 | 30 | 14 | 149 | 242 | 0 |
+| A, single role (`-FullSuite`) | 49 | 30 | 14 | 149 | 242 | 34 |
+| A, focused (`~Postgres`) | — | — | — | 60 | 60 | 34 |
 | B | — | — | — | 2 | 2 | 0 |
-| Unique across A and B | 49 | 30 | 14 | 144 | 237 | — |
+| Unique across A and B | 49 | 30 | 14 | 151 | 244 | — |
 
-The 13 Phase A skips in the single-role posture are the role-separation tests, which need a boundary that
-does not exist in one role. Phase B skips nothing by construction: its two tests require exactly the
+The 34 Phase A skips in the single-role posture are the 13 role-separation tests, which need a boundary that
+does not exist in one role, plus the 21 tests that need the live PostgreSQL runtime/owner connection that
+posture is not given here. Phase B skips nothing by construction: its two tests require exactly the
 credentials the phase supplies, so a skip there fails the run. Zero failures and zero unexplained skips are
 required in both phases.
 
@@ -332,16 +336,51 @@ rejects genuine inconsistencies: a duplicate `executionId` or `testId`, a `testI
 `TestDefinitions`, an unknown or disallowed outcome, `Counters.total` differing from the result-row count,
 `Counters.passed` or `Counters.failed` differing from the matching rows, row outcomes not summing to
 `Counters.total`, `Counters.executed` differing from passed + failed rows, or a non-zero
-`Counters.notExecuted` that disagrees with the rows. `run-evidence.json` at the run root records the git
-revision, tree, phases run and per-assembly normalised counts.
+`Counters.notExecuted` that disagrees with the rows. `TestDefinitions` are mandatory: the runner rejects a
+missing `TestDefinitions` element, an empty definition set beside non-empty results, a definition with a
+missing or non-GUID id, a duplicate definition id, a result row whose `testId` is undefined, and a result row
+whose `executionId` either has no `Execution` mapping or maps to a different `testId`. `run-evidence.json` at
+the run root records the git revision, tree, phases run and per-assembly normalised counts.
+
+### Credential isolation of child processes
+
+`scripts/FinviaChildProcess.ps1` owns the child-process plumbing for both the conformance runner and the
+guarded disposable rollback workflow. Nothing relies on a credential being absent from the caller's
+evironment:
+
+- Every credential-bearing or connection-override variable (`FINVIA_POSTGRES*`, every `PG*` variable
+  including `PGPASSWORD`, `PGPASSFILE`, `PGHOST`, `PGSSLMODE`, and `ConnectionStrings__*`) is captured, then
+  removed from the runner's process environment before the build, which is the first child it starts.
+- Each child is started with an explicit environment dictionary: the caller's environment minus those names,
+  plus only the additions that one operation is authorised to see. A build or preflight receives none; Phase A
+  receives its runtime/owner string; Phase B receives only `FINVIA_POSTGRES_ADMIN`.
+- `psql` receives `PGPASSWORD` in its own explicit environment for one query, so no other child can observe
+  it. No password is ever placed on a command line.
+- The caller's values are restored in `finally`, after every child has exited, so a restored credential can
+  never reach a later process.
+
+`scripts/test-disposable-rollback.ps1` uses the same helper. Its test host receives only
+`FINVIA_POSTGRES_DISPOSABLE` and `FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED`, built and validated by
+`New-DisposableChildEnvironment`, which refuses anything but `Database=finvia_disposable_m1` and the exact
+authorization token. Its database identity, empty-schema, ownership, privilege and evidence checks are
+unchanged.
+
+### Revision linkage
+
+Before executing anything, the runner requires `git status --porcelain --untracked-files=no` to be empty (a
+clean tracked tree and index) and captures `HEAD` and the `HEAD` tree. It verifies the tracked tree is still
+clean and that `HEAD` and the tree are unchanged before it publishes success, and records head, tree,
+`trackedTreeCleanBefore`, `trackedTreeCleanAfter`, `headUnchanged` and `treeUnchanged` in `run-evidence.json`.
+Untracked files are ignored, never staged, never removed. This is revision linkage: it ties evidence to the
+commit that produced it, and is not a cryptographic attestation of the process that executed the tests.
 
 ### Cleanup guarantees
 
-Every variable the runner sets is restored or cleared in `finally`, including `FINVIA_PSQL_PATH` and both
-disposable variables. Inherited `FINVIA_POSTGRES_DISPOSABLE` and `FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED` are
-cleared before any test host starts, so neither phase can reach the destructive disposable rollback branch;
-the separately guarded `scripts/test-disposable-rollback.ps1` workflow is unaffected. Passwords are read with
-`Read-Host -AsSecureString`, never placed on a command line, never printed, and freed with `ZeroFreeBSTR`.
+Every credential and connection variable the caller exported is restored in `finally`, and every disposable
+setting is removed from child environments entirely, so neither phase can reach the destructive disposable
+rollback branch; the separately guarded `scripts/test-disposable-rollback.ps1` workflow is unaffected.
+Passwords are read with `Read-Host -AsSecureString`, never placed on a command line, never printed, and freed
+with `ZeroFreeBSTR`.
 
 Remaining limitation: a connection string still travels through the process environment of the test host the
 runner starts, so a process running as the same account could read it while a phase is in progress. Phase B

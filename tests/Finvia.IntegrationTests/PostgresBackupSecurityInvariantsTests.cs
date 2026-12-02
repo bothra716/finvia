@@ -171,6 +171,113 @@ public sealed class PostgresBackupSecurityInvariantsTests
         }
     }
 
+    [SkippableFact]
+    public void Postgres_restore_rejects_non_boolean_isGrantable_in_supplied_acl_tuples()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "PowerShell 5.1 helper harness requires Windows.");
+
+        var tempDir = CreateTempDirectory("f01-grantable-supplied");
+        try
+        {
+            var helpersPath = EmitRestoreHelpers(tempDir);
+            var harnessPath = Path.Combine(tempDir, "f01-grantable-supplied.ps1");
+            File.WriteAllText(harnessPath, string.Join(Environment.NewLine,
+                "$ErrorActionPreference = 'Stop'",
+                "$PsqlPath = 'psql'; $ExpectedServerAddr = '127.0.0.1'",
+                $". '{Escape(helpersPath)}'",
+                "function Assert-GrantableRejected($value, $label) {",
+                "  $tuple = [pscustomobject]@{ grantor='finvia_owner'; granteeKind='role'; grantee='finvia_owner'; privilegeType='SELECT'; isGrantable=$value }",
+                "  $err = ''",
+                "  try { $null = Resolve-ObjectAclTuples -Entry ([pscustomobject]@{ aclTuples=@($tuple) }) -ObjectLabel 'probe' } catch { $err = $_.Exception.Message }",
+                "  if ($err -notmatch 'must be a JSON boolean') { throw ('{0} was not rejected as non-boolean: {1}' -f $label, $err) }",
+                "}",
+                "Assert-GrantableRejected 'true' 'the string true'",
+                "Assert-GrantableRejected 'false' 'the string false'",
+                "Assert-GrantableRejected 1 'the number 1'",
+                "Assert-GrantableRejected 0 'the number 0'",
+                "Assert-GrantableRejected @() 'an empty array'",
+                "Assert-GrantableRejected @($true) 'an array holding a boolean'",
+                "Assert-GrantableRejected ([pscustomobject]@{ value=$true }) 'an object'",
+                "Assert-GrantableRejected $null 'null'",
+                "function Assert-GrantableAccepted($value, $label) {",
+                "  $tuple = [pscustomobject]@{ grantor='finvia_owner'; granteeKind='role'; grantee='finvia_owner'; privilegeType='SELECT'; isGrantable=$value }",
+                "  $resolved = Resolve-ObjectAclTuples -Entry ([pscustomobject]@{ aclTuples=@($tuple) }) -ObjectLabel $label",
+                "  if (@($resolved.Tuples).Count -ne 1) { throw ('{0} did not resolve to one tuple' -f $label) }",
+                "}",
+                "Assert-GrantableAccepted $true 'boolean true'",
+                "Assert-GrantableAccepted $false 'boolean false'",
+                "Write-Output 'F01_GRANTABLE_SUPPLIED_OK'"), Encoding.UTF8);
+
+            var (exitCode, output) = RunScript(harnessPath, []);
+            Assert.True(exitCode == 0, $"F01 supplied isGrantable harness failed: {output}");
+            Assert.Contains("F01_GRANTABLE_SUPPLIED_OK", output, StringComparison.Ordinal);
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDir);
+        }
+    }
+
+    [SkippableFact]
+    public void Postgres_restore_rejects_non_boolean_isGrantable_in_native_acl_parser_output()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "PowerShell 5.1 helper harness requires Windows.");
+
+        var tempDir = CreateTempDirectory("f01-grantable-native");
+        try
+        {
+            var helpersPath = EmitRestoreHelpers(tempDir);
+            var mockScript = Path.Combine(tempDir, "psql-grantable-mock.ps1");
+            File.WriteAllText(mockScript, string.Join(Environment.NewLine,
+                "$ErrorActionPreference = 'Stop'",
+                "switch ($env:FINVIA_MOCK_GRANTABLE_MODE) {",
+                "  'string' { Write-Output '[{\"grantor\":\"finvia_owner\",\"granteeKind\":\"role\",\"grantee\":\"finvia_owner\",\"privilegeType\":\"SELECT\",\"isGrantable\":\"true\"}]'; exit 0 }",
+                "  'number' { Write-Output '[{\"grantor\":\"finvia_owner\",\"granteeKind\":\"role\",\"grantee\":\"finvia_owner\",\"privilegeType\":\"SELECT\",\"isGrantable\":1}]'; exit 0 }",
+                "  'array' { Write-Output '[{\"grantor\":\"finvia_owner\",\"granteeKind\":\"role\",\"grantee\":\"finvia_owner\",\"privilegeType\":\"SELECT\",\"isGrantable\":[true]}]'; exit 0 }",
+                "  'object' { Write-Output '[{\"grantor\":\"finvia_owner\",\"granteeKind\":\"role\",\"grantee\":\"finvia_owner\",\"privilegeType\":\"SELECT\",\"isGrantable\":{\"value\":true}}]'; exit 0 }",
+                "  'null' { Write-Output '[{\"grantor\":\"finvia_owner\",\"granteeKind\":\"role\",\"grantee\":\"finvia_owner\",\"privilegeType\":\"SELECT\",\"isGrantable\":null}]'; exit 0 }",
+                "  'true' { Write-Output '[{\"grantor\":\"finvia_owner\",\"granteeKind\":\"role\",\"grantee\":\"finvia_owner\",\"privilegeType\":\"SELECT\",\"isGrantable\":true}]'; exit 0 }",
+                "  default { Write-Output '[{\"grantor\":\"finvia_owner\",\"granteeKind\":\"role\",\"grantee\":\"finvia_owner\",\"privilegeType\":\"SELECT\",\"isGrantable\":false}]'; exit 0 }",
+                "}"), Encoding.UTF8);
+
+            var mockPsql = Path.Combine(tempDir, "psql.cmd");
+            File.WriteAllText(mockPsql,
+                "@echo off\r\n" +
+                "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0psql-grantable-mock.ps1\" %*\r\n" +
+                "exit /b %ERRORLEVEL%\r\n",
+                Encoding.ASCII);
+
+            var harnessPath = Path.Combine(tempDir, "f01-grantable-native.ps1");
+            File.WriteAllText(harnessPath, string.Join(Environment.NewLine,
+                "$ErrorActionPreference = 'Stop'",
+                "$PsqlPath = 'psql'; $ExpectedServerAddr = '127.0.0.1'",
+                $". '{Escape(helpersPath)}'",
+                "function Assert-NativeGrantableRejected($mode, $label) {",
+                "  $env:FINVIA_MOCK_GRANTABLE_MODE = $mode",
+                "  $err = ''",
+                $"  try {{ $null = Resolve-ObjectAclTuples -Entry ([pscustomobject]@{{ acl='finvia_owner=arwdDxtm/finvia_owner' }}) -ObjectLabel 'probe' -PsqlPath '{Escape(mockPsql)}' }} catch {{ $err = $_.Exception.Message }}",
+                "  if ($err -notmatch 'must be a JSON boolean') { throw ('{0} was not rejected as non-boolean: {1}' -f $label, $err) }",
+                "}",
+                "Assert-NativeGrantableRejected 'string' 'a native string true'",
+                "Assert-NativeGrantableRejected 'number' 'a native number'",
+                "Assert-NativeGrantableRejected 'array' 'a native array'",
+                "Assert-NativeGrantableRejected 'object' 'a native object'",
+                "Assert-NativeGrantableRejected 'null' 'native null'",
+                "$env:FINVIA_MOCK_GRANTABLE_MODE = 'true'",
+                $"$grantable = Resolve-ObjectAclTuples -Entry ([pscustomobject]@{{ acl='finvia_owner=arwdDxtm/finvia_owner' }}) -ObjectLabel 'probe' -PsqlPath '{Escape(mockPsql)}'",
+                "if (@($grantable.Tuples).Count -ne 1 -or $grantable.Tuples[0].isGrantable -ne $true) { throw 'Native boolean true was not preserved' }",
+                "Write-Output 'F01_GRANTABLE_NATIVE_OK'"), Encoding.UTF8);
+
+            var (exitCode, output) = RunScript(harnessPath, []);
+            Assert.True(exitCode == 0, $"F01 native isGrantable harness failed: {output}");
+            Assert.Contains("F01_GRANTABLE_NATIVE_OK", output, StringComparison.Ordinal);
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDir);
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------
     // F02 — VerifyExistingOnly + RemappedOwner
     // ---------------------------------------------------------------------------------------------

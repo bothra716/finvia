@@ -33,6 +33,17 @@ $integrationProject = Join-Path $repoRoot 'tests/Finvia.IntegrationTests/Finvia.
 $runStamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture)
 $evidenceDir = Join-Path $repoRoot "artifacts/postgres-disposable/$runStamp"
 
+$childProcessHelper = Join-Path $PSScriptRoot 'FinviaChildProcess.ps1'
+if (-not (Test-Path -LiteralPath $childProcessHelper)) {
+    throw "FinviaChildProcess.ps1 was not found at '$childProcessHelper'; it carries the credential-sanitised child-process plumbing."
+}
+
+. $childProcessHelper
+
+# The only token that may activate the destructive branch. It is written into the environment of exactly
+# one child process, by New-DisposableChildEnvironment, and nowhere else.
+$disposableAuthorizationPhrase = 'I_APPROVE_DISPOSABLE_ROLLBACK_ON_finvia_disposable_m1'
+
 if (-not (Test-Path -LiteralPath $integrationProject)) {
     throw "Finvia.IntegrationTests.csproj was not found at '$integrationProject'."
 }
@@ -46,11 +57,10 @@ if ($protected -contains $Database.ToLowerInvariant() -or $Database -ne 'finvia_
     throw "Refusing target database '$Database'. This script targets only 'finvia_disposable_m1'."
 }
 
-$previousDisposable = [Environment]::GetEnvironmentVariable('FINVIA_POSTGRES_DISPOSABLE', 'Process')
-$previousAuthorized = [Environment]::GetEnvironmentVariable('FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED', 'Process')
-$previousPostgres = [Environment]::GetEnvironmentVariable('FINVIA_POSTGRES', 'Process')
-$previousOwnerPostgres = [Environment]::GetEnvironmentVariable('FINVIA_POSTGRES_OWNER', 'Process')
-$previousPgPassword = [Environment]::GetEnvironmentVariable('PGPASSWORD', 'Process')
+# Every inherited credential, connection override and disposable setting is captured here and then removed
+# before any child process starts, so the test host can never see an unrelated credential.
+$previousSensitiveEnvironment = Get-FinviaSensitiveEnvironment -Target 'Process'
+$null = Clear-FinviaInheritedCredentialEnvironment -Target 'Process'
 
 $allocations = New-Object System.Collections.Generic.List[IntPtr]
 $stderrFile = Join-Path ([System.IO.Path]::GetTempPath()) ("finvia-disposable-psql-{0}.err" -f [Guid]::NewGuid().ToString('N'))
@@ -78,6 +88,36 @@ function New-ConnectionString {
     $builder['Username'] = $User
     $builder['Password'] = ConvertFrom-SecureStringToPlain -Secret $Password
     return $builder.ConnectionString
+}
+
+function New-DisposableChildEnvironment {
+    <#
+    .SYNOPSIS
+        Builds the exact child environment that may activate the destructive disposable branch.
+
+    .DESCRIPTION
+        The environment carries the validated disposable connection string and the authorization token and
+        nothing else: every inherited administrator, owner, runtime, PGPASSWORD or libpq override has
+        already been removed and is not re-added here. Both inputs are validated before the dictionary is
+        built, so a caller cannot activate the branch with an unrelated database or an unapproved token.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$DisposableConnectionString,
+        [Parameter(Mandatory)][string]$AuthorizationToken
+    )
+
+    if ($AuthorizationToken -cne $disposableAuthorizationPhrase) {
+        throw 'Refusing to build the disposable test-host environment without the explicit disposable authorization token.'
+    }
+
+    if ($DisposableConnectionString -notmatch '(^|;)Database=finvia_disposable_m1(;|$)') {
+        throw 'Refusing to build the disposable test-host environment for a connection string that does not name Database=finvia_disposable_m1.'
+    }
+
+    return New-FinviaSanitizedChildEnvironment -Additions @{
+        FINVIA_POSTGRES_DISPOSABLE            = $DisposableConnectionString
+        FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED = $AuthorizationToken
+    }
 }
 
 function Assert-DisposableEvidence {
@@ -218,50 +258,55 @@ END
 
         Write-Host 'Preflight passed: finvia_disposable_m1 is empty and owned by finvia_owner.' -ForegroundColor Green
 
-        & dotnet build $integrationProject --configuration $Configuration --no-restore -m:1 -p:UseSharedCompilation=false
-        if ($LASTEXITCODE -ne 0) {
-            throw "dotnet build failed with exit code $LASTEXITCODE."
+        $buildLog = Join-Path ([System.IO.Path]::GetTempPath()) ("finvia-disposable-build-{0}.log" -f [Guid]::NewGuid().ToString('N'))
+        try {
+            $buildResult = Invoke-FinviaSanitizedChildProcess `
+                -FilePath 'dotnet' `
+                -Arguments (ConvertTo-FinviaArgumentString -Arguments @(
+                    'build', $integrationProject, '--configuration', $Configuration, '--no-restore',
+                    '-m:1', '-p:UseSharedCompilation=false')) `
+                -ChildEnvironment (New-FinviaSanitizedChildEnvironment) `
+                -LogPath $buildLog `
+                -WorkingDirectory $repoRoot
+
+            if ($buildResult.ExitCode -ne 0) {
+                throw ("dotnet build failed with exit code {0}: {1}" -f $buildResult.ExitCode, $buildResult.StandardError)
+            }
+        }
+        finally {
+            if (Test-Path -LiteralPath $buildLog) {
+                Remove-Item -LiteralPath $buildLog -Force -ErrorAction SilentlyContinue
+            }
         }
 
         New-Item -ItemType Directory -Path $evidenceDir -Force | Out-Null
         $trxPath = Join-Path $evidenceDir 'DisposableRollback.trx'
         $consoleLog = Join-Path $evidenceDir 'console.log'
 
-        # Strip any inherited protected database connections from the test subprocess environment.
-        Remove-Item Env:FINVIA_POSTGRES, Env:FINVIA_POSTGRES_OWNER -ErrorAction SilentlyContinue
-        $env:FINVIA_POSTGRES_DISPOSABLE = New-ConnectionString -User 'finvia_owner' -Password $ownerSecret -DatabaseName $Database
-        $env:FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED = 'I_APPROVE_DISPOSABLE_ROLLBACK_ON_finvia_disposable_m1'
+        # The destructive branch is activated in this one child process only, through an explicit environment
+        # that carries the validated disposable connection string, the authorization token and nothing else.
+        $disposableEnvironment = New-DisposableChildEnvironment `
+            -DisposableConnectionString (New-ConnectionString -User 'finvia_owner' -Password $ownerSecret -DatabaseName $Database) `
+            -AuthorizationToken $disposableAuthorizationPhrase
 
-        $stdoutFile = "$consoleLog.stdout"
-        $stderrTestFile = "$consoleLog.stderr"
-        try {
-            $proc = Start-Process -FilePath 'dotnet' `
-                -ArgumentList "test `"$integrationProject`" --configuration $Configuration --no-build --no-restore --filter `"FullyQualifiedName~InitialCreate_rollback_drops_append_only_function_and_reapplication_succeeds`" --logger `"trx;LogFileName=DisposableRollback.trx`" --results-directory `"$evidenceDir`"" `
-                -NoNewWindow -Wait -PassThru `
-                -RedirectStandardOutput $stdoutFile `
-                -RedirectStandardError $stderrTestFile
+        $testArguments = @(
+            'test', $integrationProject,
+            '--configuration', $Configuration,
+            '--no-build', '--no-restore',
+            '--filter', 'FullyQualifiedName~InitialCreate_rollback_drops_append_only_function_and_reapplication_succeeds',
+            '--logger', 'trx;LogFileName=DisposableRollback.trx',
+            '--results-directory', $evidenceDir
+        )
 
-            $combined = @()
-            if (Test-Path -LiteralPath $stdoutFile) {
-                $stdoutText = Get-Content -LiteralPath $stdoutFile -Raw
-                if (-not [string]::IsNullOrWhiteSpace($stdoutText)) {
-                    $combined += $stdoutText.TrimEnd("`r", "`n")
-                }
-            }
-            if (Test-Path -LiteralPath $stderrTestFile) {
-                $stderrText = Get-Content -LiteralPath $stderrTestFile -Raw
-                if (-not [string]::IsNullOrWhiteSpace($stderrText)) {
-                    $combined += $stderrText.TrimEnd("`r", "`n")
-                }
-            }
-            Set-Content -LiteralPath $consoleLog -Value ($combined -join [Environment]::NewLine) -Encoding UTF8
+        $testResult = Invoke-FinviaSanitizedChildProcess `
+            -FilePath 'dotnet' `
+            -Arguments (ConvertTo-FinviaArgumentString -Arguments $testArguments) `
+            -ChildEnvironment $disposableEnvironment `
+            -LogPath $consoleLog `
+            -WorkingDirectory $repoRoot
 
-            if ($proc.ExitCode -ne 0) {
-                throw "dotnet test failed with exit code $($proc.ExitCode). See '$consoleLog'."
-            }
-        }
-        finally {
-            Remove-Item -LiteralPath $stdoutFile, $stderrTestFile -Force -ErrorAction SilentlyContinue
+        if ($testResult.ExitCode -ne 0) {
+            throw "dotnet test failed with exit code $($testResult.ExitCode). See '$consoleLog'."
         }
     }
 
@@ -349,11 +394,9 @@ finally {
 
     $allocations.Clear()
 
-    [Environment]::SetEnvironmentVariable('FINVIA_POSTGRES_DISPOSABLE', $previousDisposable, 'Process')
-    [Environment]::SetEnvironmentVariable('FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED', $previousAuthorized, 'Process')
-    [Environment]::SetEnvironmentVariable('FINVIA_POSTGRES', $previousPostgres, 'Process')
-    [Environment]::SetEnvironmentVariable('FINVIA_POSTGRES_OWNER', $previousOwnerPostgres, 'Process')
-    [Environment]::SetEnvironmentVariable('PGPASSWORD', $previousPgPassword, 'Process')
+    # Restored only now, after every child process has exited, so a restored credential can never reach a
+    # later child. Nothing after this starts a process.
+    Restore-FinviaSensitiveEnvironment -Snapshot $previousSensitiveEnvironment -Target 'Process'
 
     if (Test-Path -LiteralPath $stderrFile) {
         Remove-Item -LiteralPath $stderrFile -Force -ErrorAction SilentlyContinue
