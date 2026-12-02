@@ -267,3 +267,83 @@ enumerate indexes, TOAST relations, composite types, domains, extensions, event 
 `pg_hba.conf` or cluster GUCs, so verification makes **no claim** about those classes. Cluster-wide metadata
 (`pg_roles` definitions, memberships, `pg_hba.conf`) is not carried by `pg_dump` and is provisioned at the
 cluster level.
+
+## Conformance execution: two credential-isolated phases
+
+`scripts/run-conformance.ps1` runs the suite in two phases that never share credentials. Run them as two
+separate invocations.
+
+### Phase A — owner/runtime conformance (no administrator credentials)
+
+```powershell
+.\scripts\run-conformance.ps1 -FullSuite -SeparatedRoles
+```
+
+- Prompts for `finvia_owner` and `finvia_app` only. It never requests, sets or sees an administrator password.
+- Excludes exactly the two administrator-backed tests by filter, so they are not discovered:
+  `Postgres_collector_returns_complete_separated_security_metadata` and
+  `Postgres_restore_separated_role_invariants_hold_for_live_collected_evidence`.
+- Runs `Postgres_restore_native_acl_parse_handles_quoted_identifiers_on_live_postgresql` with runtime
+  credentials (`finvia_app` on `finvia_test` at 127.0.0.1:5432). The test asserts the connected database, the
+  connected user, the server address and port actually reached, `transaction_read_only = on`, and that the
+  role holds neither `SUPERUSER` nor `BYPASSRLS`.
+- Exports only `FINVIA_POSTGRES`, `FINVIA_POSTGRES_OWNER` and `FINVIA_PSQL_PATH` (`FINVIA_PSQL_PATH` is the
+  validated `-PsqlPath`, so no test rediscovers another installation).
+
+### Phase B — administrator-backed evidence, strictly read-only
+
+```powershell
+.\scripts\run-conformance.ps1 -AdminEvidencePhase -ConfirmAdminEvidencePhase I_APPROVE_ADMIN_EVIDENCE_PHASE_ON_finvia_test
+```
+
+- Requires the authorization token above, otherwise it refuses before prompting.
+- Prompts for the `postgres` password, then proves it authenticates `postgres` (superuser) on `finvia_test`
+  at 127.0.0.1:5432 before anything runs.
+- Runs one separate, narrowly filtered test-host process containing only the two administrator-backed tests.
+- Removes `FINVIA_POSTGRES`, `FINVIA_POSTGRES_OWNER`, `FINVIA_POSTGRES_DISPOSABLE` and
+  `FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED` from the process environment for the whole phase, so the child
+  process cannot inherit the owner or runtime connection strings.
+
+### Expected inventory and terminal outcomes
+
+| Phase | Unit | Architecture | Acceptance | Integration | Total | Skipped |
+|:--|--:|--:|--:|--:|--:|--:|
+| A, separated (`-FullSuite`) | 49 | 30 | 14 | 142 | 235 | 0 |
+| A, single role (`-FullSuite`) | 49 | 30 | 14 | 142 | 235 | 13 |
+| B | — | — | — | 2 | 2 | 0 |
+| Unique across A and B | 49 | 30 | 14 | 144 | 237 | — |
+
+The 13 Phase A skips in the single-role posture are the role-separation tests, which need a boundary that
+does not exist in one role. Phase B skips nothing by construction: its two tests require exactly the
+credentials the phase supplies, so a skip there fails the run. Zero failures and zero unexplained skips are
+required in both phases.
+
+### TRX counters and normalisation
+
+The VSTest xUnit adapter records a skipped test as a `<UnitTestResult outcome="NotExecuted">` row and
+subtracts it from `Counters.executed` instead of incrementing `Counters.notExecuted`. A run with 36 skips
+therefore reads `total=141 executed=105 passed=105 failed=0 notExecuted=0` while 36 rows are `NotExecuted`.
+That is the producer's shape, not a defect in the file, and it is why the summary counters must not be read as
+the skip count.
+
+Every raw TRX is kept unmodified. Beside it the runner writes `trx-evidence.json` with the TRX SHA-256, the
+counters verbatim, the counts derived from the actual result rows, and the skipped test names. Validation
+rejects genuine inconsistencies: a duplicate `executionId` or `testId`, a `testId` absent from
+`TestDefinitions`, an unknown or disallowed outcome, `Counters.total` differing from the result-row count,
+`Counters.passed` or `Counters.failed` differing from the matching rows, row outcomes not summing to
+`Counters.total`, `Counters.executed` differing from passed + failed rows, or a non-zero
+`Counters.notExecuted` that disagrees with the rows. `run-evidence.json` at the run root records the git
+revision, tree, phases run and per-assembly normalised counts.
+
+### Cleanup guarantees
+
+Every variable the runner sets is restored or cleared in `finally`, including `FINVIA_PSQL_PATH` and both
+disposable variables. Inherited `FINVIA_POSTGRES_DISPOSABLE` and `FINVIA_POSTGRES_DISPOSABLE_AUTHORIZED` are
+cleared before any test host starts, so neither phase can reach the destructive disposable rollback branch;
+the separately guarded `scripts/test-disposable-rollback.ps1` workflow is unaffected. Passwords are read with
+`Read-Host -AsSecureString`, never placed on a command line, never printed, and freed with `ZeroFreeBSTR`.
+
+Remaining limitation: a connection string still travels through the process environment of the test host the
+runner starts, so a process running as the same account could read it while a phase is in progress. Phase B
+removes the owner and runtime strings for its lifetime, and every variable is restored or cleared in
+`finally`, but same-account exposure during a phase cannot be removed without an external secret store.

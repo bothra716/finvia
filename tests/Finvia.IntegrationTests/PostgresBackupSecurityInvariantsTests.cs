@@ -12,11 +12,18 @@ namespace Finvia.IntegrationTests;
 /// </summary>
 /// <remarks>
 /// The <c>Postgres_restore_enforces_*</c> tests run entirely against synthetic evidence and mocked
-/// external utilities, so they need no PostgreSQL connection. The three <c>Credential_</c> tests are
-/// read-only: they never create, drop or modify a database, never run a migration, never change a
-/// privilege and never mutate a row. They require <c>FINVIA_POSTGRES_ADMIN</c> (an administrator
-/// connection string for 127.0.0.1:5432) plus a discoverable PostgreSQL 18 <c>psql.exe</c>; without
-/// both they skip rather than report a pass they did not earn.
+/// external utilities, so they need no PostgreSQL connection. The three live tests are read-only: they
+/// never create, drop or modify a database, never run a migration, never change a privilege and never
+/// mutate a row.
+/// <para>
+/// They do not all need the same credentials. The native ACL parsing test needs only the ordinary
+/// runtime connection (<c>FINVIA_POSTGRES</c>, which is <c>finvia_app</c> in the separated posture) and a
+/// deployable PostgreSQL 18 <c>psql.exe</c>; it is part of the ordinary conformance phase. The collector
+/// and live-invariant tests read the whole catalogue and must see <c>FORCE</c> row level security from
+/// outside, so they require <c>FINVIA_POSTGRES_ADMIN</c> plus the same <c>psql.exe</c> and run only in the
+/// separately authorised administrator evidence phase. Without their credentials they skip rather than
+/// report a pass they did not earn.
+/// </para>
 /// </remarks>
 public sealed class PostgresBackupSecurityInvariantsTests
 {
@@ -30,6 +37,8 @@ public sealed class PostgresBackupSecurityInvariantsTests
     ];
 
     private const string AdminConnectionEnvVar = "FINVIA_POSTGRES_ADMIN";
+    private const string RuntimeConnectionEnvVar = "FINVIA_POSTGRES";
+    private const string OwnerConnectionEnvVar = "FINVIA_POSTGRES_OWNER";
     private const string PsqlPathEnvVar = "FINVIA_PSQL_PATH";
     private const string DefaultPsqlPath = @"C:\Program Files\PostgreSQL\18\bin\psql.exe";
     private const string BackUpDatabase = "finvia_test";
@@ -549,7 +558,7 @@ public sealed class PostgresBackupSecurityInvariantsTests
     {
         Skip.IfNot(OperatingSystem.IsWindows(), "PowerShell 5.1 evidence collector requires Windows.");
         var psqlPath = TryFindPsqlPath();
-        Skip.If(psqlPath is null, "A PostgreSQL 18 psql executable is required for the credential-gated collector test.");
+        Skip.If(psqlPath is null, PsqlSkipReason());
         var adminConnectionString = Environment.GetEnvironmentVariable(AdminConnectionEnvVar);
         Skip.If(string.IsNullOrWhiteSpace(adminConnectionString), $"{AdminConnectionEnvVar} is not set; skipping the credential-gated collector test.");
 
@@ -617,39 +626,83 @@ public sealed class PostgresBackupSecurityInvariantsTests
         }
     }
 
+    /// <summary>
+    /// Proves the production native (<c>aclexplode</c>) parser canonicalises a real <c>acltuple</c> taken
+    /// from live PostgreSQL, using the ordinary runtime credentials.
+    /// </summary>
+    /// <remarks>
+    /// Administrator access is not required: <c>pg_class</c>, <c>aclexplode</c> and the catalogue are
+    /// readable by any role, and the ACL it parses is the runtime role's own. Nothing is mocked: the
+    /// <c>aclitem</c> comes from <c>pg_class.relacl</c> on the live server. The probe asserts what actually
+    /// happened rather than what was configured: the database, the connected role, the server address and
+    /// port the connection reached, that the role holds neither <c>SUPERUSER</c> nor <c>BYPASSRLS</c>, and
+    /// that the transaction was read-only. In the separated posture the runtime role must be
+    /// <c>finvia_app</c> against <c>finvia_test</c> at 127.0.0.1:5432.
+    /// </remarks>
     [SkippableFact]
     public void Postgres_restore_native_acl_parse_handles_quoted_identifiers_on_live_postgresql()
     {
         Skip.IfNot(OperatingSystem.IsWindows(), "PowerShell 5.1 helper harness requires Windows.");
+
         var psqlPath = TryFindPsqlPath();
-        Skip.If(psqlPath is null, "A PostgreSQL 18 psql executable is required for the credential-gated native ACL test.");
-        var adminConnectionString = Environment.GetEnvironmentVariable(AdminConnectionEnvVar);
-        Skip.If(string.IsNullOrWhiteSpace(adminConnectionString), $"{AdminConnectionEnvVar} is not set; skipping the credential-gated native ACL test.");
+        Skip.If(psqlPath is null, PsqlSkipReason());
 
-        var admin = new NpgsqlConnectionStringBuilder(adminConnectionString!);
-        Skip.IfNot(string.Equals(admin.Database, BackUpDatabase, StringComparison.Ordinal),
-            $"Refusing to read ACL metadata from '{admin.Database}'; only '{BackUpDatabase}' is permitted.");
+        var runtimeConnectionString = Environment.GetEnvironmentVariable(RuntimeConnectionEnvVar);
+        Skip.If(string.IsNullOrWhiteSpace(runtimeConnectionString),
+            $"{RuntimeConnectionEnvVar} is not set, so there is no runtime connection to parse live ACLs with.");
 
-        var tempDir = CreateTempDirectory("cred-acl");
+        var runtime = new NpgsqlConnectionStringBuilder(runtimeConnectionString!);
+        Skip.IfNot(IsLoopback(runtime.Host), $"Refusing a non-loopback runtime endpoint '{runtime.Host}'.");
+        Skip.IfNot(string.Equals(runtime.Database, BackUpDatabase, StringComparison.Ordinal),
+            $"Refusing to read ACL metadata from '{runtime.Database}'; only '{BackUpDatabase}' is permitted.");
+        Skip.IfNot(runtime.Port == 5432, $"Refusing runtime port {runtime.Port}; only 5432 is permitted.");
+
+        // In the separated posture the runtime role is finvia_app. In the single-role posture it is whatever
+        // the runtime connection names, and the probe still has to match it exactly.
+        var separated = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(OwnerConnectionEnvVar));
+        if (separated)
+        {
+            Skip.IfNot(string.Equals(runtime.Username, ExpectedRuntimeRole, StringComparison.Ordinal),
+                $"Refusing separated-role execution as '{runtime.Username}'; expected '{ExpectedRuntimeRole}'.");
+        }
+
+        var runtimeUser = separated ? ExpectedRuntimeRole : (runtime.Username ?? string.Empty);
+        Skip.If(string.IsNullOrWhiteSpace(runtimeUser), "The runtime connection string names no username.");
+
+        var tempDir = CreateTempDirectory("runtime-acl");
         var previousPassword = Environment.GetEnvironmentVariable("PGPASSWORD");
         try
         {
-            Environment.SetEnvironmentVariable("PGPASSWORD", admin.Password);
+            Environment.SetEnvironmentVariable("PGPASSWORD", runtime.Password);
             var helpersPath = EmitRestoreHelpers(tempDir);
-            var harnessPath = Path.Combine(tempDir, "cred-acl.ps1");
+            var harnessPath = Path.Combine(tempDir, "runtime-acl.ps1");
             File.WriteAllText(harnessPath, string.Join(Environment.NewLine,
                 "$ErrorActionPreference = 'Stop'",
                 "$PsqlPath = 'psql'; $ExpectedServerAddr = '127.0.0.1'",
                 $". '{Escape(helpersPath)}'",
                 $"$psql = '{Escape(psqlPath!)}'",
-                $"$adminUser = '{Escape(admin.Username!)}'",
+                $"$runtimeUser = '{Escape(runtimeUser)}'",
+                "# Identity probe inside an explicitly read-only transaction. No administrator access needed.",
+                $"$probe = & $psql -X -q -t -A -w -h 127.0.0.1 -p 5432 -U $runtimeUser -d '{BackUpDatabase}' -v 'ON_ERROR_STOP=1' -c \"BEGIN READ ONLY; SELECT current_database() || '|' || current_user || '|' || COALESCE(inet_server_addr()::text, '') || '|' || COALESCE(inet_server_port(), 0)::text || '|' || current_setting('transaction_read_only') || '|' || r.rolsuper::text || '|' || r.rolbypassrls::text FROM pg_roles r WHERE r.rolname = current_user; COMMIT;\"",
+                "if ($LASTEXITCODE -ne 0) { throw 'The read-only identity probe failed.' }",
+                "$identityLine = @($probe | Where-Object { $_ -match '\\|' }) | Select-Object -First 1",
+                "if ([string]::IsNullOrWhiteSpace($identityLine)) { throw 'The identity probe returned no row.' }",
+                "$f = $identityLine -split '\\|'",
+                "if ($f.Count -ne 7) { throw ('The identity probe returned {0} fields instead of 7.' -f $f.Count) }",
+                $"if ($f[0] -cne '{BackUpDatabase}') {{ throw ('Probe connected to database ' + $f[0]) }}",
+                "if ($f[1] -cne $runtimeUser) { throw ('Probe connected as ' + $f[1] + ', expected ' + $runtimeUser) }",
+                "if ($f[2] -cne '127.0.0.1') { throw ('Probe reached server address ' + $f[2]) }",
+                "if ($f[3] -cne '5432') { throw ('Probe reached port ' + $f[3]) }",
+                "if ($f[4] -cne 'on') { throw ('Probe transaction_read_only was ' + $f[4] + ', expected on') }",
+                "if ($f[5] -cne 'false') { throw 'The runtime role holds SUPERUSER.' }",
+                "if ($f[6] -cne 'false') { throw 'The runtime role holds BYPASSRLS.' }",
                 "# Read-only: the table's real ACL text and a quoted-identifier rendering of it must canonicalize identically.",
-                $"$raw = & $psql -X -q -t -A -w -h 127.0.0.1 -p 5432 -U $adminUser -d '{BackUpDatabase}' -v 'ON_ERROR_STOP=1' -c \"SELECT array_to_string(COALESCE(relacl, acldefault('r', relowner)), ','), (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = 'plt_company') FROM pg_class WHERE oid = 'public.plt_company'::regclass\"",
-                "if ($LASTEXITCODE -ne 0) { throw 'Read-only ACL query failed.' }",
-                "$line = @($raw | Where-Object { $_ -match '\\|' }) | Select-Object -Last 1",
-                "$aclText = ($line -split '\\|')[0].Trim()",
+                $"$raw = & $psql -X -q -t -A -w -h 127.0.0.1 -p 5432 -U $runtimeUser -d '{BackUpDatabase}' -v 'ON_ERROR_STOP=1' -c \"SELECT array_to_string(COALESCE(relacl, acldefault('r', relowner)), ','), (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = 'plt_company') FROM pg_class WHERE oid = 'public.plt_company'::regclass\"",
+                "if ($LASTEXITCODE -ne 0) { throw 'The read-only ACL query failed.' }",
+                "$aclLine = @($raw | Where-Object { $_ -match '\\|' }) | Select-Object -Last 1",
+                "$aclText = ($aclLine -split '\\|')[0].Trim()",
                 "if ([string]::IsNullOrWhiteSpace($aclText)) { throw 'Expected a non-empty plt_company ACL to parse natively.' }",
-                "$plain = Resolve-ObjectAclTuples -Entry ([pscustomobject]@{ acl=$aclText }) -ObjectLabel 'live-plain' -PsqlPath $psql -AdminUser $adminUser -TargetDatabase 'finvia_test'",
+                "$plain = Resolve-ObjectAclTuples -Entry ([pscustomobject]@{ acl=$aclText }) -ObjectLabel 'live-plain' -PsqlPath $psql -AdminUser $runtimeUser -TargetDatabase 'finvia_test'",
                 "# Quote every role token the way PostgreSQL renders identifiers, then require the same tuples.",
                 "$quoted = ($aclText -split ',') | ForEach-Object {",
                 "  $seg = $_",
@@ -664,13 +717,13 @@ public sealed class PostgresBackupSecurityInvariantsTests
                 "  ('\"' + $grantee + '\"=' + $privs + '/\"' + $grantor + '\"')",
                 "}",
                 "$quotedText = ($quoted -join ',')",
-                "$quotedParsed = Resolve-ObjectAclTuples -Entry ([pscustomobject]@{ acl=$quotedText }) -ObjectLabel 'live-quoted' -PsqlPath $psql -AdminUser $adminUser -TargetDatabase 'finvia_test'",
+                "$quotedParsed = Resolve-ObjectAclTuples -Entry ([pscustomobject]@{ acl=$quotedText }) -ObjectLabel 'live-quoted' -PsqlPath $psql -AdminUser $runtimeUser -TargetDatabase 'finvia_test'",
                 "Test-NormalizedAclEquality -SourceAcl $plain -RestoredAcl $quotedParsed -ObjectLabel 'live-quoted-equivalence'",
                 "if (@($plain.Tuples).Count -eq 0) { throw 'Expected at least one resolved ACL tuple from live PostgreSQL.' }",
                 "Write-Output 'CRED_ACL_OK'"), Encoding.UTF8);
 
             var (exitCode, output) = RunScript(harnessPath, []);
-            Assert.True(exitCode == 0, $"Credential-gated native ACL test failed: {output}");
+            Assert.True(exitCode == 0, $"The runtime-credential native ACL test failed: {output}");
             Assert.Contains("CRED_ACL_OK", output, StringComparison.Ordinal);
         }
         finally
@@ -685,7 +738,7 @@ public sealed class PostgresBackupSecurityInvariantsTests
     {
         Skip.IfNot(OperatingSystem.IsWindows(), "PowerShell 5.1 verification scripts require Windows.");
         var psqlPath = TryFindPsqlPath();
-        Skip.If(psqlPath is null, "A PostgreSQL 18 psql executable is required for the credential-gated invariant test.");
+        Skip.If(psqlPath is null, PsqlSkipReason());
         var adminConnectionString = Environment.GetEnvironmentVariable(AdminConnectionEnvVar);
         Skip.If(string.IsNullOrWhiteSpace(adminConnectionString), $"{AdminConnectionEnvVar} is not set; skipping the credential-gated invariant test.");
 
@@ -735,15 +788,33 @@ public sealed class PostgresBackupSecurityInvariantsTests
     // Helpers
     // ---------------------------------------------------------------------------------------------
 
+    /// <summary>
+    /// Resolves the psql a live test may use. A configured <c>FINVIA_PSQL_PATH</c> is authoritative: when
+    /// it names a missing file this returns <c>null</c> rather than silently using another installation.
+    /// </summary>
     private static string? TryFindPsqlPath()
     {
         var configured = Environment.GetEnvironmentVariable(PsqlPathEnvVar);
-        if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured))
+        if (!string.IsNullOrWhiteSpace(configured))
         {
-            return configured;
+            return File.Exists(configured) ? configured : null;
         }
+
         return File.Exists(DefaultPsqlPath) ? DefaultPsqlPath : null;
     }
+
+    private static string PsqlSkipReason()
+    {
+        var configured = Environment.GetEnvironmentVariable(PsqlPathEnvVar);
+
+        return string.IsNullOrWhiteSpace(configured)
+            ? $"No PostgreSQL 18 psql was found at '{DefaultPsqlPath}' and {PsqlPathEnvVar} is not set."
+            : $"{PsqlPathEnvVar} points at '{configured}', which does not exist; refusing to fall back to another PostgreSQL installation.";
+    }
+
+    private static bool IsLoopback(string? host) =>
+        string.Equals(host, "127.0.0.1", StringComparison.Ordinal)
+        || string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase);
 
     private static string FindScript(string fileName) =>
         BackupRestoreVerificationTests.FindScriptPath(fileName);

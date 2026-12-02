@@ -53,6 +53,20 @@ the PostgreSQL tests report as skipped rather than passing):
 directory per run (`artifacts/postgres/<UTC run stamp>/`) so a later run cannot overwrite an earlier
 result.
 
+It runs in two credential-isolated phases that are normally two invocations. **Phase A** (default, or
+`-SeparatedRoles`) never receives `FINVIA_POSTGRES_ADMIN`, never prompts for an administrator password,
+excludes the two administrator-backed evidence tests by filter, and runs the native ACL parsing test with the
+runtime credentials (`finvia_app` on `finvia_test` at 127.0.0.1:5432, verified from the session itself).
+**Phase B** (`-AdminEvidencePhase` plus `-ConfirmAdminEvidencePhase I_APPROVE_ADMIN_EVIDENCE_PHASE_ON_finvia_test`)
+runs only those two tests in a separate, narrowly filtered test host, verifies the administrator identity
+first, and removes the owner and runtime connection strings for its whole lifetime.
+
+Current inventory: Phase A `235` (`49` unit, `30` architecture, `14` acceptance, `142` integration), Phase B
+`2`, `237` unique. Phase A skips `13` in the single-role posture and `0` in the separated posture; Phase B
+skips nothing. TRX counts are normalised from the actual result rows because the xUnit adapter reports a skip
+by reducing `Counters.executed` and leaving `Counters.notExecuted` at `0`; raw counters are retained verbatim
+next to each unmodified TRX in `trx-evidence.json`.
+
 | Measure | Result |
 |:--|:--|
 | Total | 21 |
@@ -283,7 +297,7 @@ script. It has not been executed either.
   - *Unavailable contemporaneous evidence*: No contemporaneous shell transcript or pre-reset diagnostic log of the reset command itself is preserved in the repository.
 - **Copilot `4ecb15a` review remediation**:
   - `PostgresRuntimeTests.A_forged_audit_entry_breaks_the_chain_on_postgresql` now inserts the forged `AuditEvent` and runs broken-chain verification inside a rollback-only transaction, then independently verifies the persisted chain remains valid after rollback (`IsValid = true`, `Entries = 1`, `FirstBrokenSeq = null`).
-  - `scripts/run-conformance.ps1` now creates unique `<UTC>-<8-char-GUID>` evidence directories, refuses directory reuse, reconciles TRX `<Counters>` against `<UnitTestResult>` rows (rejecting missing, incomplete, duplicate, or contradictory evidence), and enforces exact per-mode expected test counts (`203` total in `-FullSuite -SeparatedRoles`).
+  - `scripts/run-conformance.ps1` now creates unique `<UTC>-<8-char-GUID>` evidence directories, refuses directory reuse, reconciles TRX `<Counters>` against `<UnitTestResult>` rows (rejecting missing, incomplete, duplicate, or contradictory evidence), and enforces exact per-mode expected test counts (`235` in Phase A `-FullSuite` plus `2` in Phase B, `237` unique).
 - **Remaining M1 closure gates**:
   - Cline's backup/restore verification work (`m1/cline-backup` in `C:\Users\mukes\finvia-cline`).
   - Owner-executed separated-role PostgreSQL conformance rerun after this remediation commit.
