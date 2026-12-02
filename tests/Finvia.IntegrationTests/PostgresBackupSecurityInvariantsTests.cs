@@ -790,7 +790,7 @@ public sealed class PostgresBackupSecurityInvariantsTests
                 $"$psql = '{Escape(psqlPath!)}'",
                 $"$runtimeUser = '{Escape(runtimeUser)}'",
                 "# Identity probe inside an explicitly read-only transaction. No administrator access needed.",
-                $"$probe = & $psql -X -q -t -A -w -h 127.0.0.1 -p 5432 -U $runtimeUser -d '{BackUpDatabase}' -v 'ON_ERROR_STOP=1' -c \"BEGIN READ ONLY; SELECT current_database() || '|' || current_user || '|' || COALESCE(inet_server_addr()::text, '') || '|' || COALESCE(inet_server_port(), 0)::text || '|' || current_setting('transaction_read_only') || '|' || r.rolsuper::text || '|' || r.rolbypassrls::text FROM pg_roles r WHERE r.rolname = current_user; COMMIT;\"",
+                $"$probe = & $psql -X -q -t -A -w -h 127.0.0.1 -p 5432 -U $runtimeUser -d '{BackUpDatabase}' -v 'ON_ERROR_STOP=1' -c \"BEGIN READ ONLY; SELECT current_database() || '|' || current_user || '|' || COALESCE(host(inet_server_addr()), '') || '|' || COALESCE(inet_server_port(), 0)::text || '|' || current_setting('transaction_read_only') || '|' || r.rolsuper::text || '|' || r.rolbypassrls::text FROM pg_roles r WHERE r.rolname = current_user; COMMIT;\"",
                 "if ($LASTEXITCODE -ne 0) { throw 'The read-only identity probe failed.' }",
                 "$identityLine = @($probe | Where-Object { $_ -match '\\|' }) | Select-Object -First 1",
                 "if ([string]::IsNullOrWhiteSpace($identityLine)) { throw 'The identity probe returned no row.' }",

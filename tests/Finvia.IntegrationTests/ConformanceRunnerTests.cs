@@ -27,7 +27,7 @@ public sealed class ConformanceRunnerTests
     }
 
     [Fact]
-    public void Preflight_quotes_mixed_case_identifiers_with_format_and_avoids_cli_quote_stripping()
+    public void Preflight_projects_a_plain_host_address_and_quotes_mixed_case_identifiers_without_cli_quote_stripping()
     {
         var scriptPath = FindRunnerPath();
         var script = File.ReadAllText(scriptPath);
@@ -37,6 +37,42 @@ public sealed class ConformanceRunnerTests
         Assert.DoesNotContain("public.\"__EFMigrationsHistory\"", script, StringComparison.Ordinal);
         Assert.Contains("format('%I.%I', 'public', '__EFMigrationsHistory')", script, StringComparison.Ordinal);
         Assert.Contains("-StandardInput $sql", script, StringComparison.Ordinal);
+
+        // The server address must be projected as a bare host, not as the inet type's text form: PostgreSQL 18
+        // renders an inet value with its netmask ('127.0.0.1/32'), which the strict loopback comparison would
+        // reject. Phase A and Phase B share the projection, so both preflights are pinned here.
+        foreach (var preflightName in new[] { "Assert-DatabaseIdentity", "Assert-AdministratorIdentity" })
+        {
+            var preflight = ExtractFunction(script, preflightName);
+            Assert.Contains("host(inet_server_addr())", preflight, StringComparison.Ordinal);
+            Assert.DoesNotContain("inet_server_addr()::text", preflight, StringComparison.Ordinal);
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        // Behaviourally: the bare loopback address passes, and the netmask-qualified form the old projection
+        // produced is still refused. The fix therefore stays in the projection instead of widening the address
+        // check to accept a CIDR range.
+        var (exitCode, output) = RunRunnerFunction("Assert-DatabaseIdentity", string.Join("; ",
+            "$PsqlPath = 'psql.exe'",
+            "$repoRoot = (Get-Location).Path",
+            "function ConvertFrom-SecureStringToPlain { param([System.Security.SecureString]$Secret) return 'ZZSYNTHETIC' }",
+            "function ConvertTo-FinviaArgumentString { param($Arguments) return ($Arguments -join '|') }",
+            "function New-FinviaSanitizedChildEnvironment { param($Additions) return @{} }",
+            "function Invoke-FinviaSanitizedChildProcess { param($FilePath, $Arguments, $ChildEnvironment, $WorkingDirectory) $global:preflightArguments = $Arguments; return [pscustomobject]@{ ExitCode = 0; StandardOutput = $global:identityLine; StandardError = '' } }",
+            "$global:identityLine = 'finvia_test|finvia_test|127.0.0.1|5432|false|false|false|false'",
+            "Assert-DatabaseIdentity -User 'finvia_test' -Password (ConvertTo-SecureString 'ZZSYNTHETIC' -AsPlainText -Force) -ExpectedRole 'finvia_test'",
+            "if ($global:preflightArguments -notlike '*host(inet_server_addr())*') { throw 'The preflight did not project the bare host address.' }",
+            "Write-Output 'PLAIN_LOOPBACK_OK'",
+            "$global:identityLine = 'finvia_test|finvia_test|127.0.0.1/32|5432|false|false|false|false'",
+            "try { Assert-DatabaseIdentity -User 'finvia_test' -Password (ConvertTo-SecureString 'ZZSYNTHETIC' -AsPlainText -Force) -ExpectedRole 'finvia_test'; throw 'The preflight accepted a netmask-qualified address.' } catch { if ($_.Exception.Message -notlike '*not 127.0.0.1*') { throw }; Write-Output 'NETMASK_REJECTED_OK' }"));
+
+        Assert.True(exitCode == 0, $"Expected exit 0 from the address-representation preflight harness, got {exitCode}: {output}");
+        Assert.Contains("PLAIN_LOOPBACK_OK", output, StringComparison.Ordinal);
+        Assert.Contains("NETMASK_REJECTED_OK", output, StringComparison.Ordinal);
     }
 
     [Fact]

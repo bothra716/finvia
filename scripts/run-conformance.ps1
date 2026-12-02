@@ -290,8 +290,10 @@ function Assert-DatabaseIdentity {
     )
 
     # Identity, endpoint and attributes in one read: the database, the role actually connected, the
-    # server address and port the connection really reached, then the attributes M1 forbids.
-    $sql = "SELECT current_database() || '|' || current_user || '|' || COALESCE(inet_server_addr()::text, '') || '|' || " +
+    # server address and port the connection really reached, then the attributes M1 forbids. host() yields
+    # the bare address text: the inet type's own text form appends the netmask ('127.0.0.1/32') on
+    # PostgreSQL 18, which is not the plain loopback address this check requires.
+    $sql = "SELECT current_database() || '|' || current_user || '|' || COALESCE(host(inet_server_addr()), '') || '|' || " +
         "COALESCE(inet_server_port(), 0)::text || '|' || rolsuper::text || '|' || " +
         "rolcreatedb::text || '|' || rolcreaterole::text || '|' || rolbypassrls::text " +
         "FROM pg_roles WHERE rolname = current_user;"
@@ -362,7 +364,7 @@ function Assert-AdministratorIdentity {
         [Parameter(Mandatory)][System.Security.SecureString]$Password
     )
 
-    $sql = "SELECT current_database() || '|' || current_user || '|' || COALESCE(inet_server_addr()::text, '') || '|' || " +
+    $sql = "SELECT current_database() || '|' || current_user || '|' || COALESCE(host(inet_server_addr()), '') || '|' || " +
         "COALESCE(inet_server_port(), 0)::text || '|' || rolsuper::text " +
         "FROM pg_roles WHERE rolname = current_user;"
 
