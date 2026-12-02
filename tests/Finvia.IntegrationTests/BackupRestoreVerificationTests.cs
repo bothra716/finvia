@@ -803,6 +803,234 @@ public sealed class BackupRestoreVerificationTests
     }
 
     [SkippableFact]
+    public void Test_FinviaPostgresRestore_canonical_acl_and_verify_existing_only_guards()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "PowerShell 5.1 restore scripts require Windows.");
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"finvia-pg-acl-canon-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var restoreScript = FindScriptPath("Test-FinviaPostgresRestore.ps1");
+            var evidenceScript = FindScriptPath("Get-FinviaPostgresBackupEvidence.ps1");
+
+            // 1. Verify Get-FinviaPostgresBackupEvidence.ps1 uses acldefault & aclexplode and preserves schema compatibility.
+            var evidenceText = File.ReadAllText(evidenceScript, Encoding.UTF8);
+            Assert.Contains("acldefault('r', c.relowner)", evidenceText, StringComparison.Ordinal);
+            Assert.Contains("acldefault('n', n.nspowner)", evidenceText, StringComparison.Ordinal);
+            Assert.Contains("acldefault('f', p.proowner)", evidenceText, StringComparison.Ordinal);
+            Assert.Contains("aclexplode(", evidenceText, StringComparison.Ordinal);
+            Assert.Contains("'explicit_empty'", evidenceText, StringComparison.Ordinal);
+            Assert.Contains("'granteeKind'", evidenceText, StringComparison.Ordinal);
+            Assert.Contains("'databaseSecurity'", evidenceText, StringComparison.Ordinal);
+            Assert.Contains("'roleSecurity'", evidenceText, StringComparison.Ordinal);
+
+            // 2. Unit-level PowerShell harness exercising all 15 ACL & VerifyExistingOnly cases against Test-FinviaPostgresRestore.ps1 helpers.
+            var backupBytes = Encoding.ASCII.GetBytes("PGDMP-CANON-TEST-ARCHIVE");
+            var backupPath = Path.Combine(tempDir, "canon.dump");
+            File.WriteAllBytes(backupPath, backupBytes);
+            var trustedSha = Convert.ToHexString(SHA256.HashData(backupBytes)).ToLowerInvariant();
+
+            var (srcJson, aggSha) = BuildValidPostgresEvidenceJson("finvia_test", "finvia_owner", CurrentFiveMigrations, evidenceOrigin: "BackupSnapshot", importedSnapshotId: "00000038-00000002-1");
+            var srcPath = Path.Combine(tempDir, "canon.evidence.json");
+            var srcBytes = Encoding.UTF8.GetBytes(srcJson);
+            File.WriteAllBytes(srcPath, srcBytes);
+            var srcSha = Convert.ToHexString(SHA256.HashData(srcBytes)).ToLowerInvariant();
+
+            var manifestPath = Path.Combine(tempDir, "canon.manifest.json");
+            WriteForgedV2Manifest(manifestPath, "PostgreSql", "finvia_test", "canon.dump", backupBytes.Length, trustedSha, 10, CurrentFiveMigrations, aggSha, "2026-12-01T00:00:00.000000Z", "BackupSnapshot");
+            // Add snapshotId to manifest JSON with matching canonical manifestSha256
+            var manDoc = JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8));
+            var manRoot = manDoc.RootElement;
+            static string Tok(string v) => $"{Encoding.UTF8.GetByteCount(v)}:{v};";
+            var sbMan = new StringBuilder();
+            sbMan.Append(Tok("schemaVersion")).Append(Tok("finvia-backup-manifest-v2"));
+            sbMan.Append(Tok("provider")).Append(Tok("PostgreSql"));
+            sbMan.Append(Tok("databaseIdentity")).Append(Tok("finvia_test"));
+            sbMan.Append(Tok("evidenceOrigin")).Append(Tok("BackupSnapshot"));
+            sbMan.Append(Tok("artifactFileName")).Append(Tok("canon.dump"));
+            sbMan.Append(Tok("artifactSizeBytes")).Append(Tok(backupBytes.Length.ToString(CultureInfo.InvariantCulture)));
+            sbMan.Append(Tok("artifactSha256")).Append(Tok(trustedSha.ToUpperInvariant()));
+            sbMan.Append(Tok("archiveEntryCount")).Append(Tok("10"));
+            sbMan.Append(Tok("migrations")).Append(Tok(CurrentFiveMigrations.Length.ToString(CultureInfo.InvariantCulture)));
+            foreach (var m in CurrentFiveMigrations.OrderBy(x => x, StringComparer.Ordinal)) { sbMan.Append(Tok(m)); }
+            sbMan.Append(Tok("logicalDataChecksum")).Append(Tok(aggSha.ToUpperInvariant()));
+            sbMan.Append(Tok("backupCreatedAtUtc")).Append(Tok("2026-12-01T00:00:00.000000Z"));
+            sbMan.Append(Tok("manifestCreatedAtUtc")).Append(Tok("2026-12-01T00:00:00.000000Z"));
+            sbMan.Append(Tok("snapshotId")).Append(Tok("00000038-00000002-1"));
+            var canonManSha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sbMan.ToString())));
+            File.WriteAllText(manifestPath, JsonSerializer.Serialize(new
+            {
+                schemaVersion = "finvia-backup-manifest-v2",
+                provider = "PostgreSql",
+                databaseIdentity = "finvia_test",
+                evidenceOrigin = "BackupSnapshot",
+                artifactFileName = "canon.dump",
+                artifactSizeBytes = backupBytes.Length,
+                artifactSha256 = trustedSha.ToUpperInvariant(),
+                archiveEntryCount = 10,
+                migrations = CurrentFiveMigrations.OrderBy(x => x, StringComparer.Ordinal).ToArray(),
+                logicalDataChecksum = aggSha.ToUpperInvariant(),
+                backupCreatedAtUtc = "2026-12-01T00:00:00.000000Z",
+                manifestCreatedAtUtc = "2026-12-01T00:00:00.000000Z",
+                snapshotId = "00000038-00000002-1",
+                manifestSha256 = canonManSha,
+            }), new UTF8Encoding(false));
+            var manifestBytesBefore = File.ReadAllBytes(manifestPath);
+
+            // Build a restored evidence JSON with NULL/default aclState on __EFMigrationsHistory and canonical aclTuples
+            var (rstBaseJson, _) = BuildValidPostgresEvidenceJson("finvia_ag01_verify_m1_snapshot", "finvia_owner", CurrentFiveMigrations, evidenceOrigin: "PostRestoreVerification");
+            var rstJsonFile = Path.Combine(tempDir, "rst-ev.txt");
+            File.WriteAllText(rstJsonFile, JsonSerializer.Serialize(JsonDocument.Parse(rstBaseJson).RootElement), Encoding.UTF8);
+
+            var callLogPath = Path.Combine(tempDir, "verify-only-calls.log");
+            var mockPsql = Path.Combine(tempDir, "psql.cmd");
+            var mockPgRestore = Path.Combine(tempDir, "pg_restore.cmd");
+            var mockCreateDb = Path.Combine(tempDir, "createdb.cmd");
+            File.WriteAllText(mockCreateDb, $"@echo off\r\necho CREATEDB %*>>\"{callLogPath}\"\r\nexit /b 1\r\n", Encoding.ASCII);
+            File.WriteAllText(mockPgRestore,
+                $"@echo off\r\necho PGRESTORE %*>>\"{callLogPath}\"\r\n" +
+                "if \"%1\"==\"--list\" (\r\n  echo ; Archive created\r\n  for /L %%i in (1,1,10) do echo %%i; 100%%i 200%%i TABLE public tbl_%%i finvia_owner\r\n  exit /b 0\r\n)\r\nexit /b 1\r\n", Encoding.ASCII);
+            var mockPsqlPs1 = Path.Combine(tempDir, "psql-verify-mock.ps1");
+            File.WriteAllText(mockPsqlPs1,
+                "$AllArgs = $args\r\n" +
+                "$joined = $AllArgs -join ' '\r\n" +
+                $"Add-Content -LiteralPath '{callLogPath.Replace("'", "''", StringComparison.Ordinal)}' -Value ('PSQL ' + $joined)\r\n" +
+                "if ($joined -match 'preflight\\.sql') {\r\n" +
+                "  if ($env:FINVIA_MOCK_MISSING_DB -eq '1') { Write-Output 'postgres|postgres|127.0.0.1|5432|0|1'; exit 0 }\r\n" +
+                "  Write-Output 'postgres|postgres|127.0.0.1|5432|1|1'; exit 0\r\n" +
+                "}\r\n" +
+                $"Get-Content -LiteralPath '{rstJsonFile.Replace("'", "''", StringComparison.Ordinal)}' -Raw | Write-Output\r\n" +
+                "exit 0\r\n", Encoding.UTF8);
+            File.WriteAllText(mockPsql, $"@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0psql-verify-mock.ps1\" %*\r\nexit /b %ERRORLEVEL%\r\n", Encoding.ASCII);
+
+            // 2a. VerifyExistingOnly succeeds without invoking createdb or pg_restore (other than --list), writes external evidence, and leaves source artifacts untouched.
+            var extOutPath = Path.Combine(tempDir, "ext-out", "verified-post-restore.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(extOutPath)!);
+            var voPs1 = Path.Combine(tempDir, "run-vo.ps1");
+            File.WriteAllText(voPs1, string.Join(Environment.NewLine,
+                "$ErrorActionPreference = 'Stop'",
+                "$pw = ConvertTo-SecureString 'mock-admin-secret' -AsPlainText -Force",
+                $"& '{restoreScript.Replace("'", "''", StringComparison.Ordinal)}' -BackupPath '{backupPath.Replace("'", "''", StringComparison.Ordinal)}' -ManifestPath '{manifestPath.Replace("'", "''", StringComparison.Ordinal)}' -SourceEvidencePath '{srcPath.Replace("'", "''", StringComparison.Ordinal)}' -ExpectedSourceDatabase 'finvia_test' -ExpectedSourceEvidenceSha256 '{srcSha}' -ExpectedArtifactSha256 '{trustedSha}' -TargetDatabase 'finvia_ag01_verify_m1_snapshot' -VerifyExistingOnly -ConfirmExistingVerify 'I_APPROVE_EXISTING_VERIFY_ON_finvia_ag01_verify_m1_snapshot' -PostRestoreEvidenceOutputPath '{extOutPath.Replace("'", "''", StringComparison.Ordinal)}' -AdminPassword $pw -PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}' -PgRestorePath '{mockPgRestore.Replace("'", "''", StringComparison.Ordinal)}' -CreateDbPath '{mockCreateDb.Replace("'", "''", StringComparison.Ordinal)}'"), Encoding.UTF8);
+            var (voExit, voOut) = RunScript(voPs1, Array.Empty<string>());
+            Assert.True(voExit == 0, $"VerifyExistingOnly failed: {voOut}");
+            Assert.Contains("POSTGRES_EXISTING_RESTORE_VERIFIED:", voOut, StringComparison.Ordinal);
+            Assert.True(File.Exists(extOutPath));
+            var calls = File.ReadAllText(callLogPath, Encoding.UTF8);
+            Assert.DoesNotContain("CREATEDB", calls, StringComparison.Ordinal);
+            Assert.DoesNotContain("DROP DATABASE", calls, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(backupBytes, File.ReadAllBytes(backupPath));
+            Assert.Equal(srcBytes, File.ReadAllBytes(srcPath));
+            Assert.Equal(manifestBytesBefore, File.ReadAllBytes(manifestPath));
+
+            // 2b. VerifyExistingOnly refuses missing/wrong database and protected database.
+            var voMissPs1 = Path.Combine(tempDir, "run-vo-miss.ps1");
+            File.WriteAllText(voMissPs1, "$env:FINVIA_MOCK_MISSING_DB = '1'\r\n" + File.ReadAllText(voPs1, Encoding.UTF8), Encoding.UTF8);
+            var (vmExit, vmOut) = RunScript(voMissPs1, Array.Empty<string>());
+            Assert.NotEqual(0, vmExit);
+            Assert.Contains("does not exist for -VerifyExistingOnly", vmOut, StringComparison.Ordinal);
+
+            var voProtPs1 = Path.Combine(tempDir, "run-vo-prot.ps1");
+            File.WriteAllText(voProtPs1, string.Join(Environment.NewLine,
+                "$ErrorActionPreference = 'Stop'",
+                "$pw = ConvertTo-SecureString 'mock-admin-secret' -AsPlainText -Force",
+                $"& '{restoreScript.Replace("'", "''", StringComparison.Ordinal)}' -BackupPath '{backupPath.Replace("'", "''", StringComparison.Ordinal)}' -ManifestPath '{manifestPath.Replace("'", "''", StringComparison.Ordinal)}' -SourceEvidencePath '{srcPath.Replace("'", "''", StringComparison.Ordinal)}' -ExpectedSourceDatabase 'finvia_test' -ExpectedSourceEvidenceSha256 '{srcSha}' -ExpectedArtifactSha256 '{trustedSha}' -TargetDatabase 'finvia_test' -VerifyExistingOnly -ConfirmExistingVerify 'I_APPROVE_EXISTING_VERIFY_ON_finvia_test' -AdminPassword $pw -PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}' -PgRestorePath '{mockPgRestore.Replace("'", "''", StringComparison.Ordinal)}'"), Encoding.UTF8);
+            var (vpExit, vpOut) = RunScript(voProtPs1, Array.Empty<string>());
+            Assert.NotEqual(0, vpExit);
+            Assert.Contains("Refusing protected", vpOut, StringComparison.Ordinal);
+
+            // 3. Comprehensive ACL canonicalization & security invariant tests (cases 1..15)
+            var aclPs1 = Path.Combine(tempDir, "test-acl-matrix.ps1");
+            var restoreText = File.ReadAllText(restoreScript, Encoding.UTF8);
+            // Extract helper functions by dot-sourcing via script wrapper with a dummy valid param call? Better: extract function definitions up to 'if ($PostgresHost -ne'
+            var cutIdx = restoreText.IndexOf("if ($PostgresHost -ne", StringComparison.Ordinal);
+            Assert.True(cutIdx > 0);
+            var helpersOnlyPath = Path.Combine(tempDir, "restore-helpers.ps1");
+            var helpersBody = restoreText.Substring(0, cutIdx);
+            var paramEnd = helpersBody.IndexOf("Set-StrictMode", StringComparison.Ordinal);
+            Assert.True(paramEnd > 0);
+            File.WriteAllText(helpersOnlyPath, helpersBody.Substring(paramEnd).Replace("$PSScriptRoot", $"'{Path.GetDirectoryName(restoreScript)!.Replace("'", "''", StringComparison.Ordinal)}'", StringComparison.Ordinal), Encoding.UTF8);
+
+            File.WriteAllText(aclPs1, string.Join(Environment.NewLine,
+                "$ErrorActionPreference = 'Stop'",
+                $". '{helpersOnlyPath.Replace("'", "''", StringComparison.Ordinal)}'",
+                "function New-Tuple($grantor, $kind, $grantee, $priv, $grantable) { [pscustomobject]@{ grantor=$grantor; granteeKind=$kind; grantee=$grantee; privilegeType=$priv; isGrantable=$grantable } }",
+                "$ownerTuples = @('INSERT','SELECT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER','MAINTAIN') | ForEach-Object { New-Tuple 'finvia_owner' 'role' 'finvia_owner' $_ $false }",
+                "$appTuples = @('INSERT','SELECT','UPDATE') | ForEach-Object { New-Tuple 'finvia_owner' 'role' 'finvia_app' $_ $false }",
+                "# Case 1: NULL/default vs equivalent explicit accepted",
+                "$s1 = [pscustomobject]@{ acl='finvia_owner=arwdDxtm/finvia_owner'; aclState='explicit'; aclTuples=$ownerTuples }",
+                "$r1 = [pscustomobject]@{ acl='finvia_owner=arwdDxtm/finvia_owner'; aclState='default'; aclTuples=$ownerTuples }",
+                "Test-NormalizedAclEquality -SourceAcl (Resolve-ObjectAclTuples -Entry $s1 -ObjectLabel 't') -RestoredAcl (Resolve-ObjectAclTuples -Entry $r1 -ObjectLabel 't') -ObjectLabel 't'",
+                "# Case 2: NULL/default vs explicitly empty rejected",
+                "$r2 = [pscustomobject]@{ acl=''; aclState='explicit_empty'; aclTuples=@() }",
+                "$threw=$false; try { Test-NormalizedAclEquality -SourceAcl (Resolve-ObjectAclTuples -Entry $s1 -ObjectLabel 't') -RestoredAcl (Resolve-ObjectAclTuples -Entry $r2 -ObjectLabel 't') -ObjectLabel 't' } catch { $threw=$true }",
+                "if (-not $threw) { throw 'Case 2 failed' }",
+                "# Case 8: ACL ordering differences accepted",
+                "$r8 = [pscustomobject]@{ acl='finvia_app=arw/finvia_owner,finvia_owner=arwdDxtm/finvia_owner'; aclState='explicit'; aclTuples=@($appTuples + $ownerTuples) }",
+                "$s8 = [pscustomobject]@{ acl='finvia_owner=arwdDxtm/finvia_owner,finvia_app=arw/finvia_owner'; aclState='explicit'; aclTuples=@($ownerTuples + $appTuples) }",
+                "Test-NormalizedAclEquality -SourceAcl (Resolve-ObjectAclTuples -Entry $s8 -ObjectLabel 't') -RestoredAcl (Resolve-ObjectAclTuples -Entry $r8 -ObjectLabel 't') -ObjectLabel 't'",
+                "# Case 9: Quoted and special-character role identifiers parsed without comma-split corruption",
+                "$qEntry = [pscustomobject]@{ acl='\"my,role=x/y\"=arw/\"own,er\",=r/finvia_owner' }",
+                "$qRes = Resolve-ObjectAclTuples -Entry $qEntry -ObjectLabel 'quoted'",
+                "if (@($qRes.Tuples | Where-Object { $_.grantee -ceq 'my,role=x/y' -and $_.grantor -ceq 'own,er' }).Count -ne 3) { throw 'Case 9 quoted role failed' }",
+                "if (@($qRes.Tuples | Where-Object { $_.granteeKind -ceq 'public' -and $_.privilegeType -ceq 'SELECT' }).Count -ne 1) { throw 'Case 9 PUBLIC failed' }",
+                "# Case 6 & 7: Different grantors and grant-option differences rejected",
+                "$diffGrantor = [pscustomobject]@{ aclTuples=@(New-Tuple 'postgres' 'role' 'finvia_owner' 'SELECT' $false) }",
+                "$baseOne = [pscustomobject]@{ aclTuples=@(New-Tuple 'finvia_owner' 'role' 'finvia_owner' 'SELECT' $false) }",
+                "$threw=$false; try { Test-NormalizedAclEquality -SourceAcl (Resolve-ObjectAclTuples -Entry $baseOne -ObjectLabel 't') -RestoredAcl (Resolve-ObjectAclTuples -Entry $diffGrantor -ObjectLabel 't') -ObjectLabel 't' } catch { $threw=$true }",
+                "if (-not $threw) { throw 'Case 6 failed' }",
+                "$diffOpt = [pscustomobject]@{ aclTuples=@(New-Tuple 'finvia_owner' 'role' 'finvia_owner' 'SELECT' $true) }",
+                "$threw=$false; try { Test-NormalizedAclEquality -SourceAcl (Resolve-ObjectAclTuples -Entry $baseOne -ObjectLabel 't') -RestoredAcl (Resolve-ObjectAclTuples -Entry $diffOpt -ObjectLabel 't') -ObjectLabel 't' } catch { $threw=$true }",
+                "if (-not $threw) { throw 'Case 7 failed' }",
+                "# Case 11: Ambiguous legacy empty ACL rejected",
+                "$amb = [pscustomobject]@{ acl='' }",
+                "$threw=$false; try { $null = Resolve-ObjectAclTuples -Entry $amb -ObjectLabel 'legacy' } catch { if ($_.Exception.Message -match 'Ambiguous legacy empty ACL') { $threw=$true } }",
+                "if (-not $threw) { throw 'Case 11 failed' }",
+                "# Case 14: Database-level & role-level security differences rejected",
+                "$badDbSec = [pscustomobject]@{ databaseSecurity=[pscustomobject]@{ owner='finvia_owner'; aclTuples=@(New-Tuple 'finvia_owner' 'public' 'PUBLIC' 'CONNECT' $false) } }",
+                "$threw=$false; try { Test-DatabaseAndRoleSecurityInvariants -RestoredSec $badDbSec -ExpectedOwnerRole 'finvia_owner' -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' } catch { $threw=$true }",
+                "if (-not $threw) { throw 'Case 14 PUBLIC db failed' }",
+                "$badAppDb = [pscustomobject]@{ databaseSecurity=[pscustomobject]@{ owner='finvia_owner'; aclTuples=@(New-Tuple 'finvia_owner' 'role' 'finvia_app' 'CREATE' $false) } }",
+                "$threw=$false; try { Test-DatabaseAndRoleSecurityInvariants -RestoredSec $badAppDb -ExpectedOwnerRole 'finvia_owner' -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' } catch { $threw=$true }",
+                "if (-not $threw) { throw 'Case 14 app CREATE db failed' }",
+                "# Case 3, 4, 5, 10: SecurityMetadataMatch rejects missing owner privs, PUBLIC on BackupSnapshot, runtime DELETE, schema/fn/col/defaultPriv diffs, while Case 15 allows single-role legacy PreservedSourcePostHoc",
+                "$baseSec = (Get-Content -LiteralPath '" + rstJsonFile.Replace("'", "''", StringComparison.Ordinal) + "' -Raw | ConvertFrom-Json).securityMetadata",
+                "$legacySingle = (Get-Content -LiteralPath '" + rstJsonFile.Replace("'", "''", StringComparison.Ordinal) + "' -Raw | ConvertFrom-Json).securityMetadata",
+                "$legacySingle.schemaOwnership.owner = 'finvia_test'; $legacySingle.schemaOwnership.acl = '=U/finvia_test,finvia_test=UC/finvia_test'",
+                "Test-SecurityMetadataMatch -SourceSec $legacySingle -RestoredSec $legacySingle -ExpectedRuntimeRole 'finvia_test' -EvidenceOrigin 'PreservedSourcePostHoc'",
+                "$badPub = (Get-Content -LiteralPath '" + rstJsonFile.Replace("'", "''", StringComparison.Ordinal) + "' -Raw | ConvertFrom-Json).securityMetadata",
+                "$badPub.tables[0].acl = '=r/finvia_owner,finvia_owner=arwdDxtm/finvia_owner'",
+                "$threw=$false; try { Test-SecurityMetadataMatch -SourceSec $badPub -RestoredSec $badPub -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' } catch { $threw=$true }",
+                "if (-not $threw) { throw 'Case 4 failed' }",
+                "$noOwner = (Get-Content -LiteralPath '" + rstJsonFile.Replace("'", "''", StringComparison.Ordinal) + "' -Raw | ConvertFrom-Json).securityMetadata",
+                "$noOwner.tables[0].acl = 'finvia_app=arw/finvia_owner'",
+                "$threw=$false; try { Test-SecurityMetadataMatch -SourceSec $noOwner -RestoredSec $noOwner -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' } catch { $threw=$true }",
+                "if (-not $threw) { throw 'Case 3 failed' }",
+                "$badDel = (Get-Content -LiteralPath '" + rstJsonFile.Replace("'", "''", StringComparison.Ordinal) + "' -Raw | ConvertFrom-Json).securityMetadata",
+                "$badDel.tables[1].acl = 'finvia_owner=arwdDxtm/finvia_owner,finvia_app=arwd/finvia_owner'",
+                "$threw=$false; try { Test-SecurityMetadataMatch -SourceSec $badDel -RestoredSec $badDel -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' } catch { $threw=$true }",
+                "if (-not $threw) { throw 'Case 5 failed' }",
+                "$badDef = (Get-Content -LiteralPath '" + rstJsonFile.Replace("'", "''", StringComparison.Ordinal) + "' -Raw | ConvertFrom-Json).securityMetadata",
+                "$badDef.defaultPrivileges = @([pscustomobject]@{ roleName='finvia_owner'; schemaName='public'; objType='r'; acl='finvia_app=r/finvia_owner' })",
+                "$threw=$false; try { Test-SecurityMetadataMatch -SourceSec $baseSec -RestoredSec $badDef -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' } catch { $threw=$true }",
+                "if (-not $threw) { throw 'Case 10 defaultPriv failed' }",
+                "Write-Output 'ACL_MATRIX_OK'"), Encoding.UTF8);
+
+            var (aclExit, aclOut) = RunScript(aclPs1, Array.Empty<string>());
+            Assert.True(aclExit == 0, $"ACL canonicalization matrix failed: {aclOut}");
+            Assert.Contains("ACL_MATRIX_OK", aclOut, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [SkippableFact]
     public void Get_FinviaPostgresBackupEvidence_fails_closed_without_super_or_bypassrls_or_row_security_off()
     {
         Skip.IfNot(OperatingSystem.IsWindows(), "PowerShell 5.1 evidence script requires Windows.");

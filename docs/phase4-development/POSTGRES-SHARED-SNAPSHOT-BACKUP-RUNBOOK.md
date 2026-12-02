@@ -145,3 +145,26 @@ if ($rstEv.aggregateSha256.ToLowerInvariant() -cne $srcEv.aggregateSha256.ToLowe
 }
 Write-Output ("STAGE3_RESTORE_VERIFIED: db=finvia_ag01_verify_m1_snapshot aggregateSha256={0}" -f $rstEv.aggregateSha256.ToLowerInvariant())
 ```
+
+## Evidence Schema Compatibility & Canonical ACLs
+
+- [Get-FinviaPostgresBackupEvidence.ps1](../../scripts/Get-FinviaPostgresBackupEvidence.ps1) emits `format = "finvia-postgres-evidence-v1"` with backward-compatible additive fields (`aclState`, `aclTuples` with `granteeKind: "public" | "role"`, `databaseSecurity`, and `roleSecurity`), using PostgreSQL-native `acldefault` and `aclexplode` while preserving all data digest algorithms unchanged.
+- [Test-FinviaPostgresRestore.ps1](../../scripts/Test-FinviaPostgresRestore.ps1) accepts equivalent `'default'` (`relacl IS NULL`) vs. `'explicit'` ACLs only when ownership and canonical `aclTuples` match, rejects `'explicit_empty'` (`'{}'::aclitem[]`) vs. `'default'`, parses non-empty legacy ACL strings via PostgreSQL `aclitem[]`/`aclexplode` (failing closed on ambiguous legacy empty `acl == ""`), and validates current `databaseSecurity`/`roleSecurity` invariants without claiming backup-time equivalence for uncaptured cluster metadata.
+
+## Stage 3b — Guarded Verification-Only Mode (Existing Restored Database)
+
+To verify an already-restored disposable database (such as `finvia_ag01_verify_m1_snapshot`) strictly read-only without `createdb`, `pg_restore`, or `DROP DATABASE`:
+
+```powershell
+.\scripts\Test-FinviaPostgresRestore.ps1 `
+    -BackupPath 'C:\Users\mukes\Finvia-Secure-Backups\finvia_test-20261202T140252Z-d29446abfa7e4a18ba8d906dcc57a7f7\finvia_test-20261202T140252Z-d29446abfa7e4a18ba8d906dcc57a7f7.dump' `
+    -ManifestPath 'C:\Users\mukes\Finvia-Secure-Backups\finvia_test-20261202T140252Z-d29446abfa7e4a18ba8d906dcc57a7f7\finvia_test-20261202T140252Z-d29446abfa7e4a18ba8d906dcc57a7f7.manifest.json' `
+    -SourceEvidencePath 'C:\Users\mukes\Finvia-Secure-Backups\finvia_test-20261202T140252Z-d29446abfa7e4a18ba8d906dcc57a7f7\finvia_test-20261202T140252Z-d29446abfa7e4a18ba8d906dcc57a7f7.evidence.json' `
+    -ExpectedSourceDatabase 'finvia_test' `
+    -ExpectedSourceEvidenceSha256 '7be758e55bf30c936f98e691dfe4a8bc9350260526226fbdc67400f9adf30656' `
+    -ExpectedArtifactSha256 'bc8044276a990fbce811c652b472b58c29ecc0ec5856a66c5a749544c11e892c' `
+    -TargetDatabase 'finvia_ag01_verify_m1_snapshot' `
+    -VerifyExistingOnly `
+    -ConfirmExistingVerify 'I_APPROVE_EXISTING_VERIFY_ON_finvia_ag01_verify_m1_snapshot' `
+    -PostRestoreEvidenceOutputPath 'C:\Users\mukes\Finvia-Secure-Backups\finvia-diag-20261202T141835Z-f21f794d2905457f8a72c4af01dacbe3\verified-existing-restore-evidence.json'
+```

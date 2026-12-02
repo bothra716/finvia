@@ -34,7 +34,11 @@ param(
 
     [Parameter(Mandatory)][string]$TargetDatabase,
 
-    [Parameter(Mandatory)][string]$ConfirmDisposableRestore,
+    [string]$ConfirmDisposableRestore = '',
+
+    [switch]$VerifyExistingOnly,
+
+    [string]$ConfirmExistingVerify = '',
 
     [string]$PostgresHost = '127.0.0.1',
 
@@ -77,7 +81,8 @@ $ExpectedServerAddr = $savedExpectedServerAddr
 function Assert-DisposableRestoreTarget {
     param(
         [Parameter(Mandatory)][string]$DatabaseName,
-        [Parameter(Mandatory)][string]$AuthorizationToken
+        [Parameter(Mandatory)][string]$AuthorizationToken,
+        [bool]$IsVerifyExistingOnly = $false
     )
 
     $protected = @('finvia_test', 'finvia_restore_check', 'finvia_disposable_m1', 'finvia_ag01_verify_20261202', 'postgres', 'template0', 'template1')
@@ -89,9 +94,14 @@ function Assert-DisposableRestoreTarget {
         throw "Target database '$DatabaseName' must match '^finvia_ag01_verify(_[a-z0-9_]+)?$'."
     }
 
-    $expectedAuth = "I_APPROVE_DISPOSABLE_RESTORE_ON_$DatabaseName"
+    $expectedAuth = if ($IsVerifyExistingOnly) {
+        "I_APPROVE_EXISTING_VERIFY_ON_$DatabaseName"
+    }
+    else {
+        "I_APPROVE_DISPOSABLE_RESTORE_ON_$DatabaseName"
+    }
     if ($AuthorizationToken -cne $expectedAuth) {
-        throw "Refusing restore without exact authorization token '$expectedAuth'."
+        throw "Refusing operation without exact authorization token '$expectedAuth'."
     }
 }
 
@@ -201,19 +211,236 @@ function Test-DigestInventory {
     }
 }
 
+function ConvertFrom-PgAclGrammar {
+    param([Parameter(Mandatory)][string]$AclText)
+
+    $privMap = @{
+        'a' = 'INSERT'
+        'r' = 'SELECT'
+        'w' = 'UPDATE'
+        'd' = 'DELETE'
+        'D' = 'TRUNCATE'
+        'x' = 'REFERENCES'
+        't' = 'TRIGGER'
+        'm' = 'MAINTAIN'
+        'X' = 'EXECUTE'
+        'U' = 'USAGE'
+        'C' = 'CREATE'
+        'c' = 'CONNECT'
+        'T' = 'TEMPORARY'
+    }
+
+    function Read-PgAclIdent {
+        param([string]$Text, [ref]$Pos, [char[]]$StopChars)
+        $i = $Pos.Value
+        $len = $Text.Length
+        if ($i -lt $len -and $Text[$i] -eq '"') {
+            $i++
+            $sb = New-Object System.Text.StringBuilder
+            while ($i -lt $len) {
+                $ch = $Text[$i]
+                if ($ch -eq '"') {
+                    if (($i + 1) -lt $len -and $Text[$i + 1] -eq '"') {
+                        [void]$sb.Append('"')
+                        $i += 2
+                        continue
+                    }
+                    $i++
+                    break
+                }
+                [void]$sb.Append($ch)
+                $i++
+            }
+            $Pos.Value = $i
+            return $sb.ToString()
+        }
+        $start = $i
+        while ($i -lt $len -and ($StopChars -notcontains $Text[$i])) {
+            $i++
+        }
+        $Pos.Value = $i
+        return $Text.Substring($start, $i - $start)
+    }
+
+    $tuples = New-Object 'System.Collections.Generic.List[object]'
+    $pos = 0
+    $len = $AclText.Length
+    while ($pos -lt $len) {
+        $granteeRaw = Read-PgAclIdent -Text $AclText -Pos ([ref]$pos) -StopChars @('=')
+        if ($pos -ge $len -or $AclText[$pos] -ne '=') {
+            throw "Malformed PostgreSQL ACL item near position $pos in '$AclText'."
+        }
+        $pos++ # skip '='
+        $privStart = $pos
+        while ($pos -lt $len -and $AclText[$pos] -ne '/') {
+            $pos++
+        }
+        if ($pos -ge $len -or $AclText[$pos] -ne '/') {
+            throw "Malformed PostgreSQL ACL privileges near position $pos in '$AclText'."
+        }
+        $privStr = $AclText.Substring($privStart, $pos - $privStart)
+        $pos++ # skip '/'
+        $grantor = Read-PgAclIdent -Text $AclText -Pos ([ref]$pos) -StopChars @(',')
+        if ([string]::IsNullOrEmpty($grantor)) {
+            throw "Malformed PostgreSQL ACL grantor in '$AclText'."
+        }
+        if ($pos -lt $len) {
+            if ($AclText[$pos] -ne ',') {
+                throw "Expected ',' separator in ACL string '$AclText' at position $pos."
+            }
+            $pos++
+        }
+
+        $granteeKind = if ([string]::IsNullOrEmpty($granteeRaw)) { 'public' } else { 'role' }
+        $grantee = if ([string]::IsNullOrEmpty($granteeRaw)) { 'PUBLIC' } else { $granteeRaw }
+
+        for ($j = 0; $j -lt $privStr.Length; $j++) {
+            $code = [string]$privStr[$j]
+            if (-not $privMap.ContainsKey($code)) {
+                throw "Unsupported PostgreSQL ACL privilege code '$code' in '$AclText'."
+            }
+            $isGrantable = $false
+            if (($j + 1) -lt $privStr.Length -and $privStr[$j + 1] -eq '*') {
+                $isGrantable = $true
+                $j++
+            }
+            $tuples.Add([pscustomobject]@{
+                grantor       = $grantor
+                granteeKind   = $granteeKind
+                grantee       = $grantee
+                privilegeType = $privMap[$code]
+                isGrantable   = $isGrantable
+            })
+        }
+    }
+
+    return @($tuples | Sort-Object grantor, granteeKind, grantee, privilegeType, isGrantable)
+}
+
+function Resolve-ObjectAclTuples {
+    param(
+        [Parameter(Mandatory)]$Entry,
+        [Parameter(Mandatory)][string]$ObjectLabel,
+        [string]$PsqlPath = '',
+        [string]$PostgresHost = '127.0.0.1',
+        [int]$PostgresPort = 5432,
+        [string]$AdminUser = 'postgres',
+        [string]$TargetDatabase = 'postgres'
+    )
+
+    $hasTuples = ($null -ne $Entry.PSObject.Properties['aclTuples'])
+    $hasState = ($null -ne $Entry.PSObject.Properties['aclState'])
+    $aclState = if ($hasState) { [string]$Entry.aclState } else { '' }
+
+    if ($hasTuples) {
+        if ([string]::IsNullOrWhiteSpace($aclState)) { $aclState = 'explicit' }
+        $sorted = @($Entry.aclTuples | Sort-Object grantor, granteeKind, grantee, privilegeType, isGrantable)
+        return [pscustomobject]@{ AclState = $aclState; Tuples = $sorted }
+    }
+
+    if ($aclState -ceq 'explicit_empty') {
+        return [pscustomobject]@{ AclState = 'explicit_empty'; Tuples = @() }
+    }
+
+    $aclText = [string]$Entry.acl
+    if ([string]::IsNullOrWhiteSpace($aclText)) {
+        throw "Ambiguous legacy empty ACL on '$ObjectLabel': cannot distinguish NULL/default from explicitly empty '{}' without aclState/aclTuples."
+    }
+
+    # Prefer PostgreSQL-native aclitem[] + aclexplode parsing when connected to a real PostgreSQL instance.
+    if (-not [string]::IsNullOrWhiteSpace($PsqlPath) -and (Test-Path -LiteralPath $PsqlPath -PathType Leaf) -and -not [string]::IsNullOrWhiteSpace($env:PGPASSWORD)) {
+        $aclSql = @"
+BEGIN TRANSACTION READ ONLY;
+SET LOCAL finvia.acl_text = :'acl_text';
+SELECT COALESCE(json_agg(json_build_object(
+    'grantor', pg_get_userbyid(a.grantor),
+    'granteeKind', CASE WHEN a.grantee = 0 THEN 'public' ELSE 'role' END,
+    'grantee', CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END,
+    'privilegeType', a.privilege_type,
+    'isGrantable', a.is_grantable
+) ORDER BY pg_get_userbyid(a.grantor), CASE WHEN a.grantee = 0 THEN 'public' ELSE 'role' END, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END, a.privilege_type, a.is_grantable), '[]'::json)::text
+FROM aclexplode(('{' || current_setting('finvia.acl_text') || '}')::aclitem[]) AS a;
+ROLLBACK;
+"@
+        $prevErr = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $pgOut = $aclSql | & $PsqlPath -X -q -t -A -w -h $PostgresHost -p $PostgresPort -U $AdminUser -d $TargetDatabase -v 'ON_ERROR_STOP=1' -v "acl_text=$aclText" 2>$null
+            $pgExit = $LASTEXITCODE
+        }
+        catch {
+            $pgExit = 1
+            $pgOut = @()
+        }
+        finally {
+            $ErrorActionPreference = $prevErr
+        }
+        if ($pgExit -eq 0) {
+            $jsonLine = @($pgOut | Where-Object { $_ -match '^\[' }) | Select-Object -Last 1
+            if ($jsonLine) {
+                $parsed = @($jsonLine | ConvertFrom-Json | Sort-Object grantor, granteeKind, grantee, privilegeType, isGrantable)
+                return [pscustomobject]@{ AclState = 'legacy_non_empty'; Tuples = $parsed }
+            }
+        }
+    }
+
+    $grammarTuples = ConvertFrom-PgAclGrammar -AclText $aclText
+    return [pscustomobject]@{ AclState = 'legacy_non_empty'; Tuples = $grammarTuples }
+}
+
+function Test-NormalizedAclEquality {
+    param(
+        [Parameter(Mandatory)]$SourceAcl,
+        [Parameter(Mandatory)]$RestoredAcl,
+        [Parameter(Mandatory)][string]$ObjectLabel
+    )
+
+    $srcEmpty = ($SourceAcl.AclState -ceq 'explicit_empty')
+    $rstEmpty = ($RestoredAcl.AclState -ceq 'explicit_empty')
+    if ($srcEmpty -ne $rstEmpty) {
+        throw "ACL empty-state mismatch on '$ObjectLabel': source=$($SourceAcl.AclState) restored=$($RestoredAcl.AclState)."
+    }
+
+    $srcJson = ConvertTo-CanonicalMetadataJson @($SourceAcl.Tuples | Select-Object grantor, granteeKind, grantee, privilegeType, isGrantable)
+    $rstJson = ConvertTo-CanonicalMetadataJson @($RestoredAcl.Tuples | Select-Object grantor, granteeKind, grantee, privilegeType, isGrantable)
+    if ($srcJson -cne $rstJson) {
+        throw "Canonical ACL mismatch on '$ObjectLabel': source=$srcJson restored=$rstJson."
+    }
+}
+
 function Test-SecurityMetadataMatch {
     param(
         [Parameter(Mandatory)]$SourceSec,
         [Parameter(Mandatory)]$RestoredSec,
         [Parameter(Mandatory)][string]$ExpectedRuntimeRole,
-        [bool]$IsRemappedMode = $false
+        [Parameter(Mandatory)][string]$EvidenceOrigin,
+        [bool]$IsRemappedMode = $false,
+        [string]$PsqlPath = '',
+        [string]$PostgresHost = '127.0.0.1',
+        [int]$PostgresPort = 5432,
+        [string]$AdminUser = 'postgres',
+        [string]$TargetDatabase = 'postgres'
     )
 
+    $aclCtx = @{
+        PsqlPath       = $PsqlPath
+        PostgresHost   = $PostgresHost
+        PostgresPort   = $PostgresPort
+        AdminUser      = $AdminUser
+        TargetDatabase = $TargetDatabase
+    }
+    $isSeparatedProfile = ($EvidenceOrigin -ceq 'BackupSnapshot') -or ([string]$SourceSec.schemaOwnership.owner -cne $ExpectedRuntimeRole)
+
     if (-not $IsRemappedMode) {
-        $srcSchema = ConvertTo-CanonicalMetadataJson $SourceSec.schemaOwnership
-        $rstSchema = ConvertTo-CanonicalMetadataJson $RestoredSec.schemaOwnership
-        if ($srcSchema -cne $rstSchema) {
-            throw "Schema ownership/ACL mismatch: source=$srcSchema restored=$rstSchema"
+        if ([string]$SourceSec.schemaOwnership.schemaName -cne [string]$RestoredSec.schemaOwnership.schemaName -or
+            [string]$SourceSec.schemaOwnership.owner -cne [string]$RestoredSec.schemaOwnership.owner) {
+            throw "Schema ownership mismatch: source=$($SourceSec.schemaOwnership.owner) restored=$($RestoredSec.schemaOwnership.owner)."
+        }
+        $srcSchemaAcl = Resolve-ObjectAclTuples -Entry $SourceSec.schemaOwnership -ObjectLabel 'schema:public' @aclCtx
+        $rstSchemaAcl = Resolve-ObjectAclTuples -Entry $RestoredSec.schemaOwnership -ObjectLabel 'schema:public' @aclCtx
+        Test-NormalizedAclEquality -SourceAcl $srcSchemaAcl -RestoredAcl $rstSchemaAcl -ObjectLabel 'schema:public'
+        if ($isSeparatedProfile -and (@($rstSchemaAcl.Tuples | Where-Object { $_.granteeKind -ceq 'public' }).Count -gt 0)) {
+            throw "Unexpected PUBLIC privilege on schema 'public'."
         }
     }
 
@@ -229,17 +456,6 @@ function Test-SecurityMetadataMatch {
     $rstTables = @($RestoredSec.tables | Sort-Object -Property tableName)
     if ($srcTables.Count -ne $rstTables.Count) {
         throw "Table metadata count mismatch: source=$($srcTables.Count) restored=$($rstTables.Count)."
-    }
-
-    if (-not $IsRemappedMode) {
-        foreach ($tblEntry in $rstTables) {
-            $aclParts = @([string]$tblEntry.acl -split ',')
-            foreach ($part in $aclParts) {
-                if ($part -cmatch ("^" + [regex]::Escape($ExpectedRuntimeRole) + "=[^/]*d")) {
-                    throw "Runtime role '$ExpectedRuntimeRole' holds unexpected DELETE privilege on '$($tblEntry.tableName)' ($part)."
-                }
-            }
-        }
     }
 
     $rstTableMap = @{}
@@ -259,8 +475,21 @@ function Test-SecurityMetadataMatch {
             if ([string]$s.owner -cne [string]$r.owner) {
                 throw "Table owner mismatch on '$($r.tableName)': source='$($s.owner)' restored='$($r.owner)'."
             }
-            if ([string]$s.acl -cne [string]$r.acl) {
-                throw "Table ACL mismatch on '$($r.tableName)': source='$($s.acl)' restored='$($r.acl)'."
+            $srcTblAcl = Resolve-ObjectAclTuples -Entry $s -ObjectLabel "table:$($r.tableName)" @aclCtx
+            $rstTblAcl = Resolve-ObjectAclTuples -Entry $r -ObjectLabel "table:$($r.tableName)" @aclCtx
+            Test-NormalizedAclEquality -SourceAcl $srcTblAcl -RestoredAcl $rstTblAcl -ObjectLabel "table:$($r.tableName)"
+
+            if ($isSeparatedProfile) {
+                if (@($rstTblAcl.Tuples | Where-Object { $_.granteeKind -ceq 'public' }).Count -gt 0) {
+                    throw "Unexpected PUBLIC privilege on table '$($r.tableName)'."
+                }
+                if (@($rstTblAcl.Tuples | Where-Object { $_.granteeKind -ceq 'role' -and $_.grantee -ceq $ExpectedRuntimeRole -and $_.privilegeType -ceq 'DELETE' }).Count -gt 0) {
+                    throw "Runtime role '$ExpectedRuntimeRole' holds unexpected DELETE privilege on '$($r.tableName)'."
+                }
+                $ownerPrivs = @($rstTblAcl.Tuples | Where-Object { $_.granteeKind -ceq 'role' -and $_.grantee -ceq [string]$r.owner })
+                if ($ownerPrivs.Count -eq 0) {
+                    throw "Owner '$([string]$r.owner)' holds no privileges on table '$($r.tableName)'."
+                }
             }
         }
     }
@@ -276,16 +505,34 @@ function Test-SecurityMetadataMatch {
     }
 
     if (-not $IsRemappedMode) {
-        $srcColAcls = ConvertTo-CanonicalMetadataJson @($SourceSec.columnAcls | Sort-Object tableName, columnName)
-        $rstColAcls = ConvertTo-CanonicalMetadataJson @($RestoredSec.columnAcls | Sort-Object tableName, columnName)
-        if ($srcColAcls -cne $rstColAcls) {
-            throw "Column ACL mismatch between source and restored databases."
+        $srcCols = @($SourceSec.columnAcls | Sort-Object tableName, columnName)
+        $rstCols = @($RestoredSec.columnAcls | Sort-Object tableName, columnName)
+        if ($srcCols.Count -ne $rstCols.Count) {
+            throw "Column ACL count mismatch: source=$($srcCols.Count) restored=$($rstCols.Count)."
+        }
+        for ($i = 0; $i -lt $srcCols.Count; $i++) {
+            $sc = $srcCols[$i]; $rc = $rstCols[$i]
+            if ([string]$sc.tableName -cne [string]$rc.tableName -or [string]$sc.columnName -cne [string]$rc.columnName) {
+                throw "Column ACL identity mismatch between source and restored databases."
+            }
+            $sColAcl = Resolve-ObjectAclTuples -Entry $sc -ObjectLabel "column:$($rc.tableName).$($rc.columnName)" @aclCtx
+            $rColAcl = Resolve-ObjectAclTuples -Entry $rc -ObjectLabel "column:$($rc.tableName).$($rc.columnName)" @aclCtx
+            Test-NormalizedAclEquality -SourceAcl $sColAcl -RestoredAcl $rColAcl -ObjectLabel "column:$($rc.tableName).$($rc.columnName)"
         }
 
-        $srcDefPriv = ConvertTo-CanonicalMetadataJson @($SourceSec.defaultPrivileges | Sort-Object roleName, schemaName, objType)
-        $rstDefPriv = ConvertTo-CanonicalMetadataJson @($RestoredSec.defaultPrivileges | Sort-Object roleName, schemaName, objType)
-        if ($srcDefPriv -cne $rstDefPriv) {
-            throw "Default privileges mismatch between source and restored databases."
+        $srcDefs = @($SourceSec.defaultPrivileges | Sort-Object roleName, schemaName, objType)
+        $rstDefs = @($RestoredSec.defaultPrivileges | Sort-Object roleName, schemaName, objType)
+        if ($srcDefs.Count -ne $rstDefs.Count) {
+            throw "Default privileges count mismatch: source=$($srcDefs.Count) restored=$($rstDefs.Count)."
+        }
+        for ($i = 0; $i -lt $srcDefs.Count; $i++) {
+            $sd = $srcDefs[$i]; $rd = $rstDefs[$i]
+            if ([string]$sd.roleName -cne [string]$rd.roleName -or [string]$sd.schemaName -cne [string]$rd.schemaName -or [string]$sd.objType -cne [string]$rd.objType) {
+                throw "Default privileges identity mismatch between source and restored databases."
+            }
+            $sDefAcl = Resolve-ObjectAclTuples -Entry $sd -ObjectLabel "defaultPriv:$($rd.roleName).$($rd.schemaName).$($rd.objType)" @aclCtx
+            $rDefAcl = Resolve-ObjectAclTuples -Entry $rd -ObjectLabel "defaultPriv:$($rd.roleName).$($rd.schemaName).$($rd.objType)" @aclCtx
+            Test-NormalizedAclEquality -SourceAcl $sDefAcl -RestoredAcl $rDefAcl -ObjectLabel "defaultPriv:$($rd.roleName).$($rd.schemaName).$($rd.objType)"
         }
     }
 
@@ -308,8 +555,14 @@ function Test-SecurityMetadataMatch {
             throw "Function definition/signature mismatch on '$($sf.functionName)'."
         }
         if (-not $IsRemappedMode) {
-            if ([string]$sf.owner -cne [string]$rf.owner -or [string]$sf.acl -cne [string]$rf.acl) {
-                throw "Function owner/ACL mismatch on '$($sf.functionName)'."
+            if ([string]$sf.owner -cne [string]$rf.owner) {
+                throw "Function owner mismatch on '$($sf.functionName)': source='$($sf.owner)' restored='$($rf.owner)'."
+            }
+            $sFnAcl = Resolve-ObjectAclTuples -Entry $sf -ObjectLabel "function:$($rf.functionName)" @aclCtx
+            $rFnAcl = Resolve-ObjectAclTuples -Entry $rf -ObjectLabel "function:$($rf.functionName)" @aclCtx
+            Test-NormalizedAclEquality -SourceAcl $sFnAcl -RestoredAcl $rFnAcl -ObjectLabel "function:$($rf.functionName)"
+            if ($isSeparatedProfile -and (@($rFnAcl.Tuples | Where-Object { $_.granteeKind -ceq 'public' }).Count -gt 0)) {
+                throw "Unexpected PUBLIC privilege on function '$($rf.functionName)'."
             }
         }
     }
@@ -333,6 +586,58 @@ function Test-SecurityMetadataMatch {
     }
     if ((ConvertTo-CanonicalMetadataJson $srcTriggers) -cne (ConvertTo-CanonicalMetadataJson $rstTriggers)) {
         throw "Trigger definitions or enabled states mismatch between source and restored databases."
+    }
+}
+
+function Test-DatabaseAndRoleSecurityInvariants {
+    param(
+        [Parameter(Mandatory)]$RestoredSec,
+        [Parameter(Mandatory)][string]$ExpectedOwnerRole,
+        [Parameter(Mandatory)][string]$ExpectedRuntimeRole,
+        [Parameter(Mandatory)][string]$EvidenceOrigin,
+        [bool]$IsRemappedMode = $false
+    )
+
+    if ($IsRemappedMode -or ($EvidenceOrigin -cne 'BackupSnapshot' -and $ExpectedOwnerRole -ceq $ExpectedRuntimeRole)) {
+        return
+    }
+
+    $dbSecProp = $RestoredSec.PSObject.Properties['databaseSecurity']
+    if ($dbSecProp -and $null -ne $dbSecProp.Value) {
+        $dbSec = $dbSecProp.Value
+        if ([string]$dbSec.owner -cne $ExpectedOwnerRole) {
+            throw "Database owner invariant failed: expected '$ExpectedOwnerRole', actual '$($dbSec.owner)'."
+        }
+        $dbTuples = @($dbSec.aclTuples)
+        if (@($dbTuples | Where-Object { $_.granteeKind -ceq 'public' }).Count -gt 0) {
+            throw "Database ACL invariant failed: PUBLIC holds privileges on target database."
+        }
+        $badAppDbPrivs = @($dbTuples | Where-Object {
+                $_.granteeKind -ceq 'role' -and $_.grantee -ceq $ExpectedRuntimeRole -and $_.privilegeType -in @('CREATE', 'TEMPORARY')
+            })
+        if ($badAppDbPrivs.Count -gt 0) {
+            throw "Database ACL invariant failed: runtime role '$ExpectedRuntimeRole' holds CREATE or TEMPORARY privilege on database."
+        }
+    }
+
+    $roleSecProp = $RestoredSec.PSObject.Properties['roleSecurity']
+    if ($roleSecProp -and $null -ne $roleSecProp.Value) {
+        $roleSec = $roleSecProp.Value
+        foreach ($rn in @($ExpectedOwnerRole, $ExpectedRuntimeRole)) {
+            $rObj = @($roleSec.roles | Where-Object { $_.rolname -ceq $rn }) | Select-Object -First 1
+            if ($null -eq $rObj) {
+                throw "Cluster role invariant failed: expected role '$rn' not found."
+            }
+            if ([bool]$rObj.rolsuper -or [bool]$rObj.rolcreatedb -or [bool]$rObj.rolcreaterole -or [bool]$rObj.rolbypassrls) {
+                throw "Cluster role invariant failed: role '$rn' holds elevated privilege (SUPERUSER/CREATEDB/CREATEROLE/BYPASSRLS)."
+            }
+        }
+        $badMembership = @($roleSec.roleMemberships | Where-Object {
+                $_.member -ceq $ExpectedRuntimeRole -and $_.role -in @($ExpectedOwnerRole, 'postgres')
+            })
+        if ($badMembership.Count -gt 0) {
+            throw "Cluster role invariant failed: runtime role '$ExpectedRuntimeRole' is a member of '$($badMembership[0].role)'."
+        }
     }
 }
 
@@ -430,6 +735,19 @@ function Test-PostRestoreVerification {
         -SourceSec $SourceEvidence.securityMetadata `
         -RestoredSec $RestoredEvidence.securityMetadata `
         -ExpectedRuntimeRole $ExpectedRuntimeRole `
+        -EvidenceOrigin ([string]$SourceEvidence.evidenceOrigin) `
+        -IsRemappedMode $IsRemappedMode `
+        -PsqlPath $PsqlPath `
+        -PostgresHost $PostgresHost `
+        -PostgresPort $PostgresPort `
+        -AdminUser $AdminUser `
+        -TargetDatabase $ExpectedDatabase
+
+    Test-DatabaseAndRoleSecurityInvariants `
+        -RestoredSec $RestoredEvidence.securityMetadata `
+        -ExpectedOwnerRole ([string]$SourceEvidence.connection.databaseOwner) `
+        -ExpectedRuntimeRole $ExpectedRuntimeRole `
+        -EvidenceOrigin ([string]$SourceEvidence.evidenceOrigin) `
         -IsRemappedMode $IsRemappedMode
 }
 
@@ -452,7 +770,8 @@ if ($ExpectedArtifactSha256 -notmatch '^[0-9a-fA-F]{64}$') {
 }
 $expectedShaNormalized = $ExpectedArtifactSha256.ToLowerInvariant()
 
-Assert-DisposableRestoreTarget -DatabaseName $TargetDatabase -AuthorizationToken $ConfirmDisposableRestore
+$authToken = if ($VerifyExistingOnly) { $ConfirmExistingVerify } else { $ConfirmDisposableRestore }
+Assert-DisposableRestoreTarget -DatabaseName $TargetDatabase -AuthorizationToken $authToken -IsVerifyExistingOnly ([bool]$VerifyExistingOnly)
 
 if (-not (Test-Path -LiteralPath $SourceEvidencePath -PathType Leaf)) {
     throw "Missing source evidence file at '$SourceEvidencePath'."
@@ -571,7 +890,8 @@ if ($verifyExit -ne 0) {
     throw "Manifest and archive verification failed with exit code $verifyExit."
 }
 
-foreach ($exe in @($PsqlPath, $PgRestorePath, $CreateDbPath)) {
+$requiredTools = if ($VerifyExistingOnly) { @($PsqlPath, $PgRestorePath) } else { @($PsqlPath, $PgRestorePath, $CreateDbPath) }
+foreach ($exe in $requiredTools) {
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw "Required PostgreSQL tool not found at '$exe'."
     }
@@ -584,7 +904,12 @@ $stagingDir = Join-Path ([System.IO.Path]::GetTempPath()) ("finvia-stage-" + [Gu
 $stagingBackupPath = Join-Path $stagingDir "restore.dump"
 $preflightSqlPath = Join-Path $stagingDir "preflight.sql"
 $restoredEvidencePath = if ([string]::IsNullOrWhiteSpace($PostRestoreEvidenceOutputPath)) {
-    Join-Path ([System.IO.Path]::GetTempPath()) ("finvia-restored-evidence-" + [Guid]::NewGuid().ToString('N') + ".json")
+    if ($VerifyExistingOnly) {
+        $evStamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+        Join-Path ([System.IO.Path]::GetTempPath()) ("finvia-existing-verify-$evStamp-" + [Guid]::NewGuid().ToString('N').Substring(0, 8) + ".json")
+    } else {
+        Join-Path ([System.IO.Path]::GetTempPath()) ("finvia-restored-evidence-" + [Guid]::NewGuid().ToString('N') + ".json")
+    }
 } else {
     $PostRestoreEvidenceOutputPath
 }
@@ -630,72 +955,79 @@ try {
     if ($pfParts[2] -cne $ExpectedServerAddr -or [int]$pfParts[3] -ne $PostgresPort) {
         throw "Unexpected server endpoint '$($pfParts[2]):$($pfParts[3])' (expected '${ExpectedServerAddr}:${PostgresPort}')."
     }
-    if ([int]$pfParts[4] -ne 0) {
+    if ($VerifyExistingOnly) {
+        if ([int]$pfParts[4] -ne 1) {
+            throw "Target database '$TargetDatabase' does not exist for -VerifyExistingOnly."
+        }
+    }
+    elseif ([int]$pfParts[4] -ne 0) {
         throw "Refusing to restore into existing database '$TargetDatabase'. Supply a new disposable database name."
     }
     if ([int]$pfParts[5] -ne 1) {
         throw "Expected database owner role '$expectedDbOwner' does not exist in PostgreSQL cluster."
     }
 
-    # Copy backup to restricted staging directory and verify hash.
-    [System.IO.File]::Copy($BackupPath, $stagingBackupPath, $true)
-    $stagingSha = Get-FileSha256Hex -Path $stagingBackupPath
-    if ($stagingSha -cne $expectedShaNormalized) {
-        throw "Staging archive SHA-256 '$stagingSha' does not match trusted ExpectedArtifactSha256 '$expectedShaNormalized'."
-    }
+    if (-not $VerifyExistingOnly) {
+        # Copy backup to restricted staging directory and verify hash.
+        [System.IO.File]::Copy($BackupPath, $stagingBackupPath, $true)
+        $stagingSha = Get-FileSha256Hex -Path $stagingBackupPath
+        if ($stagingSha -cne $expectedShaNormalized) {
+            throw "Staging archive SHA-256 '$stagingSha' does not match trusted ExpectedArtifactSha256 '$expectedShaNormalized'."
+        }
 
-    $prevErr = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        & $CreateDbPath -h $PostgresHost -p $PostgresPort -U $AdminUser -T template0 -O $expectedDbOwner $TargetDatabase 2>&1 | Out-Null
-        $createDbExit = $LASTEXITCODE
-    }
-    finally {
-        $ErrorActionPreference = $prevErr
-    }
-    if ($createDbExit -ne 0) {
-        throw "createdb from template0 failed for '$TargetDatabase' (exit $createDbExit)."
-    }
+        $prevErr = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $CreateDbPath -h $PostgresHost -p $PostgresPort -U $AdminUser -T template0 -O $expectedDbOwner $TargetDatabase 2>&1 | Out-Null
+            $createDbExit = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $prevErr
+        }
+        if ($createDbExit -ne 0) {
+            throw "createdb from template0 failed for '$TargetDatabase' (exit $createDbExit)."
+        }
 
-    $emptyCheckSql = "SELECT current_database() || '|' || current_user || '|' || COALESCE(host(inet_server_addr()), '') || '|' || COALESCE(inet_server_port()::text, '') || '|' || (SELECT count(*) FROM pg_tables WHERE schemaname = 'public');"
-    $prevErr = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $emptyCheckOut = & $PsqlPath -X -q -t -A -w -h $PostgresHost -p $PostgresPort -U $AdminUser -d $TargetDatabase -v 'ON_ERROR_STOP=1' -c $emptyCheckSql 2>&1
-        $emptyExit = $LASTEXITCODE
-    }
-    finally {
-        $ErrorActionPreference = $prevErr
-    }
-    $expectedEmptyLine = "$TargetDatabase|$AdminUser|$ExpectedServerAddr|$PostgresPort|0"
-    if ($emptyExit -ne 0 -or (@($emptyCheckOut | Where-Object { $_ -ceq $expectedEmptyLine }).Count -eq 0)) {
-        throw "New target database '$TargetDatabase' failed identity/empty-state precondition."
-    }
+        $emptyCheckSql = "SELECT current_database() || '|' || current_user || '|' || COALESCE(host(inet_server_addr()), '') || '|' || COALESCE(inet_server_port()::text, '') || '|' || (SELECT count(*) FROM pg_tables WHERE schemaname = 'public');"
+        $prevErr = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $emptyCheckOut = & $PsqlPath -X -q -t -A -w -h $PostgresHost -p $PostgresPort -U $AdminUser -d $TargetDatabase -v 'ON_ERROR_STOP=1' -c $emptyCheckSql 2>&1
+            $emptyExit = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $prevErr
+        }
+        $expectedEmptyLine = "$TargetDatabase|$AdminUser|$ExpectedServerAddr|$PostgresPort|0"
+        if ($emptyExit -ne 0 -or (@($emptyCheckOut | Where-Object { $_ -ceq $expectedEmptyLine }).Count -eq 0)) {
+            throw "New target database '$TargetDatabase' failed identity/empty-state precondition."
+        }
 
-    # Revalidate staged archive SHA-256 immediately before invoking pg_restore.
-    $preRestoreStageSha = Get-FileSha256Hex -Path $stagingBackupPath
-    if ($preRestoreStageSha -cne $expectedShaNormalized) {
-        throw "Pre-restore staging archive SHA-256 '$preRestoreStageSha' does not match trusted ExpectedArtifactSha256 '$expectedShaNormalized'."
-    }
+        # Revalidate staged archive SHA-256 immediately before invoking pg_restore.
+        $preRestoreStageSha = Get-FileSha256Hex -Path $stagingBackupPath
+        if ($preRestoreStageSha -cne $expectedShaNormalized) {
+            throw "Pre-restore staging archive SHA-256 '$preRestoreStageSha' does not match trusted ExpectedArtifactSha256 '$expectedShaNormalized'."
+        }
 
-    $restoreStarted = $true
-    $restoreArgs = @('-h', $PostgresHost, '-p', [string]$PostgresPort, '-U', $AdminUser, '--exit-on-error', '--single-transaction', '-d', $TargetDatabase)
-    if ($RemappedOwner) {
-        $restoreArgs += @('--no-owner', '--no-acl')
-    }
-    $restoreArgs += $stagingBackupPath
+        $restoreStarted = $true
+        $restoreArgs = @('-h', $PostgresHost, '-p', [string]$PostgresPort, '-U', $AdminUser, '--exit-on-error', '--single-transaction', '-d', $TargetDatabase)
+        if ($RemappedOwner) {
+            $restoreArgs += @('--no-owner', '--no-acl')
+        }
+        $restoreArgs += $stagingBackupPath
 
-    $prevErr = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        & $PgRestorePath @restoreArgs 2>&1 | Out-Null
-        $restoreExit = $LASTEXITCODE
-    }
-    finally {
-        $ErrorActionPreference = $prevErr
-    }
-    if ($restoreExit -ne 0) {
-        throw "pg_restore failed for '$TargetDatabase' (exit $restoreExit). INCOMPLETE_RESTORE_STATE: manual owner inspection required."
+        $prevErr = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $PgRestorePath @restoreArgs 2>&1 | Out-Null
+            $restoreExit = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $prevErr
+        }
+        if ($restoreExit -ne 0) {
+            throw "pg_restore failed for '$TargetDatabase' (exit $restoreExit). INCOMPLETE_RESTORE_STATE: manual owner inspection required."
+        }
     }
 
     $restoredEvidence = Invoke-FinviaPostgresEvidenceCollection `
@@ -719,7 +1051,10 @@ try {
         -ExpectedRuntimeRole $ExpectedRuntimeRole `
         -IsRemappedMode ([bool]$RemappedOwner)
 
-    if ($RemappedOwner) {
+    if ($VerifyExistingOnly) {
+        Write-Output ("POSTGRES_EXISTING_RESTORE_VERIFIED: db={0} sourceOrigin={1} restoredOrigin={2} artifactSha256={3} aggregateSha256={4} evidencePath={5}" -f $TargetDatabase, $sourceEvidence.evidenceOrigin, $restoredEvidence.evidenceOrigin, $expectedShaNormalized, $restoredEvidence.aggregateSha256, $restoredEvidencePath)
+    }
+    elseif ($RemappedOwner) {
         Write-Output ("POSTGRES_REMAPPED_RESTORE_VERIFIED: db={0} sourceOrigin={1} restoredOrigin={2} artifactSha256={3} aggregateSha256={4}" -f $TargetDatabase, $sourceEvidence.evidenceOrigin, $restoredEvidence.evidenceOrigin, $expectedShaNormalized, $restoredEvidence.aggregateSha256)
     }
     else {
@@ -741,7 +1076,7 @@ finally {
     if (Test-Path -LiteralPath $stagingDir) {
         try { [System.IO.Directory]::Delete($stagingDir, $false) } catch {}
     }
-    if ([string]::IsNullOrWhiteSpace($PostRestoreEvidenceOutputPath) -and (Test-Path -LiteralPath $restoredEvidencePath)) {
+    if (-not $VerifyExistingOnly -and [string]::IsNullOrWhiteSpace($PostRestoreEvidenceOutputPath) -and (Test-Path -LiteralPath $restoredEvidencePath)) {
         Remove-Item -LiteralPath $restoredEvidencePath -Force -ErrorAction SilentlyContinue
     }
     foreach ($p in $allocations) {

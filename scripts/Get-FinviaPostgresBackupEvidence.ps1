@@ -9,8 +9,14 @@
     - Exact EF Core migration identifiers
     - Per-table row counts and deterministic SHA-256 logical digests for all 16 M1 tables
     - Aggregate logical SHA-256 digest
-    - Complete schema/table/function ownership, ACLs, column ACLs, default privileges,
-      RLS/FORCE RLS flags, full policy definitions, and audit trigger/function definitions
+    - Complete schema/table/function ownership, ACLs (including PostgreSQL-native aclState and
+      canonical aclexplode privilege tuples with granteeKind='public'|'role'), column ACLs,
+      default privileges, RLS/FORCE RLS flags, full policy definitions, audit trigger/function
+      definitions, and current databaseSecurity/roleSecurity posture.
+
+    Schema compatibility: emits format 'finvia-postgres-evidence-v1' with backward-compatible
+    additive fields (aclState, aclTuples, databaseSecurity, roleSecurity). Legacy v1 files
+    lacking aclTuples retain their non-empty acl strings; data digests are unchanged.
 
     Writes the resulting evidence JSON using create-only semantics (FileMode.CreateNew)
     without exposing any raw table rows.
@@ -268,7 +274,18 @@ SELECT json_build_object(
             SELECT json_build_object(
                 'schemaName', n.nspname,
                 'owner', pg_get_userbyid(n.nspowner),
-                'acl', COALESCE(array_to_string(n.nspacl, ','), '')
+                'acl', COALESCE(array_to_string(COALESCE(n.nspacl, acldefault('n', n.nspowner)), ','), ''),
+                'aclState', CASE WHEN n.nspacl IS NULL THEN 'default' WHEN cardinality(n.nspacl) = 0 THEN 'explicit_empty' ELSE 'explicit' END,
+                'aclTuples', COALESCE((
+                    SELECT json_agg(json_build_object(
+                        'grantor', pg_get_userbyid(a.grantor),
+                        'granteeKind', CASE WHEN a.grantee = 0 THEN 'public' ELSE 'role' END,
+                        'grantee', CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END,
+                        'privilegeType', a.privilege_type,
+                        'isGrantable', a.is_grantable
+                    ) ORDER BY pg_get_userbyid(a.grantor), CASE WHEN a.grantee = 0 THEN 'public' ELSE 'role' END, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END, a.privilege_type, a.is_grantable)
+                    FROM aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) AS a
+                ), '[]'::json)
             )
             FROM pg_namespace n
             WHERE n.nspname = 'public'
@@ -279,7 +296,18 @@ SELECT json_build_object(
                 'owner', pg_get_userbyid(c.relowner),
                 'rowSecurityEnabled', c.relrowsecurity,
                 'forceRowSecurity', c.relforcerowsecurity,
-                'acl', COALESCE(array_to_string(c.relacl, ','), '')
+                'acl', COALESCE(array_to_string(COALESCE(c.relacl, acldefault('r', c.relowner)), ','), ''),
+                'aclState', CASE WHEN c.relacl IS NULL THEN 'default' WHEN cardinality(c.relacl) = 0 THEN 'explicit_empty' ELSE 'explicit' END,
+                'aclTuples', COALESCE((
+                    SELECT json_agg(json_build_object(
+                        'grantor', pg_get_userbyid(a.grantor),
+                        'granteeKind', CASE WHEN a.grantee = 0 THEN 'public' ELSE 'role' END,
+                        'grantee', CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END,
+                        'privilegeType', a.privilege_type,
+                        'isGrantable', a.is_grantable
+                    ) ORDER BY pg_get_userbyid(a.grantor), CASE WHEN a.grantee = 0 THEN 'public' ELSE 'role' END, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END, a.privilege_type, a.is_grantable)
+                    FROM aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) AS a
+                ), '[]'::json)
             ) ORDER BY c.relname)
             FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -288,17 +316,28 @@ SELECT json_build_object(
         'columnAcls', COALESCE((
             SELECT json_agg(json_build_object(
                 'tableName', c.relname,
-                'columnName', a.attname,
-                'acl', COALESCE(array_to_string(a.attacl, ','), '')
-            ) ORDER BY c.relname, a.attnum)
-            FROM pg_attribute a
-            JOIN pg_class c ON c.oid = a.attrelid
+                'columnName', col.attname,
+                'acl', COALESCE(array_to_string(col.attacl, ','), ''),
+                'aclState', CASE WHEN cardinality(col.attacl) = 0 THEN 'explicit_empty' ELSE 'explicit' END,
+                'aclTuples', COALESCE((
+                    SELECT json_agg(json_build_object(
+                        'grantor', pg_get_userbyid(a.grantor),
+                        'granteeKind', CASE WHEN a.grantee = 0 THEN 'public' ELSE 'role' END,
+                        'grantee', CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END,
+                        'privilegeType', a.privilege_type,
+                        'isGrantable', a.is_grantable
+                    ) ORDER BY pg_get_userbyid(a.grantor), CASE WHEN a.grantee = 0 THEN 'public' ELSE 'role' END, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END, a.privilege_type, a.is_grantable)
+                    FROM aclexplode(col.attacl) AS a
+                ), '[]'::json)
+            ) ORDER BY c.relname, col.attnum)
+            FROM pg_attribute col
+            JOIN pg_class c ON c.oid = col.attrelid
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = 'public'
               AND c.relkind IN ('r', 'p')
-              AND a.attnum > 0
-              AND NOT a.attisdropped
-              AND a.attacl IS NOT NULL
+              AND col.attnum > 0
+              AND NOT col.attisdropped
+              AND col.attacl IS NOT NULL
         ), '[]'::json),
         'functions', COALESCE((
             SELECT json_agg(json_build_object(
@@ -306,7 +345,18 @@ SELECT json_build_object(
                 'identityArgs', pg_get_function_identity_arguments(p.oid),
                 'owner', pg_get_userbyid(p.proowner),
                 'securityDefiner', p.prosecdef,
-                'acl', COALESCE(array_to_string(p.proacl, ','), ''),
+                'acl', COALESCE(array_to_string(COALESCE(p.proacl, acldefault('f', p.proowner)), ','), ''),
+                'aclState', CASE WHEN p.proacl IS NULL THEN 'default' WHEN cardinality(p.proacl) = 0 THEN 'explicit_empty' ELSE 'explicit' END,
+                'aclTuples', COALESCE((
+                    SELECT json_agg(json_build_object(
+                        'grantor', pg_get_userbyid(a.grantor),
+                        'granteeKind', CASE WHEN a.grantee = 0 THEN 'public' ELSE 'role' END,
+                        'grantee', CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END,
+                        'privilegeType', a.privilege_type,
+                        'isGrantable', a.is_grantable
+                    ) ORDER BY pg_get_userbyid(a.grantor), CASE WHEN a.grantee = 0 THEN 'public' ELSE 'role' END, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END, a.privilege_type, a.is_grantable)
+                    FROM aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) AS a
+                ), '[]'::json),
                 'definition', pg_get_functiondef(p.oid)
             ) ORDER BY p.proname, pg_get_function_identity_arguments(p.oid))
             FROM pg_proc p
@@ -319,7 +369,18 @@ SELECT json_build_object(
                 'roleName', pg_get_userbyid(d.defaclrole),
                 'schemaName', COALESCE(n.nspname, ''),
                 'objType', d.defaclobjtype::text,
-                'acl', COALESCE(array_to_string(d.defaclacl, ','), '')
+                'acl', COALESCE(array_to_string(d.defaclacl, ','), ''),
+                'aclState', CASE WHEN d.defaclacl IS NULL THEN 'default' WHEN cardinality(d.defaclacl) = 0 THEN 'explicit_empty' ELSE 'explicit' END,
+                'aclTuples', COALESCE((
+                    SELECT json_agg(json_build_object(
+                        'grantor', pg_get_userbyid(a.grantor),
+                        'granteeKind', CASE WHEN a.grantee = 0 THEN 'public' ELSE 'role' END,
+                        'grantee', CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END,
+                        'privilegeType', a.privilege_type,
+                        'isGrantable', a.is_grantable
+                    ) ORDER BY pg_get_userbyid(a.grantor), CASE WHEN a.grantee = 0 THEN 'public' ELSE 'role' END, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END, a.privilege_type, a.is_grantable)
+                    FROM aclexplode(d.defaclacl) AS a
+                ), '[]'::json)
             ) ORDER BY pg_get_userbyid(d.defaclrole), COALESCE(n.nspname, ''), d.defaclobjtype::text)
             FROM pg_default_acl d
             LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace
@@ -350,7 +411,56 @@ SELECT json_build_object(
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = 'public'
               AND NOT t.tgisinternal
-        ), '[]'::json)
+        ), '[]'::json),
+        'databaseSecurity', (
+            SELECT json_build_object(
+                'owner', pg_get_userbyid(d.datdba),
+                'aclState', CASE WHEN d.datacl IS NULL THEN 'default' WHEN cardinality(d.datacl) = 0 THEN 'explicit_empty' ELSE 'explicit' END,
+                'aclTuples', COALESCE((
+                    SELECT json_agg(json_build_object(
+                        'grantor', pg_get_userbyid(a.grantor),
+                        'granteeKind', CASE WHEN a.grantee = 0 THEN 'public' ELSE 'role' END,
+                        'grantee', CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END,
+                        'privilegeType', a.privilege_type,
+                        'isGrantable', a.is_grantable
+                    ) ORDER BY pg_get_userbyid(a.grantor), CASE WHEN a.grantee = 0 THEN 'public' ELSE 'role' END, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END, a.privilege_type, a.is_grantable)
+                    FROM aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) AS a
+                ), '[]'::json)
+            )
+            FROM pg_database d
+            WHERE d.datname = current_database()
+        ),
+        'roleSecurity', json_build_object(
+            'roles', COALESCE((
+                SELECT json_agg(json_build_object(
+                    'rolname', r.rolname,
+                    'rolsuper', r.rolsuper,
+                    'rolinherit', r.rolinherit,
+                    'rolcreaterole', r.rolcreaterole,
+                    'rolcreatedb', r.rolcreatedb,
+                    'rolcanlogin', r.rolcanlogin,
+                    'rolbypassrls', r.rolbypassrls
+                ) ORDER BY r.rolname)
+                FROM pg_roles r
+                WHERE r.rolname IN ('finvia_owner', 'finvia_app', 'finvia_test', 'postgres')
+            ), '[]'::json),
+            'roleMemberships', COALESCE((
+                SELECT json_agg(json_build_object(
+                    'role', r.rolname,
+                    'member', m.rolname,
+                    'grantor', g.rolname,
+                    'adminOption', am.admin_option,
+                    'inheritOption', am.inherit_option,
+                    'setOption', am.set_option
+                ) ORDER BY r.rolname, m.rolname)
+                FROM pg_auth_members am
+                JOIN pg_roles r ON r.oid = am.roleid
+                JOIN pg_roles m ON m.oid = am.member
+                JOIN pg_roles g ON g.oid = am.grantor
+                WHERE r.rolname IN ('finvia_owner', 'finvia_app', 'finvia_test', 'postgres')
+                   OR m.rolname IN ('finvia_owner', 'finvia_app', 'finvia_test', 'postgres')
+            ), '[]'::json)
+        )
     )
 )::text;
 
