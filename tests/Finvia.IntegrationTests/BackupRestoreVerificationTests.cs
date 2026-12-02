@@ -1060,7 +1060,7 @@ public sealed class BackupRestoreVerificationTests
                 "if (Test-Path -LiteralPath $cntFile) { $cnt = [int](Get-Content -LiteralPath $cntFile -Raw) }\r\n" +
                 "$cnt++\r\n" +
                 "[System.IO.File]::WriteAllText($cntFile, [string]$cnt)\r\n" +
-                "if ($env:FINVIA_MOCK_PGRESTORE_SLEEP_CALL -and ([int]$env:FINVIA_MOCK_PGRESTORE_SLEEP_CALL -eq $cnt)) { Start-Sleep -Seconds 3 }\r\n" +
+                "if ($env:FINVIA_MOCK_PGRESTORE_SLEEP_CALL -and ([int]$env:FINVIA_MOCK_PGRESTORE_SLEEP_CALL -eq $cnt)) { Start-Sleep -Seconds 15 }\r\n" +
                 "if ($env:FINVIA_MOCK_PGRESTORE_FAIL_LIST -eq '1') { [Console]::Error.WriteLine('list failed'); exit 1 }\r\n" +
                 "Write-Output '; Archive created'\r\n" +
                 "if ($env:FINVIA_MOCK_PGRESTORE_EMPTY_LIST -eq '1') { exit 0 }\r\n" +
@@ -1167,15 +1167,16 @@ public sealed class BackupRestoreVerificationTests
             Assert.DoesNotContain("POSTGRES_CONSISTENT_BACKUP_CREATED", ovOut, StringComparison.Ordinal);
 
             // 3c. Manifest generation timeout (1st pg_restore --list call).
-            var (mgtExit, mgtOut, _) = RunBackup(pgRestoreSleepCall: 1, manTimeout: 1);
+            var (mgtExit, mgtOut, _) = RunBackup(pgRestoreSleepCall: 1, manTimeout: 5);
             Assert.NotEqual(0, mgtExit);
-            Assert.Contains("Manifest generation timed out", mgtOut, StringComparison.Ordinal);
+            Assert.True(mgtOut.Contains("Manifest generation timed out.", StringComparison.Ordinal), $"Expected manifest generation timeout, got: {mgtOut}");
             Assert.DoesNotContain("POSTGRES_CONSISTENT_BACKUP_CREATED", mgtOut, StringComparison.Ordinal);
 
-            // 3d. Manifest verification timeout (2nd pg_restore --list call).
-            var (mvtExit, mvtOut, _) = RunBackup(pgRestoreSleepCall: 2, manTimeout: 1);
+            // 3d. Manifest verification timeout (2nd pg_restore --list call; 5s gives call 1 ample startup headroom while call 2 sleeps 15s).
+            var (mvtExit, mvtOut, _) = RunBackup(pgRestoreSleepCall: 2, manTimeout: 5);
             Assert.NotEqual(0, mvtExit);
-            Assert.Contains("Manifest verification timed out", mvtOut, StringComparison.Ordinal);
+            Assert.Equal("2", File.ReadAllText(pgRestoreCountFile, Encoding.UTF8).Trim());
+            Assert.True(mvtOut.Contains("Manifest verification timed out.", StringComparison.Ordinal), $"Expected manifest verification timeout, got: {mvtOut}");
             Assert.DoesNotContain("POSTGRES_CONSISTENT_BACKUP_CREATED", mvtOut, StringComparison.Ordinal);
 
             // 4. Exporter termination during consumer execution.
