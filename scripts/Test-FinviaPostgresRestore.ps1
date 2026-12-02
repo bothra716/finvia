@@ -690,7 +690,8 @@ try {
         -ExpectedDatabase $TargetDatabase `
         -ExpectedServerAddr $ExpectedServerAddr `
         -ExpectedServerPort $PostgresPort `
-        -ExpectedUser $AdminUser
+        -ExpectedUser $AdminUser `
+        -AllowPostRestoreWithoutSnapshot
 
     Test-PostRestoreVerification `
         -RestoredEvidence $restoredEvidence `

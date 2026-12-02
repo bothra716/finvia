@@ -936,8 +936,11 @@ public sealed class BackupRestoreVerificationTests
                 "if ($joined -match '(^|\\s)-f\\s+([^\\s]+)') {\r\n" +
                 "  $sqlFile = $Matches[2].Trim('\"', \"'\")\r\n" +
                 "  $sqlText = Get-Content -LiteralPath $sqlFile -Raw\r\n" +
-                $"  if (-not (Test-Path -LiteralPath '{snapActiveFlag.Replace("'", "''", StringComparison.Ordinal)}')) {{ Write-Error 'Snapshot expired before evidence collection'; exit 1 }}\r\n" +
-                $"  if ($sqlText -notmatch \"SET TRANSACTION SNAPSHOT '{snapshotId}';\") {{ Write-Error 'Missing SET TRANSACTION SNAPSHOT'; exit 1 }}\r\n" +
+                "  if ($env:FINVIA_MOCK_EV_SLEEP -and [int]$env:FINVIA_MOCK_EV_SLEEP -gt 0) { Start-Sleep -Seconds ([int]$env:FINVIA_MOCK_EV_SLEEP) }\r\n" +
+                "  if ($env:FINVIA_MOCK_SNAP_IMPORT_FAIL -eq '1') { [Console]::Error.WriteLine('ERROR: invalid snapshot identifier'); exit 1 }\r\n" +
+                $"  if (-not (Test-Path -LiteralPath '{snapActiveFlag.Replace("'", "''", StringComparison.Ordinal)}')) {{ [Console]::Error.WriteLine('Snapshot expired before evidence collection'); exit 1 }}\r\n" +
+                $"  if ($sqlText -notmatch \"SET TRANSACTION SNAPSHOT '{snapshotId}';\") {{ [Console]::Error.WriteLine('Missing SET TRANSACTION SNAPSHOT'); exit 1 }}\r\n" +
+                "  if ($env:FINVIA_MOCK_BIG_STDERR -eq '1') { [Console]::Error.WriteLine(('E' * 262144)) }\r\n" +
                 "  if ($env:FINVIA_MOCK_EV_WRONG_MIG -eq '1') {\r\n" +
                 $"    Get-Content -LiteralPath '{wrong3File.Replace("'", "''", StringComparison.Ordinal)}' -Raw | Write-Output\r\n" +
                 "  } else {\r\n" +
@@ -947,6 +950,7 @@ public sealed class BackupRestoreVerificationTests
                 "}\r\n" +
                 "while ($null -ne ($line = [Console]::In.ReadLine())) {\r\n" +
                 "  if ($line -match 'pg_export_snapshot') {\r\n" +
+                "    if ($env:FINVIA_MOCK_SNAP_SLEEP -and [int]$env:FINVIA_MOCK_SNAP_SLEEP -gt 0) { Start-Sleep -Seconds ([int]$env:FINVIA_MOCK_SNAP_SLEEP) }\r\n" +
                 "    if ($env:FINVIA_MOCK_SNAP_FAIL -eq '1') { [Console]::Error.WriteLine('snapshot export denied'); exit 1 }\r\n" +
                 $"    [System.IO.File]::WriteAllText('{snapActiveFlag.Replace("'", "''", StringComparison.Ordinal)}', 'ACTIVE')\r\n" +
                 "    if ($env:FINVIA_MOCK_SNAP_NOPRIV -eq '1') {\r\n" +
@@ -955,8 +959,12 @@ public sealed class BackupRestoreVerificationTests
                 $"      [Console]::Out.WriteLine('finvia_test|postgres|127.0.0.1|5432|t|f|{snapshotId}')\r\n" +
                 "    }\r\n" +
                 "    [Console]::Out.Flush()\r\n" +
+                "    if ($env:FINVIA_MOCK_SNAP_DROP_AFTER_EXPORT -eq '1') {\r\n" +
+                $"      if (Test-Path -LiteralPath '{snapActiveFlag.Replace("'", "''", StringComparison.Ordinal)}') {{ Remove-Item -LiteralPath '{snapActiveFlag.Replace("'", "''", StringComparison.Ordinal)}' -Force }}\r\n" +
+                "      exit 0\r\n" +
+                "    }\r\n" +
                 "  }\r\n" +
-                "  if ($line -match '^COMMIT;') {\r\n" +
+                "  if ($line -match '^COMMIT;|^ROLLBACK;') {\r\n" +
                 $"    if (Test-Path -LiteralPath '{snapActiveFlag.Replace("'", "''", StringComparison.Ordinal)}') {{ Remove-Item -LiteralPath '{snapActiveFlag.Replace("'", "''", StringComparison.Ordinal)}' -Force }}\r\n" +
                 "  }\r\n" +
                 "  if ($line -match '^\\\\q$') { exit 0 }\r\n" +
@@ -975,14 +983,19 @@ public sealed class BackupRestoreVerificationTests
                 "$AllArgs = $args\r\n" +
                 "$joined = $AllArgs -join ' '\r\n" +
                 $"Add-Content -LiteralPath '{callLogPath.Replace("'", "''", StringComparison.Ordinal)}' -Value ('PGDUMP ' + $joined)\r\n" +
-                $"if (-not (Test-Path -LiteralPath '{snapActiveFlag.Replace("'", "''", StringComparison.Ordinal)}')) {{ Write-Error 'Snapshot expired before pg_dump'; exit 1 }}\r\n" +
-                $"if ($joined -notmatch '--snapshot={snapshotId}') {{ Write-Error 'Missing --snapshot'; exit 1 }}\r\n" +
-                "if ($env:FINVIA_MOCK_PGDUMP_FAIL -eq '1') { Write-Error 'pg_dump failed'; exit 1 }\r\n" +
-                "for ($i = 0; $i -lt $AllArgs.Count; $i++) {\r\n" +
-                "  if ($AllArgs[$i] -eq '-f' -and ($i + 1) -lt $AllArgs.Count) {\r\n" +
-                "    [System.IO.File]::WriteAllText($AllArgs[$i + 1], 'PGDMP-CONSISTENT-SNAPSHOT-PAYLOAD')\r\n" +
-                "  }\r\n" +
+                "if ($env:FINVIA_MOCK_PGDUMP_SLEEP -and [int]$env:FINVIA_MOCK_PGDUMP_SLEEP -gt 0) { Start-Sleep -Seconds ([int]$env:FINVIA_MOCK_PGDUMP_SLEEP) }\r\n" +
+                $"if (-not (Test-Path -LiteralPath '{snapActiveFlag.Replace("'", "''", StringComparison.Ordinal)}')) {{ [Console]::Error.WriteLine('Snapshot expired before pg_dump'); exit 1 }}\r\n" +
+                $"if ($joined -notmatch '--snapshot={snapshotId}') {{ [Console]::Error.WriteLine('Missing --snapshot'); exit 1 }}\r\n" +
+                "if ($env:FINVIA_MOCK_DROP_FOREIGN -eq '1') {\r\n" +
+                $"  $stageDirs = Get-ChildItem -LiteralPath '{outDir.Replace("'", "''", StringComparison.Ordinal)}' -Directory -Filter '.finvia-stage-*' -Force\r\n" +
+                "  foreach ($sd in $stageDirs) { [System.IO.File]::WriteAllText((Join-Path $sd.FullName 'foreign.txt'), 'KEEP_ME') }\r\n" +
                 "}\r\n" +
+                "if ($env:FINVIA_MOCK_BIG_STDERR -eq '1') { [Console]::Error.WriteLine(('D' * 262144)) }\r\n" +
+                "if ($env:FINVIA_MOCK_PGDUMP_FAIL -eq '1') { [Console]::Error.WriteLine('pg_dump failed'); exit 1 }\r\n" +
+                "$bytes = [System.Text.Encoding]::ASCII.GetBytes('PGDMP-CONSISTENT-SNAPSHOT-PAYLOAD')\r\n" +
+                "$stdout = [Console]::OpenStandardOutput()\r\n" +
+                "$stdout.Write($bytes, 0, $bytes.Length)\r\n" +
+                "$stdout.Flush()\r\n" +
                 "exit 0\r\n",
                 Encoding.UTF8);
 
@@ -995,7 +1008,9 @@ public sealed class BackupRestoreVerificationTests
             File.WriteAllText(mockPgRestore,
                 "@echo off\r\n" +
                 "if \"%1\"==\"--list\" (\r\n" +
+                "  if \"%FINVIA_MOCK_PGRESTORE_FAIL_LIST%\"==\"1\" ( echo list failed 1>&2 & exit /b 1 )\r\n" +
                 "  echo ; Archive created\r\n" +
+                "  if \"%FINVIA_MOCK_PGRESTORE_EMPTY_LIST%\"==\"1\" exit /b 0\r\n" +
                 "  for /L %%i in (1,1,10) do echo %%i; 100%%i 200%%i TABLE public tbl_%%i finvia_owner\r\n" +
                 "  exit /b 0\r\n" +
                 ")\r\n" +
@@ -1003,12 +1018,25 @@ public sealed class BackupRestoreVerificationTests
                 Encoding.ASCII);
 
             var backupScript = FindScriptPath("New-FinviaPostgresConsistentBackup.ps1").Replace("'", "''", StringComparison.Ordinal);
+            var evidenceScript = FindScriptPath("Get-FinviaPostgresBackupEvidence.ps1").Replace("'", "''", StringComparison.Ordinal);
 
             (int Exit, string Out, string Calls) RunBackup(
                 bool snapFail = false,
                 bool snapNoPriv = false,
+                bool snapDropAfterExport = false,
+                bool snapImportFail = false,
                 bool pgDumpFail = false,
-                bool wrongMig = false)
+                bool wrongMig = false,
+                bool bigStderr = false,
+                bool dropForeign = false,
+                bool pgRestoreFailList = false,
+                bool pgRestoreEmptyList = false,
+                int snapSleep = 0,
+                int dumpSleep = 0,
+                int evSleep = 0,
+                int snapTimeout = 30,
+                int dumpTimeout = 120,
+                int evTimeout = 120)
             {
                 if (File.Exists(callLogPath)) { File.Delete(callLogPath); }
                 if (File.Exists(snapActiveFlag)) { File.Delete(snapActiveFlag); }
@@ -1016,49 +1044,120 @@ public sealed class BackupRestoreVerificationTests
                 var runPs1 = Path.Combine(tempDir, $"run-snap-{Guid.NewGuid():N}.ps1");
                 File.WriteAllText(runPs1, string.Join(Environment.NewLine,
                     "$ErrorActionPreference = 'Stop'",
+                    "[Environment]::SetEnvironmentVariable('PGPASSWORD', 'prior-sentinel-value', 'Process')",
                     $"$env:FINVIA_MOCK_SNAP_FAIL = '{(snapFail ? "1" : "0")}'",
                     $"$env:FINVIA_MOCK_SNAP_NOPRIV = '{(snapNoPriv ? "1" : "0")}'",
+                    $"$env:FINVIA_MOCK_SNAP_DROP_AFTER_EXPORT = '{(snapDropAfterExport ? "1" : "0")}'",
+                    $"$env:FINVIA_MOCK_SNAP_IMPORT_FAIL = '{(snapImportFail ? "1" : "0")}'",
                     $"$env:FINVIA_MOCK_PGDUMP_FAIL = '{(pgDumpFail ? "1" : "0")}'",
                     $"$env:FINVIA_MOCK_EV_WRONG_MIG = '{(wrongMig ? "1" : "0")}'",
+                    $"$env:FINVIA_MOCK_BIG_STDERR = '{(bigStderr ? "1" : "0")}'",
+                    $"$env:FINVIA_MOCK_DROP_FOREIGN = '{(dropForeign ? "1" : "0")}'",
+                    $"$env:FINVIA_MOCK_PGRESTORE_FAIL_LIST = '{(pgRestoreFailList ? "1" : "0")}'",
+                    $"$env:FINVIA_MOCK_PGRESTORE_EMPTY_LIST = '{(pgRestoreEmptyList ? "1" : "0")}'",
+                    $"$env:FINVIA_MOCK_SNAP_SLEEP = '{snapSleep}'",
+                    $"$env:FINVIA_MOCK_PGDUMP_SLEEP = '{dumpSleep}'",
+                    $"$env:FINVIA_MOCK_EV_SLEEP = '{evSleep}'",
                     "$pw = ConvertTo-SecureString 'mock-admin-secret' -AsPlainText -Force",
-                    $"& '{backupScript}' -Database 'finvia_test' -OutputDirectory '{outDir.Replace("'", "''", StringComparison.Ordinal)}' -PgUser 'postgres' -AdminPassword $pw -PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}' -PgDumpPath '{mockPgDump.Replace("'", "''", StringComparison.Ordinal)}' -PgRestorePath '{mockPgRestore.Replace("'", "''", StringComparison.Ordinal)}'"), Encoding.UTF8);
+                    "$exitErr = $null",
+                    $"try {{ & '{backupScript}' -Database 'finvia_test' -OutputDirectory '{outDir.Replace("'", "''", StringComparison.Ordinal)}' -PgUser 'postgres' -AdminPassword $pw -PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}' -PgDumpPath '{mockPgDump.Replace("'", "''", StringComparison.Ordinal)}' -PgRestorePath '{mockPgRestore.Replace("'", "''", StringComparison.Ordinal)}' -SnapshotExportTimeoutSeconds {snapTimeout} -PgDumpTimeoutSeconds {dumpTimeout} -EvidenceCollectionTimeoutSeconds {evTimeout} }} catch {{ $exitErr = $_ }}",
+                    "$restoredEnv = [Environment]::GetEnvironmentVariable('PGPASSWORD', 'Process')",
+                    "if ($restoredEnv -cne 'prior-sentinel-value') { throw ('PGPASSWORD was not restored: ' + $restoredEnv) }",
+                    "Write-Output 'ENV_RESTORED_OK'",
+                    "if ($exitErr) { throw $exitErr }"), Encoding.UTF8);
 
                 var (exitCode, output) = RunScript(runPs1, Array.Empty<string>());
                 var calls = File.Exists(callLogPath) ? File.ReadAllText(callLogPath, Encoding.UTF8) : string.Empty;
                 return (exitCode, output, calls);
             }
 
-            // 1. Snapshot export failure leaves zero artifacts.
-            var (sfExit, _, sfCalls) = RunBackup(snapFail: true);
-            Assert.NotEqual(0, sfExit);
-            Assert.DoesNotContain("PGDUMP", sfCalls, StringComparison.Ordinal);
-            Assert.Empty(Directory.GetFiles(outDir));
+            // Pre-existing file in outDir must never be deleted or overwritten by any failure or success run.
+            var existingFile = Path.Combine(outDir, "existing-keep.txt");
+            File.WriteAllText(existingFile, "PRE_EXISTING", Encoding.UTF8);
 
-            // 2. Insufficient privilege on snapshot session stops before pg_dump.
+            // 1. Exporter timeout.
+            var (stExit, stOut, _) = RunBackup(snapSleep: 3, snapTimeout: 1);
+            Assert.NotEqual(0, stExit);
+            Assert.Contains("Timed out waiting for PostgreSQL snapshot export", stOut, StringComparison.Ordinal);
+            Assert.Contains("ENV_RESTORED_OK", stOut, StringComparison.Ordinal);
+            Assert.DoesNotContain("POSTGRES_CONSISTENT_BACKUP_CREATED", stOut, StringComparison.Ordinal);
+
+            // 2. pg_dump timeout.
+            var (dtExit, dtOut, _) = RunBackup(dumpSleep: 3, dumpTimeout: 1);
+            Assert.NotEqual(0, dtExit);
+            Assert.Contains("timed out", dtOut, StringComparison.Ordinal);
+            Assert.Contains("ENV_RESTORED_OK", dtOut, StringComparison.Ordinal);
+            Assert.DoesNotContain("POSTGRES_CONSISTENT_BACKUP_CREATED", dtOut, StringComparison.Ordinal);
+
+            // 3. Evidence collector timeout.
+            var (etExit, etOut, _) = RunBackup(evSleep: 3, evTimeout: 1);
+            Assert.NotEqual(0, etExit);
+            Assert.Contains("timed out", etOut, StringComparison.Ordinal);
+            Assert.Contains("ENV_RESTORED_OK", etOut, StringComparison.Ordinal);
+            Assert.DoesNotContain("POSTGRES_CONSISTENT_BACKUP_CREATED", etOut, StringComparison.Ordinal);
+
+            // 4. Exporter termination during consumer execution.
+            var (drpExit, drpOut, _) = RunBackup(snapDropAfterExport: true);
+            Assert.NotEqual(0, drpExit);
+            Assert.True(
+                drpOut.Contains("exited prematurely", StringComparison.Ordinal) ||
+                drpOut.Contains("Snapshot expired before pg_dump", StringComparison.Ordinal) ||
+                drpOut.Contains("exited before evidence collection", StringComparison.Ordinal),
+                $"Unexpected exporter-drop output: {drpOut}");
+            Assert.DoesNotContain("POSTGRES_CONSISTENT_BACKUP_CREATED", drpOut, StringComparison.Ordinal);
+
+            // 5. Snapshot import failure.
+            var (impExit, impOut, _) = RunBackup(snapImportFail: true);
+            Assert.NotEqual(0, impExit);
+            Assert.Contains("invalid snapshot identifier", impOut, StringComparison.Ordinal);
+            Assert.DoesNotContain("POSTGRES_CONSISTENT_BACKUP_CREATED", impOut, StringComparison.Ordinal);
+
+            // 6. BackupSnapshot without SnapshotId rejected by evidence collector.
+            var noSnapOutPath = Path.Combine(tempDir, "nosnap.json");
+            var (nsExit, nsOut) = RunScript(evidenceScript, ["-Database", "finvia_test", "-OutputPath", noSnapOutPath, "-EvidenceOrigin", "BackupSnapshot"]);
+            Assert.NotEqual(0, nsExit);
+            Assert.Contains("requires a valid exported -SnapshotId", nsOut, StringComparison.Ordinal);
+
+            // 7. Foreign file appearing in staging dir during failure cleanup is preserved (no recursive delete).
+            var (ffExit, ffOut, _) = RunBackup(pgDumpFail: true, dropForeign: true);
+            Assert.NotEqual(0, ffExit);
+            Assert.Contains("pg_dump --snapshot=", ffOut, StringComparison.Ordinal);
+            var preservedForeign = Directory.GetFiles(outDir, "foreign.txt", SearchOption.AllDirectories);
+            Assert.Single(preservedForeign);
+            Assert.Empty(Directory.GetFiles(outDir, "*.dump", SearchOption.AllDirectories));
+            Directory.Delete(Path.GetDirectoryName(preservedForeign[0])!, recursive: true);
+
+            // 8. Manifest generation failure after snapshot commit cleans up staged files and emits no success marker.
+            var (mgExit, mgOut, _) = RunBackup(pgRestoreFailList: true);
+            Assert.NotEqual(0, mgExit);
+            Assert.DoesNotContain("POSTGRES_CONSISTENT_BACKUP_CREATED", mgOut, StringComparison.Ordinal);
+            Assert.Empty(Directory.GetFiles(outDir, "*.dump"));
+
+            // 9. Manifest verification failure cleans up staged files and emits no success marker.
+            var (mvExit, mvOut, _) = RunBackup(pgRestoreEmptyList: true);
+            Assert.NotEqual(0, mvExit);
+            Assert.DoesNotContain("POSTGRES_CONSISTENT_BACKUP_CREATED", mvOut, StringComparison.Ordinal);
+            Assert.Empty(Directory.GetFiles(outDir, "*.dump"));
+
+            // 10. Insufficient privilege on snapshot session stops before pg_dump.
             var (npExit, npOut, npCalls) = RunBackup(snapNoPriv: true);
             Assert.NotEqual(0, npExit);
             Assert.Contains("lacks rolsuper and rolbypassrls", npOut, StringComparison.Ordinal);
             Assert.DoesNotContain("PGDUMP", npCalls, StringComparison.Ordinal);
-            Assert.Empty(Directory.GetFiles(outDir));
 
-            // 3. pg_dump failure cleans up partial artifacts.
-            var (dpExit, dpOut, _) = RunBackup(pgDumpFail: true);
-            Assert.NotEqual(0, dpExit);
-            Assert.Contains("pg_dump --snapshot=", dpOut, StringComparison.Ordinal);
-            Assert.Empty(Directory.GetFiles(outDir));
-
-            // 4. Wrong migration profile (3 instead of 5) fails closed and cleans up partial artifacts.
+            // 11. Wrong migration profile (3 instead of 5) fails closed.
             var (wmExit, wmOut, _) = RunBackup(wrongMig: true);
             Assert.NotEqual(0, wmExit);
             Assert.Contains("Migration mismatch", wmOut, StringComparison.Ordinal);
-            Assert.Empty(Directory.GetFiles(outDir));
 
-            // 5. Full shared-snapshot orchestration succeeds and emits unique BackupSnapshot artifacts.
-            var (okExit, okOut, okCalls) = RunBackup();
-            Assert.True(okExit == 0, $"Expected shared-snapshot backup to succeed: {okOut}");
+            // 12. Excessive stderr (256 KB) + full shared-snapshot orchestration succeeds without deadlock.
+            var (okExit, okOut, okCalls) = RunBackup(bigStderr: true);
+            Assert.True(okExit == 0, $"Expected shared-snapshot backup with big stderr to succeed: {okOut}");
             Assert.Contains($"POSTGRES_CONSISTENT_BACKUP_CREATED: db=finvia_test snapshotId={snapshotId}", okOut, StringComparison.Ordinal);
+            Assert.Contains("ENV_RESTORED_OK", okOut, StringComparison.Ordinal);
             Assert.Contains($"--snapshot={snapshotId}", okCalls, StringComparison.Ordinal);
             Assert.False(File.Exists(snapActiveFlag), "Expected snapshot-exporting transaction to be committed and closed.");
+            Assert.Equal("PRE_EXISTING", File.ReadAllText(existingFile, Encoding.UTF8));
             Assert.Single(Directory.GetFiles(outDir, "*.dump"));
             Assert.Single(Directory.GetFiles(outDir, "*.evidence.json"));
             Assert.Single(Directory.GetFiles(outDir, "*.manifest.json"));

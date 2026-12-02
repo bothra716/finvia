@@ -42,7 +42,11 @@ param(
 
     [string[]]$ExpectedMigrations,
 
-    [string]$SnapshotId = ''
+    [string]$SnapshotId = '',
+
+    [int]$TimeoutSeconds = 120,
+
+    [switch]$AllowPostRestoreWithoutSnapshot
 )
 
 Set-StrictMode -Version Latest
@@ -126,6 +130,23 @@ function Get-ExpectedM1Tables {
     )
 }
 
+function Stop-OwnedProcessTree {
+    param([Parameter(Mandatory)]$Process)
+    if ($null -eq $Process) { return }
+    try {
+        if (-not $Process.HasExited) {
+            $pidToKill = $Process.Id
+            & taskkill.exe /PID $pidToKill /T /F 2>&1 | Out-Null
+            if (-not $Process.WaitForExit(3000)) {
+                $Process.Kill()
+            }
+        }
+    }
+    catch {
+        try { if (-not $Process.HasExited) { $Process.Kill() } } catch {}
+    }
+}
+
 function Invoke-FinviaPostgresEvidenceCollection {
     param(
         [Parameter(Mandatory = $true)][string]$Database,
@@ -140,8 +161,28 @@ function Invoke-FinviaPostgresEvidenceCollection {
         [int]$ExpectedServerPort = 5432,
         [string]$ExpectedUser,
         [string[]]$ExpectedMigrations,
-        [string]$SnapshotId = ''
+        [string]$SnapshotId = '',
+        [int]$TimeoutSeconds = 120,
+        [switch]$AllowPostRestoreWithoutSnapshot
     )
+
+    if ($TimeoutSeconds -le 0) {
+        throw "TimeoutSeconds must be positive (got $TimeoutSeconds)."
+    }
+
+    if ($EvidenceOrigin -ceq 'BackupSnapshot') {
+        if ([string]::IsNullOrWhiteSpace($SnapshotId) -and -not $AllowPostRestoreWithoutSnapshot) {
+            throw "EvidenceOrigin 'BackupSnapshot' requires a valid exported -SnapshotId."
+        }
+    }
+    elseif ($EvidenceOrigin -ceq 'PreservedSourcePostHoc') {
+        if (-not [string]::IsNullOrWhiteSpace($SnapshotId)) {
+            throw "EvidenceOrigin 'PreservedSourcePostHoc' cannot be combined with -SnapshotId."
+        }
+    }
+    else {
+        throw "Unsupported EvidenceOrigin '$EvidenceOrigin'."
+    }
 
     if (-not [string]::IsNullOrWhiteSpace($SnapshotId) -and ($SnapshotId -notmatch '^[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9]+$')) {
         throw "Invalid PostgreSQL snapshot identifier '$SnapshotId'."
@@ -326,21 +367,42 @@ COMMIT;
     try {
         [System.IO.File]::WriteAllText($tempSql, $sql, [System.Text.UTF8Encoding]::new($false))
 
-        $prevErr = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $PsqlPath
+        $psi.Arguments = "-h $PgHost -p $PgPort -U $PgUser -d $Database -X -v ON_ERROR_STOP=1 -q -t -A -f `"$tempSql`""
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        if (-not $proc) {
+            throw "Failed to start PostgreSQL evidence psql process."
+        }
         try {
-            $rawOut = & $PsqlPath -h $PgHost -p $PgPort -U $PgUser -d $Database -X -v 'ON_ERROR_STOP=1' -q -t -A -f $tempSql 2>&1
-            $exitCode = $LASTEXITCODE
+            $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+            $stderrTask = $proc.StandardError.ReadToEndAsync()
+
+            if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
+                Stop-OwnedProcessTree -Process $proc
+                throw "PostgreSQL evidence collection timed out after ${TimeoutSeconds}s."
+            }
+
+            [System.Threading.Tasks.Task]::WaitAll(@($stdoutTask, $stderrTask), 5000) | Out-Null
+            $exitCode = $proc.ExitCode
+            $stdoutText = $stdoutTask.Result
+            $stderrText = $stderrTask.Result
         }
         finally {
-            $ErrorActionPreference = $prevErr
+            $proc.Dispose()
         }
 
         if ($exitCode -ne 0) {
-            $detail = ($rawOut | Out-String).Trim()
+            $detail = ($stderrText + "`n" + $stdoutText).Trim()
             throw "Read-only PostgreSQL evidence collection failed (exit $exitCode): $detail"
         }
 
+        $rawOut = @($stdoutText -split "`r?`n")
         $jsonLine = ($rawOut | Where-Object { $_ -and $_.ToString().Trim().StartsWith('{') } | Select-Object -Last 1)
         if (-not $jsonLine) {
             throw "PostgreSQL evidence query returned no JSON payload."
@@ -458,7 +520,9 @@ if ($MyInvocation.InvocationName -ne '.') {
         -ExpectedServerPort $ExpectedServerPort `
         -ExpectedUser $ExpectedUser `
         -ExpectedMigrations $ExpectedMigrations `
-        -SnapshotId $SnapshotId
+        -SnapshotId $SnapshotId `
+        -TimeoutSeconds $TimeoutSeconds `
+        -AllowPostRestoreWithoutSnapshot:$AllowPostRestoreWithoutSnapshot
 
     Write-Output "POSTGRES_EVIDENCE_COLLECTED: db=$($result.connection.currentDatabase), origin=$($result.evidenceOrigin), tables=$($result.tableDigests.Count), aggregate_sha256=$($result.aggregateSha256), output=$OutputPath"
 }
