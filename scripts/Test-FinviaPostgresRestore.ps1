@@ -80,7 +80,7 @@ function Assert-DisposableRestoreTarget {
         [Parameter(Mandatory)][string]$AuthorizationToken
     )
 
-    $protected = @('finvia_test', 'finvia_restore_check', 'finvia_disposable_m1', 'postgres', 'template0', 'template1')
+    $protected = @('finvia_test', 'finvia_restore_check', 'finvia_disposable_m1', 'finvia_ag01_verify_20261202', 'postgres', 'template0', 'template1')
     if ([string]::IsNullOrWhiteSpace($DatabaseName) -or ($protected -contains $DatabaseName.ToLowerInvariant())) {
         throw "Refusing protected or empty target database '$DatabaseName'."
     }

@@ -28,6 +28,14 @@ public sealed class BackupRestoreVerificationTests
         "20261130130343_AddAuditCheckpoint",
         "20261130134050_AddStatutoryParameterRangeChecks",
     ];
+    private static readonly string[] CurrentFiveMigrations =
+    [
+        "20261130122056_InitialCreate",
+        "20261130130343_AddAuditCheckpoint",
+        "20261130134050_AddStatutoryParameterRangeChecks",
+        "20261201131502_AddSessionFamilyId",
+        "20261201134444_AddCommandIdempotencyRequestHash",
+    ];
     private static readonly string[] WrongMigrationIds =
     [
         "20261130122056_InitialCreate",
@@ -381,6 +389,7 @@ public sealed class BackupRestoreVerificationTests
     [InlineData("finvia_test", "I_APPROVE_DISPOSABLE_RESTORE_ON_finvia_test")]
     [InlineData("finvia_restore_check", "I_APPROVE_DISPOSABLE_RESTORE_ON_finvia_restore_check")]
     [InlineData("finvia_disposable_m1", "I_APPROVE_DISPOSABLE_RESTORE_ON_finvia_disposable_m1")]
+    [InlineData("finvia_ag01_verify_20261202", "I_APPROVE_DISPOSABLE_RESTORE_ON_finvia_ag01_verify_20261202")]
     [InlineData("postgres", "I_APPROVE_DISPOSABLE_RESTORE_ON_postgres")]
     [InlineData("finvia_wrong_prefix", "I_APPROVE_DISPOSABLE_RESTORE_ON_finvia_wrong_prefix")]
     [InlineData("finvia_ag01_verify_tmp", "wrong-token")]
@@ -881,11 +890,194 @@ public sealed class BackupRestoreVerificationTests
         }
     }
 
+    [SkippableFact]
+    public void New_FinviaPostgresConsistentBackup_shared_snapshot_orchestration_and_failures()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "PowerShell 5.1 consistent backup scripts require Windows.");
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"finvia-pg-snap-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var outDir = Path.Combine(tempDir, "out");
+            Directory.CreateDirectory(outDir);
+
+            var snapshotId = "00000003-00000042-1";
+            var (valid5Json, _) = BuildValidPostgresEvidenceJson(
+                db: "finvia_test",
+                owner: "finvia_owner",
+                migrations: CurrentFiveMigrations,
+                evidenceOrigin: "BackupSnapshot",
+                importedSnapshotId: snapshotId);
+            var (wrong3Json, _) = BuildValidPostgresEvidenceJson(
+                db: "finvia_test",
+                owner: "finvia_owner",
+                migrations: HistoricalThreeMigrations,
+                evidenceOrigin: "BackupSnapshot",
+                importedSnapshotId: snapshotId);
+
+            var valid5File = Path.Combine(tempDir, "ev5.json");
+            var wrong3File = Path.Combine(tempDir, "ev3.json");
+            File.WriteAllText(valid5File, JsonSerializer.Serialize(JsonDocument.Parse(valid5Json).RootElement), Encoding.UTF8);
+            File.WriteAllText(wrong3File, JsonSerializer.Serialize(JsonDocument.Parse(wrong3Json).RootElement), Encoding.UTF8);
+
+            var callLogPath = Path.Combine(tempDir, "snap-calls.log");
+            var snapActiveFlag = Path.Combine(tempDir, "snapshot-active.flag");
+            var mockPsql = Path.Combine(tempDir, "psql.cmd");
+            var mockPgDump = Path.Combine(tempDir, "pg_dump.cmd");
+            var mockPgRestore = Path.Combine(tempDir, "pg_restore.cmd");
+
+            var mockPsqlPs1 = Path.Combine(tempDir, "psql-snap-mock.ps1");
+            File.WriteAllText(mockPsqlPs1,
+                "$AllArgs = $args\r\n" +
+                "$joined = $AllArgs -join ' '\r\n" +
+                $"Add-Content -LiteralPath '{callLogPath.Replace("'", "''", StringComparison.Ordinal)}' -Value ('PSQL ' + $joined)\r\n" +
+                "if ($joined -match '(^|\\s)-f\\s+([^\\s]+)') {\r\n" +
+                "  $sqlFile = $Matches[2].Trim('\"', \"'\")\r\n" +
+                "  $sqlText = Get-Content -LiteralPath $sqlFile -Raw\r\n" +
+                $"  if (-not (Test-Path -LiteralPath '{snapActiveFlag.Replace("'", "''", StringComparison.Ordinal)}')) {{ Write-Error 'Snapshot expired before evidence collection'; exit 1 }}\r\n" +
+                $"  if ($sqlText -notmatch \"SET TRANSACTION SNAPSHOT '{snapshotId}';\") {{ Write-Error 'Missing SET TRANSACTION SNAPSHOT'; exit 1 }}\r\n" +
+                "  if ($env:FINVIA_MOCK_EV_WRONG_MIG -eq '1') {\r\n" +
+                $"    Get-Content -LiteralPath '{wrong3File.Replace("'", "''", StringComparison.Ordinal)}' -Raw | Write-Output\r\n" +
+                "  } else {\r\n" +
+                $"    Get-Content -LiteralPath '{valid5File.Replace("'", "''", StringComparison.Ordinal)}' -Raw | Write-Output\r\n" +
+                "  }\r\n" +
+                "  exit 0\r\n" +
+                "}\r\n" +
+                "while ($null -ne ($line = [Console]::In.ReadLine())) {\r\n" +
+                "  if ($line -match 'pg_export_snapshot') {\r\n" +
+                "    if ($env:FINVIA_MOCK_SNAP_FAIL -eq '1') { [Console]::Error.WriteLine('snapshot export denied'); exit 1 }\r\n" +
+                $"    [System.IO.File]::WriteAllText('{snapActiveFlag.Replace("'", "''", StringComparison.Ordinal)}', 'ACTIVE')\r\n" +
+                "    if ($env:FINVIA_MOCK_SNAP_NOPRIV -eq '1') {\r\n" +
+                $"      [Console]::Out.WriteLine('finvia_test|postgres|127.0.0.1|5432|f|f|{snapshotId}')\r\n" +
+                "    } else {\r\n" +
+                $"      [Console]::Out.WriteLine('finvia_test|postgres|127.0.0.1|5432|t|f|{snapshotId}')\r\n" +
+                "    }\r\n" +
+                "    [Console]::Out.Flush()\r\n" +
+                "  }\r\n" +
+                "  if ($line -match '^COMMIT;') {\r\n" +
+                $"    if (Test-Path -LiteralPath '{snapActiveFlag.Replace("'", "''", StringComparison.Ordinal)}') {{ Remove-Item -LiteralPath '{snapActiveFlag.Replace("'", "''", StringComparison.Ordinal)}' -Force }}\r\n" +
+                "  }\r\n" +
+                "  if ($line -match '^\\\\q$') { exit 0 }\r\n" +
+                "}\r\n" +
+                "exit 0\r\n",
+                Encoding.UTF8);
+
+            File.WriteAllText(mockPsql,
+                "@echo off\r\n" +
+                "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0psql-snap-mock.ps1\" %*\r\n" +
+                "exit /b %ERRORLEVEL%\r\n",
+                Encoding.ASCII);
+
+            var mockPgDumpPs1 = Path.Combine(tempDir, "pgdump-mock.ps1");
+            File.WriteAllText(mockPgDumpPs1,
+                "$AllArgs = $args\r\n" +
+                "$joined = $AllArgs -join ' '\r\n" +
+                $"Add-Content -LiteralPath '{callLogPath.Replace("'", "''", StringComparison.Ordinal)}' -Value ('PGDUMP ' + $joined)\r\n" +
+                $"if (-not (Test-Path -LiteralPath '{snapActiveFlag.Replace("'", "''", StringComparison.Ordinal)}')) {{ Write-Error 'Snapshot expired before pg_dump'; exit 1 }}\r\n" +
+                $"if ($joined -notmatch '--snapshot={snapshotId}') {{ Write-Error 'Missing --snapshot'; exit 1 }}\r\n" +
+                "if ($env:FINVIA_MOCK_PGDUMP_FAIL -eq '1') { Write-Error 'pg_dump failed'; exit 1 }\r\n" +
+                "for ($i = 0; $i -lt $AllArgs.Count; $i++) {\r\n" +
+                "  if ($AllArgs[$i] -eq '-f' -and ($i + 1) -lt $AllArgs.Count) {\r\n" +
+                "    [System.IO.File]::WriteAllText($AllArgs[$i + 1], 'PGDMP-CONSISTENT-SNAPSHOT-PAYLOAD')\r\n" +
+                "  }\r\n" +
+                "}\r\n" +
+                "exit 0\r\n",
+                Encoding.UTF8);
+
+            File.WriteAllText(mockPgDump,
+                "@echo off\r\n" +
+                "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0pgdump-mock.ps1\" %*\r\n" +
+                "exit /b %ERRORLEVEL%\r\n",
+                Encoding.ASCII);
+
+            File.WriteAllText(mockPgRestore,
+                "@echo off\r\n" +
+                "if \"%1\"==\"--list\" (\r\n" +
+                "  echo ; Archive created\r\n" +
+                "  for /L %%i in (1,1,10) do echo %%i; 100%%i 200%%i TABLE public tbl_%%i finvia_owner\r\n" +
+                "  exit /b 0\r\n" +
+                ")\r\n" +
+                "exit /b 0\r\n",
+                Encoding.ASCII);
+
+            var backupScript = FindScriptPath("New-FinviaPostgresConsistentBackup.ps1").Replace("'", "''", StringComparison.Ordinal);
+
+            (int Exit, string Out, string Calls) RunBackup(
+                bool snapFail = false,
+                bool snapNoPriv = false,
+                bool pgDumpFail = false,
+                bool wrongMig = false)
+            {
+                if (File.Exists(callLogPath)) { File.Delete(callLogPath); }
+                if (File.Exists(snapActiveFlag)) { File.Delete(snapActiveFlag); }
+
+                var runPs1 = Path.Combine(tempDir, $"run-snap-{Guid.NewGuid():N}.ps1");
+                File.WriteAllText(runPs1, string.Join(Environment.NewLine,
+                    "$ErrorActionPreference = 'Stop'",
+                    $"$env:FINVIA_MOCK_SNAP_FAIL = '{(snapFail ? "1" : "0")}'",
+                    $"$env:FINVIA_MOCK_SNAP_NOPRIV = '{(snapNoPriv ? "1" : "0")}'",
+                    $"$env:FINVIA_MOCK_PGDUMP_FAIL = '{(pgDumpFail ? "1" : "0")}'",
+                    $"$env:FINVIA_MOCK_EV_WRONG_MIG = '{(wrongMig ? "1" : "0")}'",
+                    "$pw = ConvertTo-SecureString 'mock-admin-secret' -AsPlainText -Force",
+                    $"& '{backupScript}' -Database 'finvia_test' -OutputDirectory '{outDir.Replace("'", "''", StringComparison.Ordinal)}' -PgUser 'postgres' -AdminPassword $pw -PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}' -PgDumpPath '{mockPgDump.Replace("'", "''", StringComparison.Ordinal)}' -PgRestorePath '{mockPgRestore.Replace("'", "''", StringComparison.Ordinal)}'"), Encoding.UTF8);
+
+                var (exitCode, output) = RunScript(runPs1, Array.Empty<string>());
+                var calls = File.Exists(callLogPath) ? File.ReadAllText(callLogPath, Encoding.UTF8) : string.Empty;
+                return (exitCode, output, calls);
+            }
+
+            // 1. Snapshot export failure leaves zero artifacts.
+            var (sfExit, _, sfCalls) = RunBackup(snapFail: true);
+            Assert.NotEqual(0, sfExit);
+            Assert.DoesNotContain("PGDUMP", sfCalls, StringComparison.Ordinal);
+            Assert.Empty(Directory.GetFiles(outDir));
+
+            // 2. Insufficient privilege on snapshot session stops before pg_dump.
+            var (npExit, npOut, npCalls) = RunBackup(snapNoPriv: true);
+            Assert.NotEqual(0, npExit);
+            Assert.Contains("lacks rolsuper and rolbypassrls", npOut, StringComparison.Ordinal);
+            Assert.DoesNotContain("PGDUMP", npCalls, StringComparison.Ordinal);
+            Assert.Empty(Directory.GetFiles(outDir));
+
+            // 3. pg_dump failure cleans up partial artifacts.
+            var (dpExit, dpOut, _) = RunBackup(pgDumpFail: true);
+            Assert.NotEqual(0, dpExit);
+            Assert.Contains("pg_dump --snapshot=", dpOut, StringComparison.Ordinal);
+            Assert.Empty(Directory.GetFiles(outDir));
+
+            // 4. Wrong migration profile (3 instead of 5) fails closed and cleans up partial artifacts.
+            var (wmExit, wmOut, _) = RunBackup(wrongMig: true);
+            Assert.NotEqual(0, wmExit);
+            Assert.Contains("Migration mismatch", wmOut, StringComparison.Ordinal);
+            Assert.Empty(Directory.GetFiles(outDir));
+
+            // 5. Full shared-snapshot orchestration succeeds and emits unique BackupSnapshot artifacts.
+            var (okExit, okOut, okCalls) = RunBackup();
+            Assert.True(okExit == 0, $"Expected shared-snapshot backup to succeed: {okOut}");
+            Assert.Contains($"POSTGRES_CONSISTENT_BACKUP_CREATED: db=finvia_test snapshotId={snapshotId}", okOut, StringComparison.Ordinal);
+            Assert.Contains($"--snapshot={snapshotId}", okCalls, StringComparison.Ordinal);
+            Assert.False(File.Exists(snapActiveFlag), "Expected snapshot-exporting transaction to be committed and closed.");
+            Assert.Single(Directory.GetFiles(outDir, "*.dump"));
+            Assert.Single(Directory.GetFiles(outDir, "*.evidence.json"));
+            Assert.Single(Directory.GetFiles(outDir, "*.manifest.json"));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
     private static (string Json, string AggregateSha256) BuildValidPostgresEvidenceJson(
         string db,
         string owner,
         string[] migrations,
         string evidenceOrigin = "PreservedSourcePostHoc",
+        string importedSnapshotId = "",
         string? databaseOwnerOverride = null,
         bool rolSuper = true,
         bool rolBypassRls = true,
@@ -997,6 +1189,7 @@ public sealed class BackupRestoreVerificationTests
                 rolsuper = rolSuper,
                 rolbypassrls = rolBypassRls,
                 rowSecurity,
+                importedSnapshotId,
                 serverAddr = "127.0.0.1",
                 serverPort = 5432,
                 serverVersion = "18.0",

@@ -40,7 +40,9 @@ param(
 
     [string]$ExpectedUser,
 
-    [string[]]$ExpectedMigrations
+    [string[]]$ExpectedMigrations,
+
+    [string]$SnapshotId = ''
 )
 
 Set-StrictMode -Version Latest
@@ -137,8 +139,13 @@ function Invoke-FinviaPostgresEvidenceCollection {
         [string]$ExpectedServerAddr = '127.0.0.1',
         [int]$ExpectedServerPort = 5432,
         [string]$ExpectedUser,
-        [string[]]$ExpectedMigrations
+        [string[]]$ExpectedMigrations,
+        [string]$SnapshotId = ''
     )
+
+    if (-not [string]::IsNullOrWhiteSpace($SnapshotId) -and ($SnapshotId -notmatch '^[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9]+$')) {
+        throw "Invalid PostgreSQL snapshot identifier '$SnapshotId'."
+    }
 
     if ($PgHost -ne '127.0.0.1' -or $PgPort -ne 5432) {
         throw "PostgreSQL host and port must be pinned to 127.0.0.1:5432 (got ${PgHost}:${PgPort})."
@@ -168,8 +175,12 @@ function Invoke-FinviaPostgresEvidenceCollection {
         }
     }
 
-    $sql = @'
+    $snapshotDirective = if ([string]::IsNullOrWhiteSpace($SnapshotId)) { '' } else { "SET TRANSACTION SNAPSHOT '$SnapshotId';" }
+    $snapshotJsonExpr = if ([string]::IsNullOrWhiteSpace($SnapshotId)) { "''" } else { "'$SnapshotId'" }
+
+    $sql = @"
 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+$snapshotDirective
 SET LOCAL TimeZone = 'UTC';
 SET LOCAL client_encoding = 'UTF8';
 SET LOCAL DateStyle = 'ISO, YMD';
@@ -186,6 +197,7 @@ SELECT json_build_object(
         'rolsuper', (SELECT r.rolsuper FROM pg_roles r WHERE r.rolname = current_user),
         'rolbypassrls', (SELECT r.rolbypassrls FROM pg_roles r WHERE r.rolname = current_user),
         'rowSecurity', current_setting('row_security'),
+        'importedSnapshotId', $snapshotJsonExpr,
         'serverAddr', COALESCE(host(inet_server_addr()), ''),
         'serverPort', COALESCE(inet_server_port(), 0),
         'serverVersion', current_setting('server_version'),
@@ -308,7 +320,7 @@ SELECT json_build_object(
 )::text;
 
 COMMIT;
-'@
+"@
 
     $tempSql = Join-Path ([System.IO.Path]::GetTempPath()) ("finvia-evidence-" + [Guid]::NewGuid().ToString('N') + ".sql")
     try {
@@ -368,6 +380,9 @@ COMMIT;
         }
         if ($payload.connection.clientEncoding -cne 'UTF8') {
             throw "Transaction client_encoding was not UTF8 ('$($payload.connection.clientEncoding)')."
+        }
+        if (-not [string]::IsNullOrWhiteSpace($SnapshotId) -and ($payload.connection.importedSnapshotId -cne $SnapshotId)) {
+            throw "Imported snapshot mismatch: expected '$SnapshotId', got '$($payload.connection.importedSnapshotId)'."
         }
 
         $expectedTables = Get-ExpectedM1Tables
@@ -442,7 +457,8 @@ if ($MyInvocation.InvocationName -ne '.') {
         -ExpectedServerAddr $ExpectedServerAddr `
         -ExpectedServerPort $ExpectedServerPort `
         -ExpectedUser $ExpectedUser `
-        -ExpectedMigrations $ExpectedMigrations
+        -ExpectedMigrations $ExpectedMigrations `
+        -SnapshotId $SnapshotId
 
     Write-Output "POSTGRES_EVIDENCE_COLLECTED: db=$($result.connection.currentDatabase), origin=$($result.evidenceOrigin), tables=$($result.tableDigests.Count), aggregate_sha256=$($result.aggregateSha256), output=$OutputPath"
 }
