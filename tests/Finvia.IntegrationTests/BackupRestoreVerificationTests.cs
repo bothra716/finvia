@@ -827,18 +827,20 @@ public sealed class BackupRestoreVerificationTests
             Assert.Contains("'roleSecurity'", evidenceText, StringComparison.Ordinal);
 
             // 2. Unit-level PowerShell harness exercising all 15 ACL & VerifyExistingOnly cases against Test-FinviaPostgresRestore.ps1 helpers.
+            var srcDir = Path.Combine(tempDir, "src-bkp");
+            Directory.CreateDirectory(srcDir);
             var backupBytes = Encoding.ASCII.GetBytes("PGDMP-CANON-TEST-ARCHIVE");
-            var backupPath = Path.Combine(tempDir, "canon.dump");
+            var backupPath = Path.Combine(srcDir, "canon.dump");
             File.WriteAllBytes(backupPath, backupBytes);
             var trustedSha = Convert.ToHexString(SHA256.HashData(backupBytes)).ToLowerInvariant();
 
             var (srcJson, aggSha) = BuildValidPostgresEvidenceJson("finvia_test", "finvia_owner", CurrentFiveMigrations, evidenceOrigin: "BackupSnapshot", importedSnapshotId: "00000038-00000002-1");
-            var srcPath = Path.Combine(tempDir, "canon.evidence.json");
+            var srcPath = Path.Combine(srcDir, "canon.evidence.json");
             var srcBytes = Encoding.UTF8.GetBytes(srcJson);
             File.WriteAllBytes(srcPath, srcBytes);
             var srcSha = Convert.ToHexString(SHA256.HashData(srcBytes)).ToLowerInvariant();
 
-            var manifestPath = Path.Combine(tempDir, "canon.manifest.json");
+            var manifestPath = Path.Combine(srcDir, "canon.manifest.json");
             WriteForgedV2Manifest(manifestPath, "PostgreSql", "finvia_test", "canon.dump", backupBytes.Length, trustedSha, 10, CurrentFiveMigrations, aggSha, "2026-12-01T00:00:00.000000Z", "BackupSnapshot");
             // Add snapshotId to manifest JSON with matching canonical manifestSha256
             var manDoc = JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8));
