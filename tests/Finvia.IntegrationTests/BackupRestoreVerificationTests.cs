@@ -1097,7 +1097,8 @@ public sealed class BackupRestoreVerificationTests
                 int dumpTimeout = 120,
                 int evTimeout = 120,
                 int manTimeout = 60,
-                int overallTimeout = 300)
+                int overallTimeout = 300,
+                int postPublishDelayMs = 0)
             {
                 if (File.Exists(callLogPath)) { File.Delete(callLogPath); }
                 if (File.Exists(snapActiveFlag)) { File.Delete(snapActiveFlag); }
@@ -1123,7 +1124,7 @@ public sealed class BackupRestoreVerificationTests
                     $"$env:FINVIA_MOCK_EV_SLEEP = '{evSleep}'",
                     "$pw = ConvertTo-SecureString 'mock-admin-secret' -AsPlainText -Force",
                     "$exitErr = $null",
-                    $"try {{ & '{backupScript}' -Database 'finvia_test' -OutputDirectory '{outDir.Replace("'", "''", StringComparison.Ordinal)}' -PgUser 'postgres' -AdminPassword $pw -PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}' -PgDumpPath '{mockPgDump.Replace("'", "''", StringComparison.Ordinal)}' -PgRestorePath '{mockPgRestore.Replace("'", "''", StringComparison.Ordinal)}' -SnapshotExportTimeoutSeconds {snapTimeout} -PgDumpTimeoutSeconds {dumpTimeout} -EvidenceCollectionTimeoutSeconds {evTimeout} -ManifestTimeoutSeconds {manTimeout} -OverallTimeoutSeconds {overallTimeout} }} catch {{ $exitErr = $_ }}",
+                    $"try {{ & '{backupScript}' -Database 'finvia_test' -OutputDirectory '{outDir.Replace("'", "''", StringComparison.Ordinal)}' -PgUser 'postgres' -AdminPassword $pw -PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}' -PgDumpPath '{mockPgDump.Replace("'", "''", StringComparison.Ordinal)}' -PgRestorePath '{mockPgRestore.Replace("'", "''", StringComparison.Ordinal)}' -SnapshotExportTimeoutSeconds {snapTimeout} -PgDumpTimeoutSeconds {dumpTimeout} -EvidenceCollectionTimeoutSeconds {evTimeout} -ManifestTimeoutSeconds {manTimeout} -OverallTimeoutSeconds {overallTimeout} -PostPublishDelayMs {postPublishDelayMs} }} catch {{ $exitErr = $_ }}",
                     "$restoredEnv = [Environment]::GetEnvironmentVariable('PGPASSWORD', 'Process')",
                     "if ($restoredEnv -cne 'prior-sentinel-value') { throw ('PGPASSWORD was not restored: ' + $restoredEnv) }",
                     "Write-Output 'ENV_RESTORED_OK'",
@@ -1298,6 +1299,30 @@ public sealed class BackupRestoreVerificationTests
 
             byte[] expectedBinary = [0x50, 0x47, 0x44, 0x4D, 0x50, 0x00, 0x0A, 0x0D, 0xFF, 0x80, 0x7F, 0x4F, 0x4B];
             Assert.Equal(expectedBinary, File.ReadAllBytes(dumpFiles[0]));
+
+            // 15. Deterministic overall deadline expiry immediately after publication: directory & all 3 artifacts preserved,
+            // exact published path reported, no success marker emitted, and failure reported.
+            Directory.Delete(pubDir, recursive: true);
+            var (pubDeadExit, pubDeadOut, _) = RunBackup(overallTimeout: 12, postPublishDelayMs: 12500);
+            Assert.NotEqual(0, pubDeadExit);
+            Assert.DoesNotContain("POSTGRES_CONSISTENT_BACKUP_CREATED", pubDeadOut, StringComparison.Ordinal);
+            Assert.Contains("ENV_RESTORED_OK", pubDeadOut, StringComparison.Ordinal);
+
+            var deadlinePubDirs = Directory.GetDirectories(outDir, "finvia_test-*");
+            Assert.Single(deadlinePubDirs);
+            var deadlinePubDir = deadlinePubDirs[0];
+            var unwrappedDeadOut = pubDeadOut.Replace("\r\n", string.Empty, StringComparison.Ordinal).Replace("\n", string.Empty, StringComparison.Ordinal);
+            var spaceCollapsedDeadOut = System.Text.RegularExpressions.Regex.Replace(pubDeadOut, @"\s+", " ");
+            Assert.Contains("Overall deadline expired after publication", spaceCollapsedDeadOut, StringComparison.Ordinal);
+            Assert.Contains(deadlinePubDir, unwrappedDeadOut, StringComparison.Ordinal);
+            Assert.Contains("directory preserved for owner inspection.", spaceCollapsedDeadOut, StringComparison.Ordinal);
+            var deadDumpFiles = Directory.GetFiles(deadlinePubDir, "*.dump");
+            var deadEvFiles = Directory.GetFiles(deadlinePubDir, "*.evidence.json");
+            var deadManFiles = Directory.GetFiles(deadlinePubDir, "*.manifest.json");
+            Assert.Single(deadDumpFiles);
+            Assert.Single(deadEvFiles);
+            Assert.Single(deadManFiles);
+            Assert.Equal(expectedBinary, File.ReadAllBytes(deadDumpFiles[0]));
         }
         finally
         {
@@ -1335,12 +1360,37 @@ public sealed class BackupRestoreVerificationTests
                 $"if (-not ('Finvia.BackupNative.JobContainedProcess' -as [type])) {{ Add-Type -Path '{nativeCsPath}' }}",
                 "$ps = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'",
                 "[Environment]::SetEnvironmentVariable('FINVIA_UNRELATED_ENV', 'DO_NOT_PROPAGATE', 'Process')",
-                "$assignFailed = $false",
-                "try { [Finvia.BackupNative.JobContainedProcess]::StartWithFaultInjection($ps, '-NoProfile -Command Start-Sleep -Seconds 30', $true, $false) | Out-Null } catch { $assignFailed = $true }",
+                "$assignFailed = $false; [int]$assignPid = 0; [uint32]$assignActive = 99",
+                "try { [Finvia.BackupNative.JobContainedProcess]::StartWithFaultInjection($ps, '-NoProfile -Command Start-Sleep -Seconds 30', $true, $false, $false, [ref]$assignPid, [ref]$assignActive) | Out-Null } catch { $assignFailed = $true }",
+                "$assignPid = [Finvia.BackupNative.JobContainedProcess]::LastStartedProcessId",
                 "if (-not $assignFailed) { throw 'Expected AssignProcessToJobObject fault injection to throw' }",
-                "$resumeFailed = $false",
-                "try { [Finvia.BackupNative.JobContainedProcess]::StartWithFaultInjection($ps, '-NoProfile -Command Start-Sleep -Seconds 30', $false, $true) | Out-Null } catch { $resumeFailed = $true }",
+                "if ($assignPid -le 0) { throw 'Expected captured PID on AssignProcessToJobObject failure' }",
+                "if ($null -ne (Get-Process -Id $assignPid -ErrorAction SilentlyContinue)) { Stop-Process -Id $assignPid -Force -ErrorAction SilentlyContinue; throw ('Assigned-failed process still alive: ' + $assignPid) }",
+                "$resumeFailed = $false; [int]$resumePid = 0; [uint32]$resumeActive = 99",
+                "try { [Finvia.BackupNative.JobContainedProcess]::StartWithFaultInjection($ps, '-NoProfile -Command Start-Sleep -Seconds 30', $false, $true, $false, [ref]$resumePid, [ref]$resumeActive) | Out-Null } catch { $resumeFailed = $true }",
+                "$resumePid = [Finvia.BackupNative.JobContainedProcess]::LastStartedProcessId; $resumeActive = [Finvia.BackupNative.JobContainedProcess]::LastCleanupActiveJobProcesses",
                 "if (-not $resumeFailed) { throw 'Expected ResumeThread fault injection to throw' }",
+                "if ($resumePid -le 0) { throw 'Expected captured PID on ResumeThread failure' }",
+                "if ($resumeActive -ne 0) { throw ('Expected ActiveProcesses == 0 on ResumeThread failure, got ' + $resumeActive) }",
+                "if ($null -ne (Get-Process -Id $resumePid -ErrorAction SilentlyContinue)) { Stop-Process -Id $resumePid -Force -ErrorAction SilentlyContinue; throw ('Resume-failed process still alive: ' + $resumePid) }",
+                "$bothMsg = ''; [int]$bothPid = 0; [uint32]$bothActive = 99",
+                "try {",
+                "  try { [Finvia.BackupNative.JobContainedProcess]::StartWithFaultInjection($ps, '-NoProfile -Command Start-Sleep -Seconds 30', $false, $true, $true, [ref]$bothPid, [ref]$bothActive) | Out-Null } catch {",
+                "    $ex = $_.Exception",
+                "    if ($ex.InnerException -is [System.AggregateException]) {",
+                "      $bothMsg = ($ex.InnerException.InnerExceptions | ForEach-Object { $_.Message }) -join ' | '",
+                "    } else { $bothMsg = $ex.ToString() }",
+                "  }",
+                "  $bothPid = [Finvia.BackupNative.JobContainedProcess]::LastStartedProcessId",
+                "} finally { if ($bothPid -gt 0) { Stop-Process -Id $bothPid -Force -ErrorAction SilentlyContinue } }",
+                "if ($bothMsg -notmatch 'ResumeThread failed' -or $bothMsg -notmatch 'Simulated TerminateJobObject failure') { throw ('Expected preserved original + cleanup exceptions, got: ' + $bothMsg) }",
+                "$disposeMsg = ''; $jpBad = [Finvia.BackupNative.JobContainedProcess]::Start($ps, '-NoProfile -Command Start-Sleep -Seconds 30')",
+                "$badPid = $jpBad.ProcessId",
+                "try {",
+                "  $jpBad.SetSimulateTerminateFailureForTest($true)",
+                "  try { $jpBad.Dispose() } catch { $disposeMsg = $_.Exception.ToString() }",
+                "} finally { if ($badPid -gt 0) { Stop-Process -Id $badPid -Force -ErrorAction SilentlyContinue } }",
+                "if ($disposeMsg -notmatch 'Simulated TerminateJobObject failure') { throw ('Expected Dispose cleanup failure to be observable, got: ' + $disposeMsg) }",
                 "$jp = [Finvia.BackupNative.JobContainedProcess]::Start($ps, '-NoProfile -Command \"Write-Output ([Environment]::GetEnvironmentVariable(''FINVIA_UNRELATED_ENV''))\"')",
                 "try {",
                 "  $o = ''; $e = ''; $code = $jp.RunAndDrainText(5000, [ref]$o, [ref]$e)",

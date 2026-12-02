@@ -49,7 +49,9 @@ param(
 
     [int]$ManifestTimeoutSeconds = 60,
 
-    [int]$OverallTimeoutSeconds = 300
+    [int]$OverallTimeoutSeconds = 300,
+
+    [int]$PostPublishDelayMs = 0
 )
 
 Set-StrictMode -Version Latest
@@ -399,6 +401,9 @@ try {
 
     [System.IO.Directory]::Move($stagingDir, $publishedDir)
     $published = $true
+    if ($PostPublishDelayMs -gt 0) {
+        Start-Sleep -Milliseconds $PostPublishDelayMs
+    }
 
     # Enforce overall deadline immediately after Directory.Move and before emitting success.
     if (($overallTimeoutMs - [int]$overallSw.ElapsedMilliseconds) -le 0) {
