@@ -829,6 +829,58 @@ public sealed class BackupRestoreVerificationTests
         }
     }
 
+    [SkippableFact]
+    public void Test_FinviaPostgresRestore_enforces_and_verifies_restricted_staging_directory_acl()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "Windows staging directory ACLs require Windows.");
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"finvia-stage-acl-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var evidenceScriptPath = FindScriptPath("Get-FinviaPostgresBackupEvidence.ps1").Replace("'", "''", StringComparison.Ordinal);
+            var restoreScriptPath = FindScriptPath("Test-FinviaPostgresRestore.ps1").Replace("'", "''", StringComparison.Ordinal);
+            var restrictedDir = Path.Combine(tempDir, "restricted-stage");
+            var inheritedDir = Path.Combine(tempDir, "inherited-stage");
+            Directory.CreateDirectory(inheritedDir);
+
+            var runPs1 = Path.Combine(tempDir, "test-acl.ps1");
+            File.WriteAllText(runPs1, string.Join(Environment.NewLine,
+                "$ErrorActionPreference = 'Stop'",
+                $"$evAst = [System.Management.Automation.Language.Parser]::ParseFile('{evidenceScriptPath}', [ref]$null, [ref]$null)",
+                "$reparseFn = $evAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-NoReparsePoint' }, $true)",
+                ". ([scriptblock]::Create($reparseFn.Extent.Text))",
+                $"$rsAst = [System.Management.Automation.Language.Parser]::ParseFile('{restoreScriptPath}', [ref]$null, [ref]$null)",
+                "foreach ($fnName in @('Assert-RestrictedStagingDirectoryAcl', 'New-RestrictedStagingDirectory')) { $fn = $rsAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
+                $"$stagePath = '{restrictedDir.Replace("'", "''", StringComparison.Ordinal)}'",
+                "New-RestrictedStagingDirectory -Path $stagePath",
+                "$acl = [System.IO.Directory]::GetAccessControl($stagePath)",
+                "if (-not $acl.AreAccessRulesProtected) { throw 'Expected AreAccessRulesProtected=true' }",
+                "$rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))",
+                "if ($rules.Count -ne 1) { throw ('Expected exactly 1 ACL rule, got ' + $rules.Count) }",
+                "$currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User",
+                "if ($rules[0].IdentityReference -ne $currentSid) { throw 'Unexpected SID on staging directory' }",
+                "Write-Output 'STAGE_ACL_OK'",
+                "$failedInherited = $false",
+                $"try {{ Assert-RestrictedStagingDirectoryAcl -Path '{inheritedDir.Replace("'", "''", StringComparison.Ordinal)}' }} catch {{ $failedInherited = $true }}",
+                "if (-not $failedInherited) { throw 'Expected inherited directory ACL to be rejected' }",
+                "Write-Output 'INHERITED_ACL_REJECTED'"), Encoding.UTF8);
+
+            var (exitCode, output) = RunScript(runPs1, Array.Empty<string>());
+            Assert.True(exitCode == 0, $"Expected staging ACL test to succeed: {output}");
+            Assert.Contains("STAGE_ACL_OK", output, StringComparison.Ordinal);
+            Assert.Contains("INHERITED_ACL_REJECTED", output, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
     private static (string Json, string AggregateSha256) BuildValidPostgresEvidenceJson(
         string db,
         string owner,

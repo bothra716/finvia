@@ -95,6 +95,62 @@ function Assert-DisposableRestoreTarget {
     }
 }
 
+function Assert-RestrictedStagingDirectoryAcl {
+    param([Parameter(Mandatory)][string]$Path)
+
+    Assert-NoReparsePoint -PathToCheck $Path
+    $currentUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $actualAcl = [System.IO.Directory]::GetAccessControl($Path)
+    if (-not $actualAcl.AreAccessRulesProtected) {
+        throw "Staging directory '$Path' must disable ACL inheritance."
+    }
+
+    $rules = @($actualAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+    if ($rules.Count -eq 0) {
+        throw "Staging directory '$Path' has no access rules."
+    }
+
+    foreach ($rule in $rules) {
+        if ($rule.IsInherited) {
+            throw "Staging directory '$Path' contains inherited ACL rule for '$($rule.IdentityReference)'."
+        }
+        if ($rule.IdentityReference -ne $currentUserSid) {
+            throw "Staging directory '$Path' grants unexpected ACL access to '$($rule.IdentityReference)' (expected only '$currentUserSid')."
+        }
+        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+            throw "Staging directory '$Path' contains non-Allow ACL rule."
+        }
+    }
+}
+
+function New-RestrictedStagingDirectory {
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (Test-Path -LiteralPath $Path) {
+        throw "Staging directory '$Path' already exists."
+    }
+    [System.IO.Directory]::CreateDirectory($Path) | Out-Null
+    Assert-NoReparsePoint -PathToCheck $Path
+
+    $currentUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = [System.IO.Directory]::GetAccessControl($Path)
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($existingRule in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
+        $acl.RemoveAccessRule($existingRule) | Out-Null
+    }
+    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+        $currentUserSid,
+        [System.Security.AccessControl.FileSystemRights]::FullControl,
+        ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+        [System.Security.AccessControl.PropagationFlags]::None,
+        [System.Security.AccessControl.AccessControlType]::Allow
+    )
+    $acl.SetAccessRule($rule)
+    [System.IO.Directory]::SetAccessControl($Path, $acl)
+
+    Assert-RestrictedStagingDirectoryAcl -Path $Path
+}
+
 function Get-FileSha256Hex {
     param([Parameter(Mandatory)][string]$Path)
     $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -515,8 +571,8 @@ $restoredEvidencePath = if ([string]::IsNullOrWhiteSpace($PostRestoreEvidenceOut
 }
 
 try {
-    New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
-    Assert-NoReparsePoint -PathToCheck $stagingDir
+    New-RestrictedStagingDirectory -Path $stagingDir
+    Assert-RestrictedStagingDirectoryAcl -Path $stagingDir
 
     $secret = if ($AdminPassword -and $AdminPassword.Length -gt 0) {
         $AdminPassword

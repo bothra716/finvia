@@ -175,14 +175,11 @@ $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 change, so it restores into any database without dragging `finvia_owner` along. `artifacts/` is already
 git-ignored.
 
-Verify the dump before trusting it, into a **new** database rather than over the live one:
-
-```powershell
-& "...\createdb.exe" -h 127.0.0.1 -U postgres finvia_restore_check
-& "...\pg_restore.exe" -h 127.0.0.1 -U postgres --no-owner --no-acl -d finvia_restore_check "artifacts\backup\finvia_test-$stamp.dump"
-& "...\psql.exe" -h 127.0.0.1 -U postgres -d finvia_restore_check -c "SELECT count(*) FROM plt_audit_event;"
-& "...\dropdb.exe" -h 127.0.0.1 -U postgres finvia_restore_check
-```
+> **OBSOLETE AND PROHIBITED (legacy `finvia_restore_check` manual restore/dropdb recipe removed):**
+> Do **not** run manual `createdb` / `pg_restore` / `dropdb` commands against `finvia_restore_check`.
+> `finvia_restore_check` is **protected historical recovery evidence**.
+> Only the guarded `finvia_ag01_verify_*` disposable restore procedure via [Test-FinviaPostgresRestore.ps1](scripts/Test-FinviaPostgresRestore.ps1) is authorized for future historical acceptance.
+> Current M1 `BackupSnapshot` acceptance requires a shared PostgreSQL snapshot or a verified quiescent database (not yet implemented).
 
 If a restore is ever needed into `finvia_test` itself, restore as an administrator (using
 `--role=finvia_test` if restoring into a freshly recreated database so `finvia_test` owns the restored
