@@ -214,20 +214,24 @@ function Test-DigestInventory {
 function ConvertFrom-PgAclGrammar {
     param([Parameter(Mandatory)][string]$AclText)
 
-    $privMap = @{
-        'a' = 'INSERT'
-        'r' = 'SELECT'
-        'w' = 'UPDATE'
-        'd' = 'DELETE'
-        'D' = 'TRUNCATE'
-        'x' = 'REFERENCES'
-        't' = 'TRIGGER'
-        'm' = 'MAINTAIN'
-        'X' = 'EXECUTE'
-        'U' = 'USAGE'
-        'C' = 'CREATE'
-        'c' = 'CONNECT'
-        'T' = 'TEMPORARY'
+    function Get-PgPrivilegeName {
+        param([string]$Code)
+        switch -CaseSensitive ($Code) {
+            'a' { return 'INSERT' }
+            'r' { return 'SELECT' }
+            'w' { return 'UPDATE' }
+            'd' { return 'DELETE' }
+            'D' { return 'TRUNCATE' }
+            'x' { return 'REFERENCES' }
+            't' { return 'TRIGGER' }
+            'm' { return 'MAINTAIN' }
+            'X' { return 'EXECUTE' }
+            'U' { return 'USAGE' }
+            'C' { return 'CREATE' }
+            'c' { return 'CONNECT' }
+            'T' { return 'TEMPORARY' }
+            default { return $null }
+        }
     }
 
     function Read-PgAclIdent {
@@ -296,7 +300,8 @@ function ConvertFrom-PgAclGrammar {
 
         for ($j = 0; $j -lt $privStr.Length; $j++) {
             $code = [string]$privStr[$j]
-            if (-not $privMap.ContainsKey($code)) {
+            $privName = Get-PgPrivilegeName -Code $code
+            if ($null -eq $privName) {
                 throw "Unsupported PostgreSQL ACL privilege code '$code' in '$AclText'."
             }
             $isGrantable = $false
@@ -308,7 +313,7 @@ function ConvertFrom-PgAclGrammar {
                 grantor       = $grantor
                 granteeKind   = $granteeKind
                 grantee       = $grantee
-                privilegeType = $privMap[$code]
+                privilegeType = $privName
                 isGrantable   = $isGrantable
             })
         }
