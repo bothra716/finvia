@@ -1299,6 +1299,8 @@ public sealed class BackupRestoreVerificationTests
 
             byte[] expectedBinary = [0x50, 0x47, 0x44, 0x4D, 0x50, 0x00, 0x0A, 0x0D, 0xFF, 0x80, 0x7F, 0x4F, 0x4B];
             Assert.Equal(expectedBinary, File.ReadAllBytes(dumpFiles[0]));
+            var expectedEvidenceBytes = File.ReadAllBytes(evFiles[0]);
+            var expectedEvidenceSha = Convert.ToHexString(SHA256.HashData(expectedEvidenceBytes));
 
             // 15. Deterministic overall deadline expiry immediately after publication: directory & all 3 artifacts preserved,
             // exact published path reported, no success marker emitted, and failure reported.
@@ -1336,7 +1338,8 @@ public sealed class BackupRestoreVerificationTests
 
             var deadEvBytes = File.ReadAllBytes(deadEvFiles[0]);
             var deadEvSha = Convert.ToHexString(SHA256.HashData(deadEvBytes));
-            Assert.Equal(64, deadEvSha.Length);
+            Assert.Equal(expectedEvidenceSha, deadEvSha);
+            Assert.Equal(expectedEvidenceBytes, deadEvBytes);
             using var deadEvDoc = JsonDocument.Parse(deadEvBytes);
             var deadEvRoot = deadEvDoc.RootElement;
             Assert.Equal("finvia-postgres-evidence-v1", deadEvRoot.GetProperty("format").GetString());
@@ -1437,7 +1440,7 @@ public sealed class BackupRestoreVerificationTests
                 "if ($assignMsg -notmatch 'Simulated AssignProcessToJobObject failure') { throw ('Expected simulated assign failure message, got: ' + $assignMsg) }",
                 "if ($assignPid -le 0) { throw 'Expected captured PID on AssignProcessToJobObject failure' }",
                 "if ($null -ne (Get-Process -Id $assignPid -ErrorAction SilentlyContinue)) { Stop-Process -Id $assignPid -Force -ErrorAction SilentlyContinue; throw ('Assigned-failed process still alive: ' + $assignPid) }",
-                "$assignBothMsg = ''; [int]$assignBothPid = 0; [uint32]$assignBothActive = 99",
+                "$assignBothMsg = ''; [int]$assignBothPid = 0; [uint32]$assignBothActive = 99; $assignBothAliveBeforeCleanup = $false",
                 "try {",
                 "  try { [Finvia.BackupNative.JobContainedProcess]::StartWithFaultInjection($ps, '-NoProfile -Command Start-Sleep -Seconds 30', $true, $false, $true, [ref]$assignBothPid, [ref]$assignBothActive) | Out-Null } catch {",
                 "    $ex = $_.Exception",
@@ -1447,7 +1450,10 @@ public sealed class BackupRestoreVerificationTests
                 "  }",
                 "  $assignBothPid = [Finvia.BackupNative.JobContainedProcess]::LastStartedProcessId",
                 "  if ($assignBothPid -le 0) { throw 'Expected captured PID on assign+cleanup dual-failure test' }",
-                "} finally { if ($assignBothPid -gt 0) { Stop-Process -Id $assignBothPid -Force -ErrorAction SilentlyContinue } }",
+                "  $assignBothAliveBeforeCleanup = ($null -ne (Get-Process -Id $assignBothPid -ErrorAction SilentlyContinue))",
+                "} finally { if ($assignBothPid -gt 0) { Stop-Process -Id $assignBothPid -Force -ErrorAction SilentlyContinue; Wait-Process -Id $assignBothPid -Timeout 5 -ErrorAction SilentlyContinue } }",
+                "if (-not $assignBothAliveBeforeCleanup) { throw ('Expected unassigned suspended process to remain alive when TerminateProcess is simulated to fail: ' + $assignBothPid) }",
+                "if ($null -ne (Get-Process -Id $assignBothPid -ErrorAction SilentlyContinue)) { throw ('Emergency cleanup failed to terminate assign+cleanup test process: ' + $assignBothPid) }",
                 "if ($assignBothMsg -notmatch 'Simulated AssignProcessToJobObject failure' -or $assignBothMsg -notmatch 'Simulated TerminateProcess failure for unassigned suspended process') { throw ('Expected preserved simulated assign + unassigned cleanup exceptions, got: ' + $assignBothMsg) }",
                 "$resumeMsg = ''; $resumeFailed = $false; [int]$resumePid = 0; [uint32]$resumeActive = 99",
                 "try { [Finvia.BackupNative.JobContainedProcess]::StartWithFaultInjection($ps, '-NoProfile -Command Start-Sleep -Seconds 30', $false, $true, $false, [ref]$resumePid, [ref]$resumeActive) | Out-Null } catch { $resumeFailed = $true; $resumeMsg = $_.Exception.ToString() }",
