@@ -956,6 +956,7 @@ public sealed class BackupRestoreVerificationTests
 
             File.WriteAllText(aclPs1, string.Join(Environment.NewLine,
                 "$ErrorActionPreference = 'Stop'",
+                "$PsqlPath = 'psql'; $ExpectedServerAddr = '127.0.0.1'",
                 $". '{helpersOnlyPath.Replace("'", "''", StringComparison.Ordinal)}'",
                 "function New-Tuple($grantor, $kind, $grantee, $priv, $grantable) { [pscustomobject]@{ grantor=$grantor; granteeKind=$kind; grantee=$grantee; privilegeType=$priv; isGrantable=$grantable } }",
                 "$ownerTuples = @('INSERT','SELECT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER','MAINTAIN') | ForEach-Object { New-Tuple 'finvia_owner' 'role' 'finvia_owner' $_ $false }",

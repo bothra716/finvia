@@ -485,14 +485,18 @@ function Test-SecurityMetadataMatch {
             }
             $srcTblAcl = Resolve-ObjectAclTuples -Entry $s -ObjectLabel "table:$($r.tableName)" @aclCtx
             $rstTblAcl = Resolve-ObjectAclTuples -Entry $r -ObjectLabel "table:$($r.tableName)" @aclCtx
+
+            if ([string]$r.owner -cne $ExpectedRuntimeRole) {
+                if (@($rstTblAcl.Tuples | Where-Object { $_.granteeKind -ceq 'role' -and $_.grantee -ceq $ExpectedRuntimeRole -and $_.privilegeType -ceq 'DELETE' }).Count -gt 0) {
+                    throw "Runtime role '$ExpectedRuntimeRole' holds unexpected DELETE privilege on '$($r.tableName)'."
+                }
+            }
+
             Test-NormalizedAclEquality -SourceAcl $srcTblAcl -RestoredAcl $rstTblAcl -ObjectLabel "table:$($r.tableName)"
 
             if ($isSeparatedProfile) {
                 if (@($rstTblAcl.Tuples | Where-Object { $_.granteeKind -ceq 'public' }).Count -gt 0) {
                     throw "Unexpected PUBLIC privilege on table '$($r.tableName)'."
-                }
-                if (@($rstTblAcl.Tuples | Where-Object { $_.granteeKind -ceq 'role' -and $_.grantee -ceq $ExpectedRuntimeRole -and $_.privilegeType -ceq 'DELETE' }).Count -gt 0) {
-                    throw "Runtime role '$ExpectedRuntimeRole' holds unexpected DELETE privilege on '$($r.tableName)'."
                 }
                 $ownerPrivs = @($rstTblAcl.Tuples | Where-Object { $_.granteeKind -ceq 'role' -and $_.grantee -ceq [string]$r.owner })
                 if ($ownerPrivs.Count -eq 0) {
