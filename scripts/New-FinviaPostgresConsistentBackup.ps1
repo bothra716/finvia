@@ -4,19 +4,22 @@
     Creates a consistent-point PostgreSQL backup, shared-snapshot logical evidence, and verified v2 manifest.
 
 .DESCRIPTION
-    SNAP-01..SNAP-04 compliant:
-    - Bounded execution with finite timeouts for snapshot export, pg_dump, evidence collection,
-      and overall orchestration deadline; concurrent stdout/stderr draining to prevent deadlocks;
-      safe owned process-tree termination on timeout; rollback/close on every failure path.
-    - Streams binary pg_dump stdout directly into a FileStream opened with FileMode.CreateNew
-      inside an exclusive per-invocation restricted staging directory (Windows ACL inheritance
-      disabled, FullControl granted only to current Windows user SID).
-      Note: Windows user-SID ACLs isolate other Windows accounts, not another process running
-      under the same Windows identity.
-    - Publishes BackupSnapshot provenance and final artifacts only after BOTH consumers succeed
-      against the same exported snapshot AND manifest generation + verification succeed.
-    - Tracks created files explicitly; never overwrites pre-existing files and never recursively
-      deletes caller-supplied directories or foreign files.
+    FIX-01..FIX-05 compliant:
+    - Exclusive staging directory creation via Win32 CreateDirectoryW (ERROR_ALREADY_EXISTS fails closed)
+      with restricted Windows ACLs (inheritance disabled, FullControl solely to current user SID)
+      and reparse-point rejection. (Note: Windows user-SID ACLs do not isolate another process running
+      under the same Windows identity.)
+    - Single monotonic Stopwatch overall deadline; remaining budgets derived for exporter startup,
+      pg_dump, evidence collection, exporter commit, manifest generation, manifest verification, and publication.
+    - All external processes run inside Win32 Job Objects with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+      (assigned while CREATE_SUSPENDED before ResumeThread) with concurrent stdout/stderr draining
+      and verified termination on timeout/failure.
+    - Binary pg_dump stdout streamed directly into a FileMode.CreateNew FileStream.
+    - Publishes the complete verified directory via a single same-volume Directory.Move to a unique
+      non-existing destination. (Note: Directory.Move provides atomic same-volume publication semantics,
+      not power-loss durability.)
+    - On failure, preserves incomplete .finvia-stage-<guid> directories for owner inspection rather than
+      attempting risky artifact deletion; never emits completion marker for an incomplete set.
 #>
 [CmdletBinding()]
 param(
@@ -44,20 +47,27 @@ param(
 
     [int]$EvidenceCollectionTimeoutSeconds = 120,
 
+    [int]$ManifestTimeoutSeconds = 60,
+
     [int]$OverallTimeoutSeconds = 300
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+$nativeCsPath = Join-Path $PSScriptRoot 'FinviaBackupNative.cs'
 $evidenceScriptPath = Join-Path $PSScriptRoot 'Get-FinviaPostgresBackupEvidence.ps1'
 $newManifestScriptPath = Join-Path $PSScriptRoot 'New-FinviaBackupManifest.ps1'
 $testManifestScriptPath = Join-Path $PSScriptRoot 'Test-FinviaBackupManifest.ps1'
 
-foreach ($scriptFile in @($evidenceScriptPath, $newManifestScriptPath, $testManifestScriptPath)) {
+foreach ($scriptFile in @($nativeCsPath, $evidenceScriptPath, $newManifestScriptPath, $testManifestScriptPath)) {
     if (-not (Test-Path -LiteralPath $scriptFile -PathType Leaf)) {
-        throw "Missing required helper script at '$scriptFile'."
+        throw "Missing required helper file at '$scriptFile'."
     }
+}
+
+if (-not ('Finvia.BackupNative.FsGuard' -as [type])) {
+    Add-Type -Path $nativeCsPath
 }
 
 $savedDatabase = $Database
@@ -81,7 +91,7 @@ if ($Database -notmatch '^[a-zA-Z0-9_]+$') {
 if ($PgUser -notmatch '^[a-zA-Z0-9_]+$') {
     throw "Invalid PostgreSQL user identifier '$PgUser'."
 }
-foreach ($tVal in @($SnapshotExportTimeoutSeconds, $PgDumpTimeoutSeconds, $EvidenceCollectionTimeoutSeconds, $OverallTimeoutSeconds)) {
+foreach ($tVal in @($SnapshotExportTimeoutSeconds, $PgDumpTimeoutSeconds, $EvidenceCollectionTimeoutSeconds, $ManifestTimeoutSeconds, $OverallTimeoutSeconds)) {
     if ($tVal -le 0) {
         throw "All timeout parameters must be positive integers."
     }
@@ -91,60 +101,6 @@ foreach ($exe in @($PsqlPath, $PgDumpPath, $PgRestorePath)) {
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw "Required PostgreSQL tool not found at '$exe'."
     }
-}
-
-function Assert-RestrictedDirectoryAclLocal {
-    param([Parameter(Mandatory)][string]$Path)
-
-    Assert-NoReparsePoint -PathToCheck $Path
-    $currentUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-    $actualAcl = [System.IO.Directory]::GetAccessControl($Path)
-    if (-not $actualAcl.AreAccessRulesProtected) {
-        throw "Staging directory '$Path' must disable ACL inheritance."
-    }
-    $rules = @($actualAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
-    if ($rules.Count -eq 0) {
-        throw "Staging directory '$Path' has no access rules."
-    }
-    foreach ($rule in $rules) {
-        if ($rule.IsInherited) {
-            throw "Staging directory '$Path' contains inherited ACL rule for '$($rule.IdentityReference)'."
-        }
-        if ($rule.IdentityReference -ne $currentUserSid) {
-            throw "Staging directory '$Path' grants unexpected ACL access to '$($rule.IdentityReference)'."
-        }
-        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
-            throw "Staging directory '$Path' contains non-Allow ACL rule."
-        }
-    }
-}
-
-function New-RestrictedStagingDirectoryLocal {
-    param([Parameter(Mandatory)][string]$Path)
-
-    if (Test-Path -LiteralPath $Path) {
-        throw "Staging directory '$Path' already exists."
-    }
-    [System.IO.Directory]::CreateDirectory($Path) | Out-Null
-    Assert-NoReparsePoint -PathToCheck $Path
-
-    $currentUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-    $acl = [System.IO.Directory]::GetAccessControl($Path)
-    $acl.SetAccessRuleProtection($true, $false)
-    foreach ($existingRule in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
-        $acl.RemoveAccessRule($existingRule) | Out-Null
-    }
-    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-        $currentUserSid,
-        [System.Security.AccessControl.FileSystemRights]::FullControl,
-        ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
-        [System.Security.AccessControl.PropagationFlags]::None,
-        [System.Security.AccessControl.AccessControlType]::Allow
-    )
-    $acl.SetAccessRule($rule)
-    [System.IO.Directory]::SetAccessControl($Path, $acl)
-
-    Assert-RestrictedDirectoryAclLocal -Path $Path
 }
 
 function Get-FileSha256HexLocal {
@@ -160,38 +116,38 @@ function Get-FileSha256HexLocal {
     }
 }
 
-function Get-RemainingBudgetSeconds {
-    param([Parameter(Mandatory)][DateTime]$DeadlineUtc, [Parameter(Mandatory)][int]$MaxSeconds)
-    $remaining = [int][Math]::Floor(($DeadlineUtc - [DateTime]::UtcNow).TotalSeconds)
-    if ($remaining -le 0) {
-        throw "Overall shared-snapshot backup orchestration deadline exceeded."
+function Get-RemainingBudgetMs {
+    param(
+        [Parameter(Mandatory)][System.Diagnostics.Stopwatch]$Stopwatch,
+        [Parameter(Mandatory)][int]$OverallTimeoutMs,
+        [Parameter(Mandatory)][int]$PhaseMaxSeconds
+    )
+    $remainingMs = $OverallTimeoutMs - [int]$Stopwatch.ElapsedMilliseconds
+    if ($remainingMs -le 0) {
+        throw "Overall shared-snapshot backup orchestration deadline exceeded (${OverallTimeoutMs}ms)."
     }
-    return [Math]::Min($remaining, $MaxSeconds)
+    return [Math]::Min($remainingMs, $PhaseMaxSeconds * 1000)
 }
 
 $resolvedOutDir = [System.IO.Path]::GetFullPath($OutputDirectory)
 if (-not (Test-Path -LiteralPath $resolvedOutDir)) {
-    New-Item -ItemType Directory -Path $resolvedOutDir -Force | Out-Null
+    [Finvia.BackupNative.FsGuard]::CreateDirectoryExclusive($resolvedOutDir)
 }
-Assert-NoReparsePoint -PathToCheck $resolvedOutDir
+[Finvia.BackupNative.FsGuard]::AssertNoReparsePoint($resolvedOutDir)
 
 $invocationGuid = [Guid]::NewGuid().ToString('N')
 $stamp = [DateTimeOffset]::UtcNow.ToString('yyyyMMddTHHmmssZ')
 $baseName = "$Database-$stamp-$invocationGuid"
 
 $stagingDir = Join-Path $resolvedOutDir (".finvia-stage-$invocationGuid")
+$publishedDir = Join-Path $resolvedOutDir $baseName
+
 $stagedBackupPath = Join-Path $stagingDir "$baseName.dump"
 $stagedEvidencePath = Join-Path $stagingDir "$baseName.evidence.json"
 $stagedManifestPath = Join-Path $stagingDir "$baseName.manifest.json"
 
-$finalBackupPath = Join-Path $resolvedOutDir "$baseName.dump"
-$finalEvidencePath = Join-Path $resolvedOutDir "$baseName.evidence.json"
-$finalManifestPath = Join-Path $resolvedOutDir "$baseName.manifest.json"
-
-foreach ($finalPath in @($finalBackupPath, $finalEvidencePath, $finalManifestPath)) {
-    if (Test-Path -LiteralPath $finalPath) {
-        throw "Refusing to overwrite pre-existing artifact '$finalPath'."
-    }
+if (Test-Path -LiteralPath $publishedDir) {
+    throw "Refusing to overwrite pre-existing publication directory '$publishedDir'."
 }
 
 $expectedCurrentM1Migrations = @(
@@ -204,18 +160,14 @@ $expectedCurrentM1Migrations = @(
 
 $previousPgPassword = [Environment]::GetEnvironmentVariable('PGPASSWORD', 'Process')
 $allocations = New-Object System.Collections.Generic.List[IntPtr]
-$createdStagedFiles = New-Object 'System.Collections.Generic.List[string]'
-$publishedFiles = New-Object 'System.Collections.Generic.List[string]'
-$stagingDirCreated = $false
 $snapshotProc = $null
-$snapshotStderrTask = $null
 $snapshotCommitted = $false
-$publishedAll = $false
-$overallDeadline = [DateTime]::UtcNow.AddSeconds($OverallTimeoutSeconds)
+$published = $false
+$overallSw = [System.Diagnostics.Stopwatch]::StartNew()
+$overallTimeoutMs = $OverallTimeoutSeconds * 1000
 
 try {
-    New-RestrictedStagingDirectoryLocal -Path $stagingDir
-    $stagingDirCreated = $true
+    [Finvia.BackupNative.FsGuard]::NewRestrictedDirectoryExclusive($stagingDir)
 
     $secret = if ($AdminPassword -and $AdminPassword.Length -gt 0) {
         $AdminPassword
@@ -230,21 +182,9 @@ try {
     $allocations.Add($ptr)
     $env:PGPASSWORD = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
 
-    # Start persistent psql snapshot-exporting transaction with concurrent stderr draining.
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $PsqlPath
-    $psi.Arguments = "-X -q -t -A -w -h $PgHost -p $PgPort -U $PgUser -d $Database -v ON_ERROR_STOP=1"
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-
-    $snapshotProc = [System.Diagnostics.Process]::Start($psi)
-    if (-not $snapshotProc) {
-        throw 'Failed to start PostgreSQL snapshot-exporting psql process.'
-    }
-    $snapshotStderrTask = $snapshotProc.StandardError.ReadToEndAsync()
+    # Start Job-Object-contained persistent psql snapshot-exporting transaction.
+    $psqlExporterArgs = "-X -q -t -A -w -h $PgHost -p $PgPort -U $PgUser -d $Database -v ON_ERROR_STOP=1"
+    $snapshotProc = [Finvia.BackupNative.JobContainedProcess]::Start($PsqlPath, $psqlExporterArgs)
 
     $exportCommands = @(
         "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;",
@@ -254,31 +194,31 @@ try {
         "SELECT current_database() || '|' || current_user || '|' || COALESCE(host(inet_server_addr()), '') || '|' || COALESCE(inet_server_port()::text, '') || '|' || (SELECT r.rolsuper::text FROM pg_roles r WHERE r.rolname = current_user) || '|' || (SELECT r.rolbypassrls::text FROM pg_roles r WHERE r.rolname = current_user) || '|' || pg_export_snapshot();"
     ) -join "`n"
 
-    $snapshotProc.StandardInput.WriteLine($exportCommands)
-    $snapshotProc.StandardInput.Flush()
+    $snapshotProc.WriteStdinLine($exportCommands)
 
-    $exportBudgetSec = Get-RemainingBudgetSeconds -DeadlineUtc $overallDeadline -MaxSeconds $SnapshotExportTimeoutSeconds
-    $exportDeadline = [DateTime]::UtcNow.AddSeconds($exportBudgetSec)
+    $exportBudgetMs = Get-RemainingBudgetMs -Stopwatch $overallSw -OverallTimeoutMs $overallTimeoutMs -PhaseMaxSeconds $SnapshotExportTimeoutSeconds
     $exportLine = $null
-    while ([DateTime]::UtcNow -lt $exportDeadline) {
-        $readTask = $snapshotProc.StandardOutput.ReadLineAsync()
-        $remainingMs = [int][Math]::Max(50, ($exportDeadline - [DateTime]::UtcNow).TotalMilliseconds)
-        if (-not $readTask.Wait($remainingMs)) {
-            Stop-OwnedProcessTree -Process $snapshotProc
-            throw "Timed out waiting for PostgreSQL snapshot export after ${exportBudgetSec}s."
+    try {
+        while ($true) {
+            $rem = Get-RemainingBudgetMs -Stopwatch $overallSw -OverallTimeoutMs $overallTimeoutMs -PhaseMaxSeconds $SnapshotExportTimeoutSeconds
+            $line = $snapshotProc.ReadStdoutLine([Math]::Min($exportBudgetMs, $rem))
+            if ($null -eq $line) {
+                break
+            }
+            if ($line -match '\|') {
+                $exportLine = $line.Trim()
+                break
+            }
         }
-        $line = $readTask.Result
-        if ($null -eq $line) {
-            break
-        }
-        if ($line -match '\|') {
-            $exportLine = $line.Trim()
-            break
-        }
+    }
+    catch [System.TimeoutException] {
+        $snapshotProc.TerminateAndVerify(3000)
+        throw "Timed out waiting for PostgreSQL snapshot export."
     }
 
     if ([string]::IsNullOrWhiteSpace($exportLine)) {
-        $errDetail = if ($snapshotStderrTask.Wait(2000)) { $snapshotStderrTask.Result } else { '' }
+        $errDetail = ''
+        try { $errDetail = $snapshotProc.DrainStderrText(2000) } catch {}
         throw "PostgreSQL snapshot export failed: $errDetail"
     }
 
@@ -305,45 +245,35 @@ try {
         throw "Snapshot-exporting transaction exited prematurely before dump and evidence collection."
     }
 
-    # Consumer 1: Stream binary pg_dump stdout directly into FileMode.CreateNew FileStream with concurrent stderr draining.
-    $dumpBudgetSec = Get-RemainingBudgetSeconds -DeadlineUtc $overallDeadline -MaxSeconds $PgDumpTimeoutSeconds
+    # Consumer 1: Stream binary pg_dump stdout directly into FileMode.CreateNew FileStream inside Job Object.
+    $dumpBudgetMs = Get-RemainingBudgetMs -Stopwatch $overallSw -OverallTimeoutMs $overallTimeoutMs -PhaseMaxSeconds $PgDumpTimeoutSeconds
+    $backupCreatedAtUtc = [DateTimeOffset]::UtcNow.ToString('yyyyMMdd\THHmmss.ffffff\Z')
     $backupCreatedAtUtc = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ')
 
-    $dumpPsi = New-Object System.Diagnostics.ProcessStartInfo
-    $dumpPsi.FileName = $PgDumpPath
-    $dumpPsi.Arguments = "-h $PgHost -p $PgPort -U $PgUser -d $Database -Fc --snapshot=$snapshotId"
-    $dumpPsi.UseShellExecute = $false
-    $dumpPsi.RedirectStandardOutput = $true
-    $dumpPsi.RedirectStandardError = $true
-    $dumpPsi.CreateNoWindow = $true
-
-    $dumpProc = [System.Diagnostics.Process]::Start($dumpPsi)
-    if (-not $dumpProc) {
-        throw 'Failed to start pg_dump process.'
-    }
+    $dumpProc = [Finvia.BackupNative.JobContainedProcess]::Start($PgDumpPath, "-h $PgHost -p $PgPort -U $PgUser -d $Database -Fc --snapshot=$snapshotId")
     try {
-        $dumpStderrTask = $dumpProc.StandardError.ReadToEndAsync()
         $fs = [System.IO.File]::Open($stagedBackupPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-        $createdStagedFiles.Add($stagedBackupPath)
         try {
-            $copyTask = $dumpProc.StandardOutput.BaseStream.CopyToAsync($fs)
-            if (-not $copyTask.Wait($dumpBudgetSec * 1000)) {
-                Stop-OwnedProcessTree -Process $dumpProc
-                throw "pg_dump --snapshot=$snapshotId timed out after ${dumpBudgetSec}s."
-            }
+            $dumpProc.CopyStdoutBinaryTo($fs, $dumpBudgetMs)
             $fs.Flush()
+        }
+        catch [System.TimeoutException] {
+            $dumpProc.TerminateAndVerify(3000)
+            throw "pg_dump --snapshot=$snapshotId timed out."
         }
         finally {
             $fs.Dispose()
         }
 
-        if (-not $dumpProc.WaitForExit(5000)) {
-            Stop-OwnedProcessTree -Process $dumpProc
+        $dumpStderr = ''
+        try { $dumpStderr = $dumpProc.DrainStderrText(5000) } catch {}
+        try {
+            $dumpExit = $dumpProc.WaitForExit(5000)
+        }
+        catch [System.TimeoutException] {
+            $dumpProc.TerminateAndVerify(3000)
             throw "pg_dump --snapshot=$snapshotId did not exit cleanly after stdout EOF."
         }
-        [System.Threading.Tasks.Task]::WaitAll(@($dumpStderrTask), 5000) | Out-Null
-        $dumpExit = $dumpProc.ExitCode
-        $dumpStderr = $dumpStderrTask.Result
     }
     finally {
         $dumpProc.Dispose()
@@ -358,8 +288,8 @@ try {
     }
 
     # Consumer 2: Read-only evidence collection importing the exact same snapshot.
-    $evBudgetSec = Get-RemainingBudgetSeconds -DeadlineUtc $overallDeadline -MaxSeconds $EvidenceCollectionTimeoutSeconds
-    $createdStagedFiles.Add($stagedEvidencePath)
+    $evBudgetMs = Get-RemainingBudgetMs -Stopwatch $overallSw -OverallTimeoutMs $overallTimeoutMs -PhaseMaxSeconds $EvidenceCollectionTimeoutSeconds
+    $evTimeoutSec = [Math]::Max(1, [int][Math]::Ceiling($evBudgetMs / 1000.0))
     $evidence = Invoke-FinviaPostgresEvidenceCollection `
         -Database $Database `
         -OutputPath $stagedEvidencePath `
@@ -374,139 +304,132 @@ try {
         -ExpectedUser $PgUser `
         -ExpectedMigrations $expectedCurrentM1Migrations `
         -SnapshotId $snapshotId `
-        -TimeoutSeconds $evBudgetSec
+        -TimeoutSeconds $evTimeoutSec
 
     if ($snapshotProc.HasExited) {
         throw "Snapshot-exporting transaction terminated unexpectedly while consumers were active."
     }
 
-    # Both consumers finished on the shared snapshot; close the exporting transaction cleanly.
-    $snapshotProc.StandardInput.WriteLine("COMMIT;")
-    $snapshotProc.StandardInput.WriteLine("\q")
-    $snapshotProc.StandardInput.Flush()
-    $snapshotProc.StandardInput.Close()
-    $stdoutDrainTask = $snapshotProc.StandardOutput.ReadToEndAsync()
-    if (-not $snapshotProc.WaitForExit(10000)) {
-        Stop-OwnedProcessTree -Process $snapshotProc
-        throw 'Snapshot-exporting psql process did not exit cleanly after COMMIT.'
-    }
-    [System.Threading.Tasks.Task]::WaitAll(@($stdoutDrainTask, $snapshotStderrTask), 5000) | Out-Null
-    if ($snapshotProc.ExitCode -ne 0) {
-        throw "Snapshot-exporting psql process exited with code $($snapshotProc.ExitCode): $($snapshotStderrTask.Result)"
+    # Both consumers finished on the shared snapshot; commit and drain exporter within remaining budget.
+    $commitBudgetMs = Get-RemainingBudgetMs -Stopwatch $overallSw -OverallTimeoutMs $overallTimeoutMs -PhaseMaxSeconds 10
+    $snapshotProc.WriteStdinLine("COMMIT;")
+    $snapshotProc.WriteStdinLine("\q")
+    $snapshotProc.CloseStdin()
+    $expOut = ''
+    $expErr = ''
+    $expExit = $snapshotProc.RunAndDrainText($commitBudgetMs, [ref]$expOut, [ref]$expErr)
+    if ($expExit -ne 0) {
+        throw "Snapshot-exporting psql process exited with code ${expExit}: $expErr"
     }
     $snapshotCommitted = $true
 
-    # Generate and verify v2 manifest inside staging before publishing.
-    $createdStagedFiles.Add($stagedManifestPath)
-    $newManifestArgs = @{
-        Provider            = 'PostgreSql'
-        BackupPath          = $stagedBackupPath
-        ManifestPath        = $stagedManifestPath
-        DatabaseIdentity    = $Database
-        EvidenceOrigin      = 'BackupSnapshot'
-        BackupCreatedAtUtc  = $backupCreatedAtUtc
-        LogicalDataChecksum = $evidence.aggregateSha256
-        Migrations          = @($evidence.migrations)
-        PgRestorePath       = $PgRestorePath
-    }
-    $prevErr = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        & $newManifestScriptPath @newManifestArgs | Out-Null
-        $newManExit = $LASTEXITCODE
-    }
-    finally {
-        $ErrorActionPreference = $prevErr
-    }
-    if ($newManExit -ne 0 -or -not (Test-Path -LiteralPath $stagedManifestPath -PathType Leaf)) {
-        throw "Manifest generation failed (exit $newManExit)."
-    }
+    # Manifest generation bounded by Job Object & monotonic overall deadline.
+    $manGenBudgetMs = Get-RemainingBudgetMs -Stopwatch $overallSw -OverallTimeoutMs $overallTimeoutMs -PhaseMaxSeconds $ManifestTimeoutSeconds
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $migArg = (@($evidence.migrations) -join ',')
+    $newManCmdArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$newManifestScriptPath`" " +
+        "-Provider PostgreSql " +
+        "-BackupPath `"$stagedBackupPath`" " +
+        "-ManifestPath `"$stagedManifestPath`" " +
+        "-DatabaseIdentity `"$Database`" " +
+        "-EvidenceOrigin BackupSnapshot " +
+        "-BackupCreatedAtUtc `"$backupCreatedAtUtc`" " +
+        "-LogicalDataChecksum `"$($evidence.aggregateSha256)`" " +
+        "-Migrations `"$migArg`" " +
+        "-PgRestorePath `"$PgRestorePath`""
 
-    $verifyManifestArgs = @{
-        BackupPath    = $stagedBackupPath
-        ManifestPath  = $stagedManifestPath
-        PgRestorePath = $PgRestorePath
-    }
-    $prevErr = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
+    $manGenProc = [Finvia.BackupNative.JobContainedProcess]::Start($psExe, $newManCmdArgs)
     try {
-        & $testManifestScriptPath @verifyManifestArgs | Out-Null
-        $verManExit = $LASTEXITCODE
-    }
-    finally {
-        $ErrorActionPreference = $prevErr
-    }
-    if ($verManExit -ne 0) {
-        throw "Manifest verification failed (exit $verManExit)."
-    }
-
-    # Re-check final destination non-existence, then publish atomically.
-    foreach ($finalPath in @($finalBackupPath, $finalEvidencePath, $finalManifestPath)) {
-        if (Test-Path -LiteralPath $finalPath) {
-            throw "Refusing to overwrite pre-existing artifact '$finalPath'."
+        $mgOut = ''
+        $mgErr = ''
+        try {
+            $mgExit = $manGenProc.RunAndDrainText($manGenBudgetMs, [ref]$mgOut, [ref]$mgErr)
+        }
+        catch [System.TimeoutException] {
+            throw "Manifest generation timed out."
+        }
+        if ($mgExit -ne 0 -or -not (Test-Path -LiteralPath $stagedManifestPath -PathType Leaf)) {
+            throw "Manifest generation failed (exit $mgExit): $($mgErr.Trim()) $($mgOut.Trim())"
         }
     }
+    finally {
+        $manGenProc.Dispose()
+    }
 
-    [System.IO.File]::Move($stagedBackupPath, $finalBackupPath)
-    $publishedFiles.Add($finalBackupPath)
-    [System.IO.File]::Move($stagedEvidencePath, $finalEvidencePath)
-    $publishedFiles.Add($finalEvidencePath)
-    [System.IO.File]::Move($stagedManifestPath, $finalManifestPath)
-    $publishedFiles.Add($finalManifestPath)
-    $publishedAll = $true
+    # Manifest verification bounded by Job Object & monotonic overall deadline.
+    $manVerBudgetMs = Get-RemainingBudgetMs -Stopwatch $overallSw -OverallTimeoutMs $overallTimeoutMs -PhaseMaxSeconds $ManifestTimeoutSeconds
+    $verManCmdArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$testManifestScriptPath`" " +
+        "-BackupPath `"$stagedBackupPath`" " +
+        "-ManifestPath `"$stagedManifestPath`" " +
+        "-PgRestorePath `"$PgRestorePath`""
 
-    $backupSha256 = Get-FileSha256HexLocal -Path $finalBackupPath
-    $evidenceSha256 = Get-FileSha256HexLocal -Path $finalEvidencePath
+    $manVerProc = [Finvia.BackupNative.JobContainedProcess]::Start($psExe, $verManCmdArgs)
+    try {
+        $mvOut = ''
+        $mvErr = ''
+        try {
+            $mvExit = $manVerProc.RunAndDrainText($manVerBudgetMs, [ref]$mvOut, [ref]$mvErr)
+        }
+        catch [System.TimeoutException] {
+            throw "Manifest verification timed out."
+        }
+        if ($mvExit -ne 0) {
+            throw "Manifest verification failed (exit $mvExit): $($mvErr.Trim()) $($mvOut.Trim())"
+        }
+    }
+    finally {
+        $manVerProc.Dispose()
+    }
 
-    Write-Output ("POSTGRES_CONSISTENT_BACKUP_CREATED: db={0} snapshotId={1} backupPath={2} backupSha256={3} evidencePath={4} evidenceSha256={5} manifestPath={6} aggregateSha256={7}" -f `
-            $Database, $snapshotId, $finalBackupPath, $backupSha256, $finalEvidencePath, $evidenceSha256, $finalManifestPath, $evidence.aggregateSha256)
+    # Check overall deadline before publication; verify destination does not exist, then rename staging directory atomically.
+    $null = Get-RemainingBudgetMs -Stopwatch $overallSw -OverallTimeoutMs $overallTimeoutMs -PhaseMaxSeconds 10
+    if (Test-Path -LiteralPath $publishedDir) {
+        throw "Refusing to overwrite pre-existing publication directory '$publishedDir'."
+    }
+
+    [System.IO.Directory]::Move($stagingDir, $publishedDir)
+    $published = $true
+
+    $publishedBackupPath = Join-Path $publishedDir "$baseName.dump"
+    $publishedEvidencePath = Join-Path $publishedDir "$baseName.evidence.json"
+    $publishedManifestPath = Join-Path $publishedDir "$baseName.manifest.json"
+
+    $backupSha256 = Get-FileSha256HexLocal -Path $publishedBackupPath
+    $evidenceSha256 = Get-FileSha256HexLocal -Path $publishedEvidencePath
+
+    Write-Output ("POSTGRES_CONSISTENT_BACKUP_CREATED: db={0} snapshotId={1} publishedDir={2} backupPath={3} backupSha256={4} evidencePath={5} evidenceSha256={6} manifestPath={7} aggregateSha256={8}" -f `
+            $Database, $snapshotId, $publishedDir, $publishedBackupPath, $backupSha256, $publishedEvidencePath, $evidenceSha256, $publishedManifestPath, $evidence.aggregateSha256)
 }
 catch {
     if ($snapshotProc -and -not $snapshotProc.HasExited) {
         try {
             if (-not $snapshotCommitted) {
-                $snapshotProc.StandardInput.WriteLine("ROLLBACK;")
-                $snapshotProc.StandardInput.WriteLine("\q")
-                $snapshotProc.StandardInput.Flush()
-                $snapshotProc.StandardInput.Close()
-                if (-not $snapshotProc.WaitForExit(2000)) {
-                    Stop-OwnedProcessTree -Process $snapshotProc
+                $snapshotProc.WriteStdinLine("ROLLBACK;")
+                $snapshotProc.WriteStdinLine("\q")
+                $snapshotProc.CloseStdin()
+                try {
+                    $null = $snapshotProc.WaitForExit(2000)
+                }
+                catch {
+                    $snapshotProc.TerminateAndVerify(3000)
                 }
             }
             else {
-                Stop-OwnedProcessTree -Process $snapshotProc
+                $snapshotProc.TerminateAndVerify(3000)
             }
         }
         catch {
-            Stop-OwnedProcessTree -Process $snapshotProc
+            try { $snapshotProc.TerminateAndVerify(3000) } catch {}
         }
+    }
+    if (-not $published -and (Test-Path -LiteralPath $stagingDir)) {
+        Write-Warning "INCOMPLETE_BACKUP_STAGING_PRESERVED: '$stagingDir' was preserved for owner inspection and NOT published."
     }
     throw
 }
 finally {
     if ($snapshotProc) {
         $snapshotProc.Dispose()
-    }
-    if (-not $publishedAll) {
-        foreach ($pub in $publishedFiles) {
-            if (Test-Path -LiteralPath $pub) {
-                Remove-Item -LiteralPath $pub -Force -ErrorAction SilentlyContinue
-            }
-        }
-        foreach ($staged in $createdStagedFiles) {
-            if (Test-Path -LiteralPath $staged) {
-                Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
-            }
-        }
-    }
-    if ($stagingDirCreated -and (Test-Path -LiteralPath $stagingDir)) {
-        try {
-            # Non-recursive delete preserves any foreign files that might exist.
-            [System.IO.Directory]::Delete($stagingDir, $false)
-        }
-        catch {
-            # Leave directory intact if non-empty due to foreign files.
-        }
     }
     foreach ($p in $allocations) {
         if ($p -ne [IntPtr]::Zero) {

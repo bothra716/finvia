@@ -126,29 +126,7 @@ function Assert-RestrictedStagingDirectoryAcl {
 function New-RestrictedStagingDirectory {
     param([Parameter(Mandatory)][string]$Path)
 
-    if (Test-Path -LiteralPath $Path) {
-        throw "Staging directory '$Path' already exists."
-    }
-    [System.IO.Directory]::CreateDirectory($Path) | Out-Null
-    Assert-NoReparsePoint -PathToCheck $Path
-
-    $currentUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-    $acl = [System.IO.Directory]::GetAccessControl($Path)
-    $acl.SetAccessRuleProtection($true, $false)
-    foreach ($existingRule in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
-        $acl.RemoveAccessRule($existingRule) | Out-Null
-    }
-    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-        $currentUserSid,
-        [System.Security.AccessControl.FileSystemRights]::FullControl,
-        ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
-        [System.Security.AccessControl.PropagationFlags]::None,
-        [System.Security.AccessControl.AccessControlType]::Allow
-    )
-    $acl.SetAccessRule($rule)
-    [System.IO.Directory]::SetAccessControl($Path, $acl)
-
-    Assert-RestrictedStagingDirectoryAcl -Path $Path
+    [Finvia.BackupNative.FsGuard]::NewRestrictedDirectoryExclusive($Path)
 }
 
 function Get-FileSha256Hex {
@@ -399,6 +377,16 @@ function Test-PostRestoreVerification {
         throw "Post-restore database identity mismatch: expected '$ExpectedDatabase', actual '$($RestoredEvidence.connection.currentDatabase)'."
     }
 
+    if ([string]$SourceEvidence.evidenceOrigin -notin @('BackupSnapshot', 'PreservedSourcePostHoc')) {
+        throw "Source evidence origin '$($SourceEvidence.evidenceOrigin)' is not an accepted source provenance (expected BackupSnapshot or PreservedSourcePostHoc)."
+    }
+    if ([string]$RestoredEvidence.evidenceOrigin -cne 'PostRestoreVerification') {
+        throw "Restored evidence origin must be 'PostRestoreVerification', got '$($RestoredEvidence.evidenceOrigin)'."
+    }
+    if (-not [string]::IsNullOrWhiteSpace($RestoredEvidence.connection.importedSnapshotId)) {
+        throw "PostRestoreVerification evidence must not claim an importedSnapshotId."
+    }
+
     if (-not $IsRemappedMode) {
         $expectedDbOwner = [string]$SourceEvidence.connection.databaseOwner
         $actualDbOwner = [string]$RestoredEvidence.connection.databaseOwner
@@ -587,9 +575,9 @@ try {
     $allocations.Add($ptr)
     $env:PGPASSWORD = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
 
-    # Parameterized read-only identity, target, and expected-owner role check via -f SQL file (psql -c does not expand :'var').
+    # Parameterized read-only identity, target, and expected-owner role check via create-only -f SQL file.
     $preflightSql = "SELECT current_database() || '|' || current_user || '|' || COALESCE(host(inet_server_addr()), '') || '|' || COALESCE(inet_server_port()::text, '') || '|' || (SELECT count(*) FROM pg_database WHERE datname = :'target_db') || '|' || (SELECT count(*) FROM pg_roles WHERE rolname = :'expected_owner');"
-    [System.IO.File]::WriteAllText($preflightSqlPath, $preflightSql, [System.Text.UTF8Encoding]::new($false))
+    [Finvia.BackupNative.FsGuard]::WriteCreateOnlyUtf8File($preflightSqlPath, $preflightSql)
 
     $prevErr = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
@@ -686,12 +674,11 @@ try {
         -PgPort $PostgresPort `
         -PgUser $AdminUser `
         -PsqlPath $PsqlPath `
-        -EvidenceOrigin 'BackupSnapshot' `
+        -EvidenceOrigin 'PostRestoreVerification' `
         -ExpectedDatabase $TargetDatabase `
         -ExpectedServerAddr $ExpectedServerAddr `
         -ExpectedServerPort $PostgresPort `
-        -ExpectedUser $AdminUser `
-        -AllowPostRestoreWithoutSnapshot
+        -ExpectedUser $AdminUser
 
     Test-PostRestoreVerification `
         -RestoredEvidence $restoredEvidence `
@@ -702,10 +689,10 @@ try {
         -IsRemappedMode ([bool]$RemappedOwner)
 
     if ($RemappedOwner) {
-        Write-Output ("POSTGRES_REMAPPED_RESTORE_VERIFIED: db={0} artifactSha256={1} aggregateSha256={2}" -f $TargetDatabase, $expectedShaNormalized, $restoredEvidence.aggregateSha256)
+        Write-Output ("POSTGRES_REMAPPED_RESTORE_VERIFIED: db={0} sourceOrigin={1} restoredOrigin={2} artifactSha256={3} aggregateSha256={4}" -f $TargetDatabase, $sourceEvidence.evidenceOrigin, $restoredEvidence.evidenceOrigin, $expectedShaNormalized, $restoredEvidence.aggregateSha256)
     }
     else {
-        Write-Output ("POSTGRES_RESTORE_VERIFIED: db={0} artifactSha256={1} aggregateSha256={2}" -f $TargetDatabase, $expectedShaNormalized, $restoredEvidence.aggregateSha256)
+        Write-Output ("POSTGRES_RESTORE_VERIFIED: db={0} sourceOrigin={1} restoredOrigin={2} artifactSha256={3} aggregateSha256={4}" -f $TargetDatabase, $sourceEvidence.evidenceOrigin, $restoredEvidence.evidenceOrigin, $expectedShaNormalized, $restoredEvidence.aggregateSha256)
     }
 }
 catch {
@@ -715,8 +702,13 @@ catch {
     throw
 }
 finally {
+    foreach ($ownedFile in @($stagingBackupPath, $preflightSqlPath)) {
+        if (Test-Path -LiteralPath $ownedFile) {
+            Remove-Item -LiteralPath $ownedFile -Force -ErrorAction SilentlyContinue
+        }
+    }
     if (Test-Path -LiteralPath $stagingDir) {
-        Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+        try { [System.IO.Directory]::Delete($stagingDir, $false) } catch {}
     }
     if ([string]::IsNullOrWhiteSpace($PostRestoreEvidenceOutputPath) -and (Test-Path -LiteralPath $restoredEvidencePath)) {
         Remove-Item -LiteralPath $restoredEvidencePath -Force -ErrorAction SilentlyContinue

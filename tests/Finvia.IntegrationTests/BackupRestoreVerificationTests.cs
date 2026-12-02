@@ -460,79 +460,85 @@ public sealed class BackupRestoreVerificationTests
                 return RunEncodedPowerShell(cmd);
             }
 
-            // 1. Valid 16-table baseline passes (including historical finvia_test owner).
-            var (validJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations);
+            // 1. Valid 16-table baseline passes (including historical finvia_test owner & PostRestoreVerification origin).
+            var (validJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, evidenceOrigin: "PostRestoreVerification");
             var (okExit, okOut) = RunVerify(validJson);
             Assert.True(okExit == 0, $"Expected valid verification to pass: {okOut}");
 
+            // 1a. Restored evidence claiming BackupSnapshot provenance is rejected.
+            var (badRestOriginJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, evidenceOrigin: "BackupSnapshot");
+            var (broExit, broOut) = RunVerify(badRestOriginJson);
+            Assert.NotEqual(0, broExit);
+            Assert.Contains("Restored evidence origin must be 'PostRestoreVerification'", broOut, StringComparison.Ordinal);
+
             // 1b. Database owner mismatch fails.
-            var (dbOwnJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, databaseOwnerOverride: "postgres");
+            var (dbOwnJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, evidenceOrigin: "PostRestoreVerification", databaseOwnerOverride: "postgres");
             var (dbOwnExit, dbOwnOut) = RunVerify(dbOwnJson);
             Assert.NotEqual(0, dbOwnExit);
             Assert.Contains("Database owner mismatch", dbOwnOut, StringComparison.Ordinal);
 
             // 2. Unsupported migration profile fails.
-            var (wrongMigJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: WrongMigrationIds);
+            var (wrongMigJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: WrongMigrationIds, evidenceOrigin: "PostRestoreVerification");
             var (migExit, migOut) = RunVerify(wrongMigJson);
             Assert.NotEqual(0, migExit);
             Assert.Contains("unsupported migration profile", migOut, StringComparison.Ordinal);
 
             // 3. Missing table digest (15 instead of 16) fails.
-            var (missingDigestJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, dropTableDigest: "plt_company");
+            var (missingDigestJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, evidenceOrigin: "PostRestoreVerification", dropTableDigest: "plt_company");
             var (missExit, missOut) = RunVerify(missingDigestJson);
             Assert.NotEqual(0, missExit);
             Assert.Contains("table digest count mismatch", missOut, StringComparison.Ordinal);
 
             // 4. Duplicate table digest fails.
-            var (dupDigestJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, duplicateTableDigest: "plt_company");
+            var (dupDigestJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, evidenceOrigin: "PostRestoreVerification", duplicateTableDigest: "plt_company");
             var (dupExit, dupOut) = RunVerify(dupDigestJson);
             Assert.NotEqual(0, dupExit);
             Assert.Contains("duplicate digest record", dupOut, StringComparison.Ordinal);
 
             // 5. Extra/unknown table digest fails.
-            var (extraDigestJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, replaceTableName: ("plt_company", "unexpected_table"));
+            var (extraDigestJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, evidenceOrigin: "PostRestoreVerification", replaceTableName: ("plt_company", "unexpected_table"));
             var (extExit, extOut) = RunVerify(extraDigestJson);
             Assert.NotEqual(0, extExit);
             Assert.Contains("table digest inventory mismatch", extOut, StringComparison.Ordinal);
 
             // 6. Malformed SHA-256 digest fails.
-            var (badShaJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, overrideTableSha: ("plt_company", "not-a-hex-sha"));
+            var (badShaJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, evidenceOrigin: "PostRestoreVerification", overrideTableSha: ("plt_company", "not-a-hex-sha"));
             var (shaExit, shaOut) = RunVerify(badShaJson);
             Assert.NotEqual(0, shaExit);
             Assert.Contains("malformed SHA-256", shaOut, StringComparison.Ordinal);
 
             // 7. Wrong table owner fails.
-            var (ownJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, companyOwnerOverride: "finvia_app");
+            var (ownJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, evidenceOrigin: "PostRestoreVerification", companyOwnerOverride: "finvia_app");
             var (ownExit, ownOut) = RunVerify(ownJson);
             Assert.NotEqual(0, ownExit);
             Assert.Contains("Table owner mismatch", ownOut, StringComparison.Ordinal);
 
             // 8. Unexpected DELETE privilege on runtime role fails.
-            var (delJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, companyAclOverride: "finvia_test=arwdDxtm/finvia_test,finvia_app=arwd/finvia_test");
+            var (delJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, evidenceOrigin: "PostRestoreVerification", companyAclOverride: "finvia_test=arwdDxtm/finvia_test,finvia_app=arwd/finvia_test");
             var (delExit, delOut) = RunVerify(delJson);
             Assert.NotEqual(0, delExit);
             Assert.Contains("unexpected DELETE privilege", delOut, StringComparison.Ordinal);
 
             // 9. Column ACL mismatch fails.
-            var (colAclJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, extraColumnAcl: true);
+            var (colAclJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, evidenceOrigin: "PostRestoreVerification", extraColumnAcl: true);
             var (colExit, colOut) = RunVerify(colAclJson);
             Assert.NotEqual(0, colExit);
             Assert.Contains("Column ACL mismatch", colOut, StringComparison.Ordinal);
 
             // 10. RLS policy definition mismatch fails.
-            var (polJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, policyQualOverride: "(company_id = 'tampered'::text)");
+            var (polJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, evidenceOrigin: "PostRestoreVerification", policyQualOverride: "(company_id = 'tampered'::text)");
             var (polExit, polOut) = RunVerify(polJson);
             Assert.NotEqual(0, polExit);
             Assert.Contains("RLS policy definitions mismatch", polOut, StringComparison.Ordinal);
 
             // 11. Trigger definition mismatch fails.
-            var (trgJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, triggerDefOverride: "TAMPERED TRIGGER");
+            var (trgJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, evidenceOrigin: "PostRestoreVerification", triggerDefOverride: "TAMPERED TRIGGER");
             var (trgExit, trgOut) = RunVerify(trgJson);
             Assert.NotEqual(0, trgExit);
             Assert.Contains("Trigger definitions or enabled states mismatch", trgOut, StringComparison.Ordinal);
 
             // 12. Mismatched per-table logical checksum fails.
-            var (chkJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, overrideTableSha: ("plt_company", new string('f', 64)));
+            var (chkJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, evidenceOrigin: "PostRestoreVerification", overrideTableSha: ("plt_company", new string('f', 64)));
             var (chkExit, chkOut) = RunVerify(chkJson);
             Assert.NotEqual(0, chkExit);
             Assert.Contains("Per-table logical digest mismatch", chkOut, StringComparison.Ordinal);
@@ -563,13 +569,19 @@ public sealed class BackupRestoreVerificationTests
 
             var migrations = HistoricalThreeMigrations;
             var (sourceJson, aggregateSha) = BuildValidPostgresEvidenceJson("finvia_restore_check", "finvia_test", migrations, evidenceOrigin: "PreservedSourcePostHoc");
-            var (restoredValidJson, _) = BuildValidPostgresEvidenceJson("finvia_ag01_verify_e2e", "finvia_test", migrations, evidenceOrigin: "BackupSnapshot");
-            var (restoredBadJson, _) = BuildValidPostgresEvidenceJson("finvia_ag01_verify_e2e", "finvia_test", migrations, evidenceOrigin: "BackupSnapshot", overrideTableSha: ("plt_company", new string('e', 64)));
+            var (restoredValidJson, _) = BuildValidPostgresEvidenceJson("finvia_ag01_verify_e2e", "finvia_test", migrations, evidenceOrigin: "PostRestoreVerification");
+            var (restoredBadJson, _) = BuildValidPostgresEvidenceJson("finvia_ag01_verify_e2e", "finvia_test", migrations, evidenceOrigin: "PostRestoreVerification", overrideTableSha: ("plt_company", new string('e', 64)));
 
             var sourceEvidencePath = Path.Combine(tempDir, "source-evidence.json");
             var sourceEvidenceBytes = Encoding.UTF8.GetBytes(sourceJson);
             File.WriteAllBytes(sourceEvidencePath, sourceEvidenceBytes);
             var trustedSourceEvidenceSha = Convert.ToHexString(SHA256.HashData(sourceEvidenceBytes)).ToLowerInvariant();
+
+            var (postRestoreAsSourceJson, _) = BuildValidPostgresEvidenceJson("finvia_restore_check", "finvia_test", migrations, evidenceOrigin: "PostRestoreVerification");
+            var postRestoreAsSourcePath = Path.Combine(tempDir, "postrestore-as-source.json");
+            var postRestoreAsSourceBytes = Encoding.UTF8.GetBytes(postRestoreAsSourceJson);
+            File.WriteAllBytes(postRestoreAsSourcePath, postRestoreAsSourceBytes);
+            var postRestoreAsSourceSha = Convert.ToHexString(SHA256.HashData(postRestoreAsSourceBytes)).ToLowerInvariant();
 
             var manifestPath = Path.Combine(tempDir, "source.manifest.json");
             WriteForgedV2Manifest(manifestPath, "PostgreSql", "finvia_restore_check", "source.dump", backupBytes.Length, trustedSha, 10, migrations, aggregateSha, "2026-12-01T00:00:00.000000Z", "PreservedSourcePostHoc");
@@ -756,10 +768,20 @@ public sealed class BackupRestoreVerificationTests
             // 6. Full valid end-to-end mocked orchestration succeeds cleanly and passes -O finvia_test.
             var (okExit, okOut, okCalls) = RunEndToEnd();
             Assert.True(okExit == 0, $"Expected mocked end-to-end orchestration to succeed: {okOut}");
-            Assert.Contains($"POSTGRES_RESTORE_VERIFIED: db=finvia_ag01_verify_e2e artifactSha256={trustedSha} aggregateSha256={aggregateSha}", okOut, StringComparison.Ordinal);
+            Assert.Contains($"POSTGRES_RESTORE_VERIFIED: db=finvia_ag01_verify_e2e sourceOrigin=PreservedSourcePostHoc restoredOrigin=PostRestoreVerification artifactSha256={trustedSha} aggregateSha256={aggregateSha}", okOut, StringComparison.Ordinal);
             Assert.Contains("CREATEDB", okCalls, StringComparison.Ordinal);
             Assert.Contains("-O finvia_test finvia_ag01_verify_e2e", okCalls, StringComparison.Ordinal);
             Assert.Contains("PGRESTORE", okCalls, StringComparison.Ordinal);
+
+            // 7. PostRestoreVerification evidence is rejected as source evidence.
+            var badSrcPs1 = Path.Combine(tempDir, "run-badsrc.ps1");
+            File.WriteAllText(badSrcPs1, string.Join(Environment.NewLine,
+                "$ErrorActionPreference = 'Stop'",
+                "$pw = ConvertTo-SecureString 'mock-admin-secret' -AsPlainText -Force",
+                $"& '{restoreScript}' -BackupPath '{backupPath.Replace("'", "''", StringComparison.Ordinal)}' -ManifestPath '{manifestPath.Replace("'", "''", StringComparison.Ordinal)}' -SourceEvidencePath '{postRestoreAsSourcePath.Replace("'", "''", StringComparison.Ordinal)}' -ExpectedSourceDatabase 'finvia_restore_check' -ExpectedSourceEvidenceSha256 '{postRestoreAsSourceSha}' -ExpectedArtifactSha256 '{trustedSha}' -TargetDatabase 'finvia_ag01_verify_e2e' -ConfirmDisposableRestore 'I_APPROVE_DISPOSABLE_RESTORE_ON_finvia_ag01_verify_e2e' -AdminPassword $pw -PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}' -PgRestorePath '{mockPgRestore.Replace("'", "''", StringComparison.Ordinal)}' -CreateDbPath '{mockCreateDb.Replace("'", "''", StringComparison.Ordinal)}'"), Encoding.UTF8);
+            var (bsExit, bsOut) = RunScript(badSrcPs1, Array.Empty<string>());
+            Assert.NotEqual(0, bsExit);
+            Assert.Contains("Evidence origin mismatch", bsOut, StringComparison.Ordinal);
         }
         finally
         {
@@ -848,6 +870,7 @@ public sealed class BackupRestoreVerificationTests
 
         try
         {
+            var nativeCsPath = FindScriptPath("FinviaBackupNative.cs").Replace("'", "''", StringComparison.Ordinal);
             var evidenceScriptPath = FindScriptPath("Get-FinviaPostgresBackupEvidence.ps1").Replace("'", "''", StringComparison.Ordinal);
             var restoreScriptPath = FindScriptPath("Test-FinviaPostgresRestore.ps1").Replace("'", "''", StringComparison.Ordinal);
             var restrictedDir = Path.Combine(tempDir, "restricted-stage");
@@ -857,6 +880,7 @@ public sealed class BackupRestoreVerificationTests
             var runPs1 = Path.Combine(tempDir, "test-acl.ps1");
             File.WriteAllText(runPs1, string.Join(Environment.NewLine,
                 "$ErrorActionPreference = 'Stop'",
+                $"if (-not ('Finvia.BackupNative.FsGuard' -as [type])) {{ Add-Type -Path '{nativeCsPath}' }}",
                 $"$evAst = [System.Management.Automation.Language.Parser]::ParseFile('{evidenceScriptPath}', [ref]$null, [ref]$null)",
                 "$reparseFn = $evAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-NoReparsePoint' }, $true)",
                 ". ([scriptblock]::Create($reparseFn.Extent.Text))",
@@ -864,6 +888,9 @@ public sealed class BackupRestoreVerificationTests
                 "foreach ($fnName in @('Assert-RestrictedStagingDirectoryAcl', 'New-RestrictedStagingDirectory')) { $fn = $rsAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
                 $"$stagePath = '{restrictedDir.Replace("'", "''", StringComparison.Ordinal)}'",
                 "New-RestrictedStagingDirectory -Path $stagePath",
+                "$collisionFailed = $false",
+                "try { New-RestrictedStagingDirectory -Path $stagePath } catch { if ($_.Exception.Message -match 'ERROR_ALREADY_EXISTS') { $collisionFailed = $true } }",
+                "if (-not $collisionFailed) { throw 'Expected ERROR_ALREADY_EXISTS on staging directory collision' }",
                 "$acl = [System.IO.Directory]::GetAccessControl($stagePath)",
                 "if (-not $acl.AreAccessRulesProtected) { throw 'Expected AreAccessRulesProtected=true' }",
                 "$rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))",
@@ -987,12 +1014,12 @@ public sealed class BackupRestoreVerificationTests
                 $"if (-not (Test-Path -LiteralPath '{snapActiveFlag.Replace("'", "''", StringComparison.Ordinal)}')) {{ [Console]::Error.WriteLine('Snapshot expired before pg_dump'); exit 1 }}\r\n" +
                 $"if ($joined -notmatch '--snapshot={snapshotId}') {{ [Console]::Error.WriteLine('Missing --snapshot'); exit 1 }}\r\n" +
                 "if ($env:FINVIA_MOCK_DROP_FOREIGN -eq '1') {\r\n" +
-                $"  $stageDirs = Get-ChildItem -LiteralPath '{outDir.Replace("'", "''", StringComparison.Ordinal)}' -Directory -Filter '.finvia-stage-*' -Force\r\n" +
-                "  foreach ($sd in $stageDirs) { [System.IO.File]::WriteAllText((Join-Path $sd.FullName 'foreign.txt'), 'KEEP_ME') }\r\n" +
+                $"  $sd = Get-ChildItem -LiteralPath '{outDir.Replace("'", "''", StringComparison.Ordinal)}' -Directory -Filter '.finvia-stage-*' -Force | Sort-Object CreationTimeUtc | Select-Object -Last 1\r\n" +
+                "  if ($sd) { [System.IO.File]::WriteAllText((Join-Path $sd.FullName 'foreign.txt'), 'KEEP_ME') }\r\n" +
                 "}\r\n" +
                 "if ($env:FINVIA_MOCK_BIG_STDERR -eq '1') { [Console]::Error.WriteLine(('D' * 262144)) }\r\n" +
                 "if ($env:FINVIA_MOCK_PGDUMP_FAIL -eq '1') { [Console]::Error.WriteLine('pg_dump failed'); exit 1 }\r\n" +
-                "$bytes = [System.Text.Encoding]::ASCII.GetBytes('PGDMP-CONSISTENT-SNAPSHOT-PAYLOAD')\r\n" +
+                "$bytes = [byte[]](0x50,0x47,0x44,0x4D,0x50,0x00,0x0A,0x0D,0xFF,0x80,0x7F,0x4F,0x4B)\r\n" +
                 "$stdout = [Console]::OpenStandardOutput()\r\n" +
                 "$stdout.Write($bytes, 0, $bytes.Length)\r\n" +
                 "$stdout.Flush()\r\n" +
@@ -1005,20 +1032,31 @@ public sealed class BackupRestoreVerificationTests
                 "exit /b %ERRORLEVEL%\r\n",
                 Encoding.ASCII);
 
+            var pgRestoreCountFile = Path.Combine(tempDir, "pgrestore-count.txt");
+            var mockPgRestorePs1 = Path.Combine(tempDir, "pgrestore-mock.ps1");
+            File.WriteAllText(mockPgRestorePs1,
+                $"$cntFile = '{pgRestoreCountFile.Replace("'", "''", StringComparison.Ordinal)}'\r\n" +
+                "$cnt = 0\r\n" +
+                "if (Test-Path -LiteralPath $cntFile) { $cnt = [int](Get-Content -LiteralPath $cntFile -Raw) }\r\n" +
+                "$cnt++\r\n" +
+                "[System.IO.File]::WriteAllText($cntFile, [string]$cnt)\r\n" +
+                "if ($env:FINVIA_MOCK_PGRESTORE_SLEEP_CALL -and ([int]$env:FINVIA_MOCK_PGRESTORE_SLEEP_CALL -eq $cnt)) { Start-Sleep -Seconds 3 }\r\n" +
+                "if ($env:FINVIA_MOCK_PGRESTORE_FAIL_LIST -eq '1') { [Console]::Error.WriteLine('list failed'); exit 1 }\r\n" +
+                "Write-Output '; Archive created'\r\n" +
+                "if ($env:FINVIA_MOCK_PGRESTORE_EMPTY_LIST -eq '1') { exit 0 }\r\n" +
+                "for ($i = 1; $i -le 10; $i++) { Write-Output (\"$i; 100$i 200$i TABLE public tbl_$i finvia_owner\") }\r\n" +
+                "exit 0\r\n",
+                Encoding.UTF8);
+
             File.WriteAllText(mockPgRestore,
                 "@echo off\r\n" +
-                "if \"%1\"==\"--list\" (\r\n" +
-                "  if \"%FINVIA_MOCK_PGRESTORE_FAIL_LIST%\"==\"1\" ( echo list failed 1>&2 & exit /b 1 )\r\n" +
-                "  echo ; Archive created\r\n" +
-                "  if \"%FINVIA_MOCK_PGRESTORE_EMPTY_LIST%\"==\"1\" exit /b 0\r\n" +
-                "  for /L %%i in (1,1,10) do echo %%i; 100%%i 200%%i TABLE public tbl_%%i finvia_owner\r\n" +
-                "  exit /b 0\r\n" +
-                ")\r\n" +
-                "exit /b 0\r\n",
+                "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0pgrestore-mock.ps1\" %*\r\n" +
+                "exit /b %ERRORLEVEL%\r\n",
                 Encoding.ASCII);
 
             var backupScript = FindScriptPath("New-FinviaPostgresConsistentBackup.ps1").Replace("'", "''", StringComparison.Ordinal);
             var evidenceScript = FindScriptPath("Get-FinviaPostgresBackupEvidence.ps1").Replace("'", "''", StringComparison.Ordinal);
+            var nativeCsPath = FindScriptPath("FinviaBackupNative.cs").Replace("'", "''", StringComparison.Ordinal);
 
             (int Exit, string Out, string Calls) RunBackup(
                 bool snapFail = false,
@@ -1031,15 +1069,19 @@ public sealed class BackupRestoreVerificationTests
                 bool dropForeign = false,
                 bool pgRestoreFailList = false,
                 bool pgRestoreEmptyList = false,
+                int pgRestoreSleepCall = 0,
                 int snapSleep = 0,
                 int dumpSleep = 0,
                 int evSleep = 0,
                 int snapTimeout = 30,
                 int dumpTimeout = 120,
-                int evTimeout = 120)
+                int evTimeout = 120,
+                int manTimeout = 60,
+                int overallTimeout = 300)
             {
                 if (File.Exists(callLogPath)) { File.Delete(callLogPath); }
                 if (File.Exists(snapActiveFlag)) { File.Delete(snapActiveFlag); }
+                if (File.Exists(pgRestoreCountFile)) { File.Delete(pgRestoreCountFile); }
 
                 var runPs1 = Path.Combine(tempDir, $"run-snap-{Guid.NewGuid():N}.ps1");
                 File.WriteAllText(runPs1, string.Join(Environment.NewLine,
@@ -1055,12 +1097,13 @@ public sealed class BackupRestoreVerificationTests
                     $"$env:FINVIA_MOCK_DROP_FOREIGN = '{(dropForeign ? "1" : "0")}'",
                     $"$env:FINVIA_MOCK_PGRESTORE_FAIL_LIST = '{(pgRestoreFailList ? "1" : "0")}'",
                     $"$env:FINVIA_MOCK_PGRESTORE_EMPTY_LIST = '{(pgRestoreEmptyList ? "1" : "0")}'",
+                    $"$env:FINVIA_MOCK_PGRESTORE_SLEEP_CALL = '{pgRestoreSleepCall}'",
                     $"$env:FINVIA_MOCK_SNAP_SLEEP = '{snapSleep}'",
                     $"$env:FINVIA_MOCK_PGDUMP_SLEEP = '{dumpSleep}'",
                     $"$env:FINVIA_MOCK_EV_SLEEP = '{evSleep}'",
                     "$pw = ConvertTo-SecureString 'mock-admin-secret' -AsPlainText -Force",
                     "$exitErr = $null",
-                    $"try {{ & '{backupScript}' -Database 'finvia_test' -OutputDirectory '{outDir.Replace("'", "''", StringComparison.Ordinal)}' -PgUser 'postgres' -AdminPassword $pw -PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}' -PgDumpPath '{mockPgDump.Replace("'", "''", StringComparison.Ordinal)}' -PgRestorePath '{mockPgRestore.Replace("'", "''", StringComparison.Ordinal)}' -SnapshotExportTimeoutSeconds {snapTimeout} -PgDumpTimeoutSeconds {dumpTimeout} -EvidenceCollectionTimeoutSeconds {evTimeout} }} catch {{ $exitErr = $_ }}",
+                    $"try {{ & '{backupScript}' -Database 'finvia_test' -OutputDirectory '{outDir.Replace("'", "''", StringComparison.Ordinal)}' -PgUser 'postgres' -AdminPassword $pw -PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}' -PgDumpPath '{mockPgDump.Replace("'", "''", StringComparison.Ordinal)}' -PgRestorePath '{mockPgRestore.Replace("'", "''", StringComparison.Ordinal)}' -SnapshotExportTimeoutSeconds {snapTimeout} -PgDumpTimeoutSeconds {dumpTimeout} -EvidenceCollectionTimeoutSeconds {evTimeout} -ManifestTimeoutSeconds {manTimeout} -OverallTimeoutSeconds {overallTimeout} }} catch {{ $exitErr = $_ }}",
                     "$restoredEnv = [Environment]::GetEnvironmentVariable('PGPASSWORD', 'Process')",
                     "if ($restoredEnv -cne 'prior-sentinel-value') { throw ('PGPASSWORD was not restored: ' + $restoredEnv) }",
                     "Write-Output 'ENV_RESTORED_OK'",
@@ -1096,6 +1139,24 @@ public sealed class BackupRestoreVerificationTests
             Assert.Contains("ENV_RESTORED_OK", etOut, StringComparison.Ordinal);
             Assert.DoesNotContain("POSTGRES_CONSISTENT_BACKUP_CREATED", etOut, StringComparison.Ordinal);
 
+            // 3b. Overall deadline exhaustion.
+            var (ovExit, ovOut, _) = RunBackup(dumpSleep: 3, overallTimeout: 2);
+            Assert.NotEqual(0, ovExit);
+            Assert.Contains("timed out", ovOut, StringComparison.Ordinal);
+            Assert.DoesNotContain("POSTGRES_CONSISTENT_BACKUP_CREATED", ovOut, StringComparison.Ordinal);
+
+            // 3c. Manifest generation timeout (1st pg_restore --list call).
+            var (mgtExit, mgtOut, _) = RunBackup(pgRestoreSleepCall: 1, manTimeout: 1);
+            Assert.NotEqual(0, mgtExit);
+            Assert.Contains("Manifest generation timed out", mgtOut, StringComparison.Ordinal);
+            Assert.DoesNotContain("POSTGRES_CONSISTENT_BACKUP_CREATED", mgtOut, StringComparison.Ordinal);
+
+            // 3d. Manifest verification timeout (2nd pg_restore --list call).
+            var (mvtExit, mvtOut, _) = RunBackup(pgRestoreSleepCall: 2, manTimeout: 1);
+            Assert.NotEqual(0, mvtExit);
+            Assert.Contains("Manifest verification timed out", mvtOut, StringComparison.Ordinal);
+            Assert.DoesNotContain("POSTGRES_CONSISTENT_BACKUP_CREATED", mvtOut, StringComparison.Ordinal);
+
             // 4. Exporter termination during consumer execution.
             var (drpExit, drpOut, _) = RunBackup(snapDropAfterExport: true);
             Assert.NotEqual(0, drpExit);
@@ -1118,26 +1179,26 @@ public sealed class BackupRestoreVerificationTests
             Assert.NotEqual(0, nsExit);
             Assert.Contains("requires a valid exported -SnapshotId", nsOut, StringComparison.Ordinal);
 
-            // 7. Foreign file appearing in staging dir during failure cleanup is preserved (no recursive delete).
+            // 7. Foreign file in incomplete staging dir is preserved (incomplete staging dir preserved, zero published dirs).
             var (ffExit, ffOut, _) = RunBackup(pgDumpFail: true, dropForeign: true);
             Assert.NotEqual(0, ffExit);
             Assert.Contains("pg_dump --snapshot=", ffOut, StringComparison.Ordinal);
+            Assert.Contains("INCOMPLETE_BACKUP_STAGING_PRESERVED", ffOut, StringComparison.Ordinal);
             var preservedForeign = Directory.GetFiles(outDir, "foreign.txt", SearchOption.AllDirectories);
             Assert.Single(preservedForeign);
-            Assert.Empty(Directory.GetFiles(outDir, "*.dump", SearchOption.AllDirectories));
-            Directory.Delete(Path.GetDirectoryName(preservedForeign[0])!, recursive: true);
+            Assert.Empty(Directory.GetDirectories(outDir, "finvia_test-*"));
 
-            // 8. Manifest generation failure after snapshot commit cleans up staged files and emits no success marker.
+            // 8. Manifest generation failure after snapshot commit preserves incomplete staging dir and emits no success marker.
             var (mgExit, mgOut, _) = RunBackup(pgRestoreFailList: true);
             Assert.NotEqual(0, mgExit);
             Assert.DoesNotContain("POSTGRES_CONSISTENT_BACKUP_CREATED", mgOut, StringComparison.Ordinal);
-            Assert.Empty(Directory.GetFiles(outDir, "*.dump"));
+            Assert.Empty(Directory.GetDirectories(outDir, "finvia_test-*"));
 
-            // 9. Manifest verification failure cleans up staged files and emits no success marker.
+            // 9. Manifest verification failure preserves incomplete staging dir and emits no success marker.
             var (mvExit, mvOut, _) = RunBackup(pgRestoreEmptyList: true);
             Assert.NotEqual(0, mvExit);
             Assert.DoesNotContain("POSTGRES_CONSISTENT_BACKUP_CREATED", mvOut, StringComparison.Ordinal);
-            Assert.Empty(Directory.GetFiles(outDir, "*.dump"));
+            Assert.Empty(Directory.GetDirectories(outDir, "finvia_test-*"));
 
             // 10. Insufficient privilege on snapshot session stops before pg_dump.
             var (npExit, npOut, npCalls) = RunBackup(snapNoPriv: true);
@@ -1150,7 +1211,52 @@ public sealed class BackupRestoreVerificationTests
             Assert.NotEqual(0, wmExit);
             Assert.Contains("Migration mismatch", wmOut, StringComparison.Ordinal);
 
-            // 12. Excessive stderr (256 KB) + full shared-snapshot orchestration succeeds without deadlock.
+            // 12. Exact filename collision & publication destination collision checks via FsGuard.
+            var collisionFile = Path.Combine(tempDir, "collide.txt");
+            File.WriteAllText(collisionFile, "ORIGINAL", Encoding.UTF8);
+            var pubTarget = Path.Combine(tempDir, "existing-pub-dir");
+            Directory.CreateDirectory(pubTarget);
+            var stageSrc = Path.Combine(tempDir, "stage-src-dir");
+            Directory.CreateDirectory(stageSrc);
+            var colPs1 = Path.Combine(tempDir, "test-collisions.ps1");
+            File.WriteAllText(colPs1, string.Join(Environment.NewLine,
+                "$ErrorActionPreference = 'Stop'",
+                $"if (-not ('Finvia.BackupNative.FsGuard' -as [type])) {{ Add-Type -Path '{nativeCsPath}' }}",
+                "$fileCol = $false",
+                $"try {{ [Finvia.BackupNative.FsGuard]::WriteCreateOnlyUtf8File('{collisionFile.Replace("'", "''", StringComparison.Ordinal)}', 'OVERWRITE') }} catch {{ $fileCol = $true }}",
+                "if (-not $fileCol) { throw 'Expected WriteCreateOnlyUtf8File to refuse existing file' }",
+                "$pubCol = $false",
+                $"try {{ [System.IO.Directory]::Move('{stageSrc.Replace("'", "''", StringComparison.Ordinal)}', '{pubTarget.Replace("'", "''", StringComparison.Ordinal)}') }} catch {{ $pubCol = $true }}",
+                "if (-not $pubCol) { throw 'Expected Directory.Move to refuse existing publication target' }",
+                "Write-Output 'COLLISIONS_REFUSED'"), Encoding.UTF8);
+            var (colExit, colOut) = RunScript(colPs1, Array.Empty<string>());
+            Assert.True(colExit == 0, $"Collision test failed: {colOut}");
+            Assert.Contains("COLLISIONS_REFUSED", colOut, StringComparison.Ordinal);
+            Assert.Equal("ORIGINAL", File.ReadAllText(collisionFile, Encoding.UTF8));
+
+            // 13. Verified Job Object process-tree termination (parent + spawned descendant).
+            var pidFile = Path.Combine(tempDir, "descendant-pid.txt");
+            var treePs1 = Path.Combine(tempDir, "test-jobtree.ps1");
+            File.WriteAllText(treePs1, string.Join(Environment.NewLine,
+                "$ErrorActionPreference = 'Stop'",
+                $"if (-not ('Finvia.BackupNative.JobContainedProcess' -as [type])) {{ Add-Type -Path '{nativeCsPath}' }}",
+                "$ps = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'",
+                $"$childCmd = \"`$c = Start-Process -FilePath '$ps' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden; [System.IO.File]::WriteAllText('{pidFile.Replace("'", "''", StringComparison.Ordinal)}', [string]`$c.Id); Start-Sleep -Seconds 60\"",
+                "$jp = [Finvia.BackupNative.JobContainedProcess]::Start($ps, \"-NoProfile -Command `\"$childCmd`\"\")",
+                "try {",
+                $"  for ($i = 0; $i -lt 50; $i++) {{ if (Test-Path -LiteralPath '{pidFile.Replace("'", "''", StringComparison.Ordinal)}') {{ break }}; Start-Sleep -Milliseconds 100 }}",
+                $"  $descPid = [int](Get-Content -LiteralPath '{pidFile.Replace("'", "''", StringComparison.Ordinal)}' -Raw)",
+                "  $jp.TerminateAndVerify(3000)",
+                "  Start-Sleep -Milliseconds 200",
+                "  $alive = Get-Process -Id $descPid -ErrorAction SilentlyContinue",
+                "  if ($alive) { throw ('Descendant process survived Job Object termination: ' + $descPid) }",
+                "  Write-Output 'JOB_TREE_TERMINATED'",
+                "} finally { $jp.Dispose() }"), Encoding.UTF8);
+            var (jtExit, jtOut) = RunScript(treePs1, Array.Empty<string>());
+            Assert.True(jtExit == 0, $"Job tree test failed: {jtOut}");
+            Assert.Contains("JOB_TREE_TERMINATED", jtOut, StringComparison.Ordinal);
+
+            // 14. Excessive stderr (256 KB) + exact binary byte preservation + full complete-directory publication!
             var (okExit, okOut, okCalls) = RunBackup(bigStderr: true);
             Assert.True(okExit == 0, $"Expected shared-snapshot backup with big stderr to succeed: {okOut}");
             Assert.Contains($"POSTGRES_CONSISTENT_BACKUP_CREATED: db=finvia_test snapshotId={snapshotId}", okOut, StringComparison.Ordinal);
@@ -1158,9 +1264,19 @@ public sealed class BackupRestoreVerificationTests
             Assert.Contains($"--snapshot={snapshotId}", okCalls, StringComparison.Ordinal);
             Assert.False(File.Exists(snapActiveFlag), "Expected snapshot-exporting transaction to be committed and closed.");
             Assert.Equal("PRE_EXISTING", File.ReadAllText(existingFile, Encoding.UTF8));
-            Assert.Single(Directory.GetFiles(outDir, "*.dump"));
-            Assert.Single(Directory.GetFiles(outDir, "*.evidence.json"));
-            Assert.Single(Directory.GetFiles(outDir, "*.manifest.json"));
+
+            var publishedDirs = Directory.GetDirectories(outDir, "finvia_test-*");
+            Assert.Single(publishedDirs);
+            var pubDir = publishedDirs[0];
+            var dumpFiles = Directory.GetFiles(pubDir, "*.dump");
+            var evFiles = Directory.GetFiles(pubDir, "*.evidence.json");
+            var manFiles = Directory.GetFiles(pubDir, "*.manifest.json");
+            Assert.Single(dumpFiles);
+            Assert.Single(evFiles);
+            Assert.Single(manFiles);
+
+            byte[] expectedBinary = [0x50, 0x47, 0x44, 0x4D, 0x50, 0x00, 0x0A, 0x0D, 0xFF, 0x80, 0x7F, 0x4F, 0x4B];
+            Assert.Equal(expectedBinary, File.ReadAllBytes(dumpFiles[0]));
         }
         finally
         {

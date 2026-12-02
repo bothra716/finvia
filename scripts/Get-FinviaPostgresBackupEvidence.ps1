@@ -29,7 +29,7 @@ param(
 
     [string]$PsqlPath = 'psql',
 
-    [ValidateSet('PreservedSourcePostHoc', 'BackupSnapshot')]
+    [ValidateSet('PreservedSourcePostHoc', 'BackupSnapshot', 'PostRestoreVerification')]
     [string]$EvidenceOrigin = 'PreservedSourcePostHoc',
 
     [string]$ExpectedDatabase,
@@ -44,13 +44,19 @@ param(
 
     [string]$SnapshotId = '',
 
-    [int]$TimeoutSeconds = 120,
-
-    [switch]$AllowPostRestoreWithoutSnapshot
+    [int]$TimeoutSeconds = 120
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+$nativeCsPath = Join-Path $PSScriptRoot 'FinviaBackupNative.cs'
+if (-not (Test-Path -LiteralPath $nativeCsPath -PathType Leaf)) {
+    throw "Missing native helper at '$nativeCsPath'."
+}
+if (-not ('Finvia.BackupNative.FsGuard' -as [type])) {
+    Add-Type -Path $nativeCsPath
+}
 
 function Assert-NoReparsePoint {
     param([Parameter(Mandatory = $true)][string]$PathToCheck)
@@ -162,8 +168,7 @@ function Invoke-FinviaPostgresEvidenceCollection {
         [string]$ExpectedUser,
         [string[]]$ExpectedMigrations,
         [string]$SnapshotId = '',
-        [int]$TimeoutSeconds = 120,
-        [switch]$AllowPostRestoreWithoutSnapshot
+        [int]$TimeoutSeconds = 120
     )
 
     if ($TimeoutSeconds -le 0) {
@@ -171,13 +176,13 @@ function Invoke-FinviaPostgresEvidenceCollection {
     }
 
     if ($EvidenceOrigin -ceq 'BackupSnapshot') {
-        if ([string]::IsNullOrWhiteSpace($SnapshotId) -and -not $AllowPostRestoreWithoutSnapshot) {
+        if ([string]::IsNullOrWhiteSpace($SnapshotId)) {
             throw "EvidenceOrigin 'BackupSnapshot' requires a valid exported -SnapshotId."
         }
     }
-    elseif ($EvidenceOrigin -ceq 'PreservedSourcePostHoc') {
+    elseif ($EvidenceOrigin -ceq 'PreservedSourcePostHoc' -or $EvidenceOrigin -ceq 'PostRestoreVerification') {
         if (-not [string]::IsNullOrWhiteSpace($SnapshotId)) {
-            throw "EvidenceOrigin 'PreservedSourcePostHoc' cannot be combined with -SnapshotId."
+            throw "EvidenceOrigin '$EvidenceOrigin' cannot be combined with -SnapshotId."
         }
     }
     else {
@@ -363,39 +368,22 @@ SELECT json_build_object(
 COMMIT;
 "@
 
-    $tempSql = Join-Path ([System.IO.Path]::GetTempPath()) ("finvia-evidence-" + [Guid]::NewGuid().ToString('N') + ".sql")
+    $sqlDir = Join-Path ([System.IO.Path]::GetTempPath()) ("finvia-ev-sql-" + [Guid]::NewGuid().ToString('N'))
+    $tempSql = Join-Path $sqlDir "evidence.sql"
+    $sqlDirCreated = $false
+    $tempSqlCreated = $false
+    $proc = $null
     try {
-        [System.IO.File]::WriteAllText($tempSql, $sql, [System.Text.UTF8Encoding]::new($false))
+        [Finvia.BackupNative.FsGuard]::NewRestrictedDirectoryExclusive($sqlDir)
+        $sqlDirCreated = $true
+        [Finvia.BackupNative.FsGuard]::WriteCreateOnlyUtf8File($tempSql, $sql)
+        $tempSqlCreated = $true
 
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $PsqlPath
-        $psi.Arguments = "-h $PgHost -p $PgPort -U $PgUser -d $Database -X -v ON_ERROR_STOP=1 -q -t -A -f `"$tempSql`""
-        $psi.UseShellExecute = $false
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.CreateNoWindow = $true
-
-        $proc = [System.Diagnostics.Process]::Start($psi)
-        if (-not $proc) {
-            throw "Failed to start PostgreSQL evidence psql process."
-        }
-        try {
-            $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-            $stderrTask = $proc.StandardError.ReadToEndAsync()
-
-            if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
-                Stop-OwnedProcessTree -Process $proc
-                throw "PostgreSQL evidence collection timed out after ${TimeoutSeconds}s."
-            }
-
-            [System.Threading.Tasks.Task]::WaitAll(@($stdoutTask, $stderrTask), 5000) | Out-Null
-            $exitCode = $proc.ExitCode
-            $stdoutText = $stdoutTask.Result
-            $stderrText = $stderrTask.Result
-        }
-        finally {
-            $proc.Dispose()
-        }
+        $psqlArgs = "-h $PgHost -p $PgPort -U $PgUser -d $Database -X -v ON_ERROR_STOP=1 -q -t -A -f `"$tempSql`""
+        $proc = [Finvia.BackupNative.JobContainedProcess]::Start($PsqlPath, $psqlArgs)
+        $stdoutText = ''
+        $stderrText = ''
+        $exitCode = $proc.RunAndDrainText($TimeoutSeconds * 1000, [ref]$stdoutText, [ref]$stderrText)
 
         if ($exitCode -ne 0) {
             $detail = ($stderrText + "`n" + $stdoutText).Trim()
@@ -446,6 +434,9 @@ COMMIT;
         if (-not [string]::IsNullOrWhiteSpace($SnapshotId) -and ($payload.connection.importedSnapshotId -cne $SnapshotId)) {
             throw "Imported snapshot mismatch: expected '$SnapshotId', got '$($payload.connection.importedSnapshotId)'."
         }
+        if ($EvidenceOrigin -ceq 'PostRestoreVerification' -and -not [string]::IsNullOrWhiteSpace($payload.connection.importedSnapshotId)) {
+            throw "PostRestoreVerification evidence must never claim an importedSnapshotId."
+        }
 
         $expectedTables = Get-ExpectedM1Tables
         $digests = @($payload.tableDigests | Sort-Object -Property tableName)
@@ -494,8 +485,14 @@ COMMIT;
         return $evidence
     }
     finally {
-        if (Test-Path -LiteralPath $tempSql) {
+        if ($proc) {
+            $proc.Dispose()
+        }
+        if ($tempSqlCreated -and (Test-Path -LiteralPath $tempSql)) {
             Remove-Item -LiteralPath $tempSql -Force -ErrorAction SilentlyContinue
+        }
+        if ($sqlDirCreated -and (Test-Path -LiteralPath $sqlDir)) {
+            try { [System.IO.Directory]::Delete($sqlDir, $false) } catch {}
         }
     }
 }
@@ -521,8 +518,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         -ExpectedUser $ExpectedUser `
         -ExpectedMigrations $ExpectedMigrations `
         -SnapshotId $SnapshotId `
-        -TimeoutSeconds $TimeoutSeconds `
-        -AllowPostRestoreWithoutSnapshot:$AllowPostRestoreWithoutSnapshot
+        -TimeoutSeconds $TimeoutSeconds
 
     Write-Output "POSTGRES_EVIDENCE_COLLECTED: db=$($result.connection.currentDatabase), origin=$($result.evidenceOrigin), tables=$($result.tableDigests.Count), aggregate_sha256=$($result.aggregateSha256), output=$OutputPath"
 }
