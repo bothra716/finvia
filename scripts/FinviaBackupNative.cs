@@ -480,9 +480,13 @@ namespace Finvia.BackupNative
             return sb.ToString();
         }
 
-        private static void TerminateUnassignedProcessAndVerify(IntPtr hProcess)
+        private static void TerminateUnassignedProcessAndVerify(IntPtr hProcess, bool simulateTerminateFailure = false)
         {
             if (hProcess == IntPtr.Zero) return;
+            if (simulateTerminateFailure)
+            {
+                throw new Win32Exception(5, "Simulated TerminateProcess failure for unassigned suspended process.");
+            }
             if (!TerminateProcess(hProcess, 1))
             {
                 int termErr = Marshal.GetLastWin32Error();
@@ -559,7 +563,6 @@ namespace Finvia.BackupNative
             IntPtr envMem = IntPtr.Zero;
             var pi = new PROCESS_INFORMATION();
             bool assignedToJob = false;
-            bool cleanupAttempted = false;
             bool ownershipTransferred = false;
             Exception primaryException = null;
 
@@ -634,28 +637,34 @@ namespace Finvia.BackupNative
                 if (simulateAssignFailure || !AssignProcessToJobObject(hJob, pi.hProcess))
                 {
                     int err = simulateAssignFailure ? 5 : Marshal.GetLastWin32Error();
-                    cleanupAttempted = true;
-                    TerminateUnassignedProcessAndVerify(pi.hProcess);
-                    throw new Win32Exception(err, "AssignProcessToJobObject failed.");
+                    var assignEx = new Win32Exception(
+                        err,
+                        simulateAssignFailure
+                            ? "Simulated AssignProcessToJobObject failure."
+                            : "AssignProcessToJobObject failed.");
+                    try
+                    {
+                        TerminateUnassignedProcessAndVerify(pi.hProcess, simulateTerminateFailure);
+                    }
+                    catch (Exception cleanupEx)
+                    {
+                        throw new AggregateException(
+                            "AssignProcessToJobObject failed and unassigned process cleanup also failed.",
+                            assignEx,
+                            cleanupEx);
+                    }
+                    throw assignEx;
                 }
                 assignedToJob = true;
 
                 if (simulateResumeFailure || ResumeThread(pi.hThread) == unchecked((uint)-1))
                 {
                     int err = simulateResumeFailure ? 5 : Marshal.GetLastWin32Error();
-                    var resumeEx = new Win32Exception(err, "ResumeThread failed.");
-                    cleanupAttempted = true;
-                    try
-                    {
-                        TerminateJobAndVerify(hJob, pi.hProcess, 5000, simulateTerminateFailure);
-                        activeJobProcesses = GetActiveJobProcessCount(hJob);
-                        LastCleanupActiveJobProcesses = activeJobProcesses;
-                    }
-                    catch (Exception cleanupEx)
-                    {
-                        throw new AggregateException("ResumeThread failed and job cleanup also failed.", resumeEx, cleanupEx);
-                    }
-                    throw resumeEx;
+                    throw new Win32Exception(
+                        err,
+                        simulateResumeFailure
+                            ? "Simulated ResumeThread failure."
+                            : "ResumeThread failed.");
                 }
 
                 CloseHandle(pi.hThread);
@@ -686,16 +695,23 @@ namespace Finvia.BackupNative
             finally
             {
                 Exception cleanupException = null;
-                if (assignedToJob && !ownershipTransferred && !cleanupAttempted && hJob != IntPtr.Zero)
+                if (assignedToJob && !ownershipTransferred && hJob != IntPtr.Zero)
                 {
+                    uint activeCount = 0;
+                    bool jobQueryable = false;
                     try
                     {
-                        TerminateJobAndVerify(hJob, pi.hProcess, 5000, simulateTerminateFailure);
-                        activeJobProcesses = GetActiveJobProcessCount(hJob);
-                        LastCleanupActiveJobProcesses = activeJobProcesses;
+                        TerminateJobAndVerify(hJob, pi.hProcess, 5000, simulateTerminateFailure, out activeCount, out jobQueryable);
+                        activeJobProcesses = activeCount;
+                        LastCleanupActiveJobProcesses = activeCount;
                     }
                     catch (Exception ex)
                     {
+                        if (jobQueryable)
+                        {
+                            activeJobProcesses = activeCount;
+                            LastCleanupActiveJobProcesses = activeCount;
+                        }
                         cleanupException = ex;
                     }
                 }
@@ -754,41 +770,115 @@ namespace Finvia.BackupNative
             return acct.ActiveProcesses;
         }
 
-        private static void TerminateJobAndVerify(IntPtr hJob, IntPtr hProcess, int verifyTimeoutMs, bool simulateTerminateFailure = false)
+        private static void TerminateJobAndVerify(
+            IntPtr hJob,
+            IntPtr hProcess,
+            int verifyTimeoutMs,
+            bool simulateTerminateFailure,
+            out uint activeJobProcesses,
+            out bool jobQueryable)
         {
+            activeJobProcesses = 0;
+            jobQueryable = false;
+            int boundedTimeoutMs = Math.Max(100, verifyTimeoutMs);
+
             if (hJob != IntPtr.Zero)
             {
+                Exception jobTerminateEx = null;
                 if (simulateTerminateFailure)
                 {
-                    throw new Win32Exception(5, "Simulated TerminateJobObject failure.");
+                    jobTerminateEx = new Win32Exception(5, "Simulated TerminateJobObject failure.");
                 }
-                if (!TerminateJobObject(hJob, 1))
+                else if (!TerminateJobObject(hJob, 1))
                 {
-                    throw new Win32Exception(Marshal.GetLastWin32Error(), "TerminateJobObject failed.");
+                    int termErr = Marshal.GetLastWin32Error();
+                    jobTerminateEx = new Win32Exception(termErr, "TerminateJobObject failed.");
                 }
 
-                var sw = Stopwatch.StartNew();
-                int boundedTimeoutMs = Math.Max(100, verifyTimeoutMs);
+                if (jobTerminateEx == null)
+                {
+                    var sw = Stopwatch.StartNew();
+                    while (true)
+                    {
+                        uint remaining = GetActiveJobProcessCount(hJob);
+                        jobQueryable = true;
+                        activeJobProcesses = remaining;
+                        bool rootExited = hProcess == IntPtr.Zero || WaitForSingleObject(hProcess, 0) == WAIT_OBJECT_0;
+                        if (remaining == 0 && rootExited)
+                        {
+                            return;
+                        }
+                        if (sw.ElapsedMilliseconds >= boundedTimeoutMs)
+                        {
+                            if (remaining > 0)
+                            {
+                                throw new TimeoutException("Job Object still has " + remaining + " active process(es) after " + verifyTimeoutMs + "ms.");
+                            }
+                            throw new TimeoutException("Owned root process failed to terminate within " + verifyTimeoutMs + "ms.");
+                        }
+                        Thread.Sleep(25);
+                    }
+                }
+
+                // Normal job termination failed: perform bounded fallback cleanup while retaining process and job handles
+                // for explicit verification; never treat closing the job handle alone as proof of termination.
+                Exception fallbackEx = null;
+                if (hProcess != IntPtr.Zero)
+                {
+                    if (!TerminateProcess(hProcess, 1))
+                    {
+                        int procErr = Marshal.GetLastWin32Error();
+                        if (WaitForSingleObject(hProcess, 0) != WAIT_OBJECT_0)
+                        {
+                            fallbackEx = new Win32Exception(procErr, "Fallback TerminateProcess failed after TerminateJobObject failure.");
+                        }
+                    }
+
+                    if (fallbackEx == null && WaitForSingleObject(hProcess, (uint)boundedTimeoutMs) != WAIT_OBJECT_0)
+                    {
+                        fallbackEx = new TimeoutException("Fallback TerminateProcess did not terminate owned root process within " + boundedTimeoutMs + "ms.");
+                    }
+                }
+
+                Exception verificationEx = null;
+                var verifySw = Stopwatch.StartNew();
                 while (true)
                 {
-                    uint remaining = GetActiveJobProcessCount(hJob);
-                    bool rootExited = hProcess == IntPtr.Zero || WaitForSingleObject(hProcess, 0) == WAIT_OBJECT_0;
-                    if (remaining == 0 && rootExited)
+                    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acct;
+                    int retLen;
+                    if (!QueryInformationJobObject(hJob, JobObjectBasicAccountingInformation, out acct, Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)), out retLen))
                     {
-                        return;
+                        int queryErr = Marshal.GetLastWin32Error();
+                        jobQueryable = false;
+                        verificationEx = new Win32Exception(queryErr, "Job-wide termination could not be verified: QueryInformationJobObject failed after TerminateJobObject failure.");
+                        break;
                     }
-                    if (sw.ElapsedMilliseconds >= boundedTimeoutMs)
+
+                    jobQueryable = true;
+                    activeJobProcesses = acct.ActiveProcesses;
+                    if (acct.ActiveProcesses == 0)
                     {
-                        if (remaining > 0)
-                        {
-                            throw new TimeoutException("Job Object still has " + remaining + " active process(es) after " + verifyTimeoutMs + "ms.");
-                        }
-                        throw new TimeoutException("Owned root process failed to terminate within " + verifyTimeoutMs + "ms.");
+                        break;
+                    }
+                    if (verifySw.ElapsedMilliseconds >= boundedTimeoutMs)
+                    {
+                        verificationEx = new TimeoutException("Job-wide termination failed/unverified: Job Object still has " + acct.ActiveProcesses + " active process(es) after fallback cleanup within " + boundedTimeoutMs + "ms.");
+                        break;
                     }
                     Thread.Sleep(25);
                 }
+
+                var failures = new List<Exception> { jobTerminateEx };
+                if (fallbackEx != null) failures.Add(fallbackEx);
+                if (verificationEx != null) failures.Add(verificationEx);
+                if (failures.Count == 1)
+                {
+                    throw jobTerminateEx;
+                }
+                throw new AggregateException("TerminateJobObject failed and fallback cleanup/verification also reported errors.", failures);
             }
-            if (hProcess != IntPtr.Zero && WaitForSingleObject(hProcess, (uint)Math.Max(100, verifyTimeoutMs)) != WAIT_OBJECT_0)
+
+            if (hProcess != IntPtr.Zero && WaitForSingleObject(hProcess, (uint)boundedTimeoutMs) != WAIT_OBJECT_0)
             {
                 throw new TimeoutException("Owned process failed to terminate within verification timeout.");
             }
@@ -875,7 +965,9 @@ namespace Finvia.BackupNative
 
         public void TerminateAndVerify(int verifyTimeoutMs)
         {
-            TerminateJobAndVerify(_hJob, _hProcess, verifyTimeoutMs, _simulateTerminateFailure);
+            uint ignoredActive;
+            bool ignoredQueryable;
+            TerminateJobAndVerify(_hJob, _hProcess, verifyTimeoutMs, _simulateTerminateFailure, out ignoredActive, out ignoredQueryable);
         }
 
         public void Dispose()
@@ -887,7 +979,9 @@ namespace Finvia.BackupNative
             {
                 if (_hJob != IntPtr.Zero)
                 {
-                    TerminateJobAndVerify(_hJob, _hProcess, 5000, _simulateTerminateFailure);
+                    uint ignoredActive;
+                    bool ignoredQueryable;
+                    TerminateJobAndVerify(_hJob, _hProcess, 5000, _simulateTerminateFailure, out ignoredActive, out ignoredQueryable);
                 }
                 else if (_hProcess != IntPtr.Zero && WaitForSingleObject(_hProcess, 5000) != WAIT_OBJECT_0)
                 {
