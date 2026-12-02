@@ -153,18 +153,117 @@ Write-Output ("STAGE3_RESTORE_VERIFIED: db=finvia_ag01_verify_m1_snapshot aggreg
 
 ## Stage 3b — Guarded Verification-Only Mode (Existing Restored Database)
 
-To verify an already-restored disposable database (such as `finvia_ag01_verify_m1_snapshot`) strictly read-only without `createdb`, `pg_restore`, or `DROP DATABASE`:
+Stage 3b verifies an already-restored disposable database strictly read-only: no `createdb`, no `pg_restore`,
+no `DROP DATABASE`, no DDL, no DML. It re-verifies the immutable archive against the trusted hashes,
+re-collects current read-only evidence from the target, and then compares full data digests and the complete
+separated-role security contract.
+
+Invariants enforced by `Test-FinviaPostgresRestore.ps1 -VerifyExistingOnly`:
+
+- `-RemappedOwner` is refused: existing-database verification requires the original owner and ACL evidence.
+- `-ExpectedManifestSha256` is mandatory, and the manifest bytes hashed are the same bytes parsed.
+- `-ExpectedSourceEvidenceSha256` and `-ExpectedArtifactSha256` are mandatory and independently trusted.
+- The target must match `^finvia_ag01_verify(_[a-z0-9_]+)?$`, must not be one of the protected databases,
+  and requires the exact `-ConfirmExistingVerify` token for that database name.
+- The endpoint must be `127.0.0.1:5432` and the connected server address and port are asserted after connecting.
+- The evidence output file is written create-only and must sit outside the source backup directory.
+
+### Immutable artefacts and trusted hashes
+
+| Artefact | SHA-256 |
+| --- | --- |
+| Archive (`*.dump`) | `bc8044276a990fbce811c652b472b58c29ecc0ec5856a66c5a749544c11e892c` |
+| Source evidence (`*.evidence.json`) | `7be758e55bf30c936f98e691dfe4a8bc9350260526226fbdc67400f9adf30656` |
+| Manifest (`*.manifest.json`) | `2648e9eaeac135e580af09c6fc1806fc8c58a1798f3516c5dae2319bed67ddf5` |
+
+### Owner-executable verification-only command
+
+Target `finvia_ag01_verify_m1_snapshot`, expected runtime role `finvia_app`, administrator `postgres`,
+loopback endpoint, explicit PostgreSQL 18 executable paths, and a unique create-only evidence output outside
+the source backup directory:
 
 ```powershell
+$publishedDir = 'C:\Users\mukes\Finvia-Secure-Backups\finvia_test-20261202T140252Z-d29446abfa7e4a18ba8d906dcc57a7f7'
+$stamp        = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+
+# Create-only: the script refuses to overwrite an existing evidence file, so every run needs a new name.
+$verifyEvidenceDir = 'C:\Users\mukes\Finvia-Secure-Backups\restore-verifications'
+if (-not (Test-Path -LiteralPath $verifyEvidenceDir)) {
+    New-Item -ItemType Directory -Path $verifyEvidenceDir -Force | Out-Null
+}
+$verifyEvidencePath = Join-Path $verifyEvidenceDir "finvia_ag01_verify_m1_snapshot.verified-$stamp-$([Guid]::NewGuid().ToString('N').Substring(0,8)).json"
+
+$artifactBase = Split-Path -Leaf $publishedDir
+$dumpPath     = Join-Path $publishedDir "$artifactBase.dump"
+$evPath       = Join-Path $publishedDir "$artifactBase.evidence.json"
+$manPath      = Join-Path $publishedDir "$artifactBase.manifest.json"
+
+# Recompute the three hashes first and stop unless they match the trusted values above.
+$artifactSha = (Get-FileHash -LiteralPath $dumpPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$evidenceSha = (Get-FileHash -LiteralPath $evPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$manifestSha = (Get-FileHash -LiteralPath $manPath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+if ($artifactSha -cne 'bc8044276a990fbce811c652b472b58c29ecc0ec5856a66c5a749544c11e892c') { throw "Archive hash drift: $artifactSha" }
+if ($evidenceSha -cne '7be758e55bf30c936f98e691dfe4a8bc9350260526226fbdc67400f9adf30656') { throw "Source evidence hash drift: $evidenceSha" }
+if ($manifestSha -cne '2648e9eaeac135e580af09c6fc1806fc8c58a1798f3516c5dae2319bed67ddf5') { throw "Manifest hash drift: $manifestSha" }
+
 .\scripts\Test-FinviaPostgresRestore.ps1 `
-    -BackupPath 'C:\Users\mukes\Finvia-Secure-Backups\finvia_test-20261202T140252Z-d29446abfa7e4a18ba8d906dcc57a7f7\finvia_test-20261202T140252Z-d29446abfa7e4a18ba8d906dcc57a7f7.dump' `
-    -ManifestPath 'C:\Users\mukes\Finvia-Secure-Backups\finvia_test-20261202T140252Z-d29446abfa7e4a18ba8d906dcc57a7f7\finvia_test-20261202T140252Z-d29446abfa7e4a18ba8d906dcc57a7f7.manifest.json' `
-    -SourceEvidencePath 'C:\Users\mukes\Finvia-Secure-Backups\finvia_test-20261202T140252Z-d29446abfa7e4a18ba8d906dcc57a7f7\finvia_test-20261202T140252Z-d29446abfa7e4a18ba8d906dcc57a7f7.evidence.json' `
+    -BackupPath $dumpPath `
+    -ManifestPath $manPath `
+    -SourceEvidencePath $evPath `
     -ExpectedSourceDatabase 'finvia_test' `
-    -ExpectedSourceEvidenceSha256 '7be758e55bf30c936f98e691dfe4a8bc9350260526226fbdc67400f9adf30656' `
-    -ExpectedArtifactSha256 'bc8044276a990fbce811c652b472b58c29ecc0ec5856a66c5a749544c11e892c' `
+    -ExpectedSourceEvidenceSha256 $evidenceSha `
+    -ExpectedArtifactSha256 $artifactSha `
+    -ExpectedManifestSha256 $manifestSha `
     -TargetDatabase 'finvia_ag01_verify_m1_snapshot' `
     -VerifyExistingOnly `
     -ConfirmExistingVerify 'I_APPROVE_EXISTING_VERIFY_ON_finvia_ag01_verify_m1_snapshot' `
-    -PostRestoreEvidenceOutputPath 'C:\Users\mukes\Finvia-Secure-Backups\finvia-diag-20261202T141835Z-f21f794d2905457f8a72c4af01dacbe3\verified-existing-restore-evidence.json'
+    -PostgresHost '127.0.0.1' `
+    -PostgresPort 5432 `
+    -AdminUser 'postgres' `
+    -ExpectedServerAddr '127.0.0.1' `
+    -ExpectedRuntimeRole 'finvia_app' `
+    -PostRestoreEvidenceOutputPath $verifyEvidencePath `
+    -AdminPassword (Read-Host -Prompt 'Password for PostgreSQL administrator postgres' -AsSecureString) `
+    -PsqlPath 'C:\Program Files\PostgreSQL\18\bin\psql.exe' `
+    -PgRestorePath 'C:\Program Files\PostgreSQL\18\bin\pg_restore.exe'
+
+if ($LASTEXITCODE -ne 0) { throw 'Stage 3b verification failed.' }
+
+$rstEv = Get-Content -LiteralPath $verifyEvidencePath -Raw | ConvertFrom-Json
+if ($rstEv.evidenceOrigin -cne 'PostRestoreVerification') {
+    throw "Expected PostRestoreVerification provenance, got '$($rstEv.evidenceOrigin)'."
+}
+Write-Output ("STAGE3B_VERIFIED: db=finvia_ag01_verify_m1_snapshot aggregateSha256={0} evidence={1}" -f `
+    $rstEv.aggregateSha256.ToLowerInvariant(), $verifyEvidencePath)
 ```
+
+A successful run prints exactly one `POSTGRES_EXISTING_RESTORE_VERIFIED:` line and leaves the target database
+untouched for owner inspection.
+
+### A genuine security difference must fail verification — never be repaired
+
+Stage 3b is evidence, not remediation. If any of the following differ from the source evidence, the run fails
+and nothing is changed:
+
+- the database owner, schema owner, table/column/function owners, or any runtime ownership;
+- the database, schema, table, column, function or default-privilege ACL and the effective privilege matrix;
+- role attributes (`LOGIN`, `NOINHERIT`, `NOREPLICATION`, no elevated attribute) and direct or transitive
+  role memberships;
+- grant options, explicit column ACLs, or unexpected relations in schema `public`;
+- RLS/FORCE RLS flags, policy definitions, or audit trigger definitions and enabled states;
+- the 16-table logical digest inventory, any per-table digest, or the aggregate checksum;
+- the migration profile.
+
+**Do not** `GRANT`, `REVOKE`, `ALTER TABLE … OWNER TO`, `ALTER ROLE`, run `repair-postgres-grants.sql`, or
+re-run `pg_restore` to make a failing verification pass. A database-level difference between the archive and
+the restored target is a genuine finding: preserve the evidence file, record the failure in
+`DEVELOPMENT-CHECKPOINT.md`, and escalate to the owner.
+
+### Scope that is not claimed
+
+The object inventory enumerates `relkind` `r`, `p`, `v`, `m`, `f` and `S` in schema `public`. It does not
+enumerate indexes, TOAST relations, composite types, domains, extensions, event triggers, tablespaces,
+`pg_hba.conf` or cluster GUCs, so verification makes **no claim** about those classes. Cluster-wide metadata
+(`pg_roles` definitions, memberships, `pg_hba.conf`) is not carried by `pg_dump` and is provisioned at the
+cluster level.

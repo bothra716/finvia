@@ -72,6 +72,7 @@ if (-not (Test-Path -LiteralPath $PsqlPath)) {
 # --- environment captured before anything is changed, restored in finally ----------------------
 $previousPostgres = [Environment]::GetEnvironmentVariable('FINVIA_POSTGRES', 'Process')
 $previousOwnerPostgres = [Environment]::GetEnvironmentVariable('FINVIA_POSTGRES_OWNER', 'Process')
+$previousAdminPostgres = [Environment]::GetEnvironmentVariable('FINVIA_POSTGRES_ADMIN', 'Process')
 $previousPgPassword = [Environment]::GetEnvironmentVariable('PGPASSWORD', 'Process')
 
 # Unmanaged allocations, freed in finally. Nothing here is a managed copy that can be zeroed reliably.
@@ -468,7 +469,7 @@ function Assert-TrxEvidence {
             'Finvia.UnitTests' { 49 }
             'Finvia.ArchitectureTests' { 30 }
             'Finvia.AcceptanceTests' { 14 }
-            'Finvia.IntegrationTests' { if ($FullSuiteMode) { 129 } else { 35 } }
+            'Finvia.IntegrationTests' { if ($FullSuiteMode) { 141 } else { 60 } }
             default { throw "Unexpected test project '$ProjectName'." }
         }
     }
@@ -478,11 +479,15 @@ function Assert-TrxEvidence {
     }
 
     if ($ProjectName -eq 'Finvia.IntegrationTests') {
+        # 16 integration tests skip in the single-role posture: the 13 PostgreSQL role-separation and
+        # database-dependent tests plus the 3 credential-gated backup/restore security evidence tests.
+        $singleRoleSkips = 16
+
         $expectedPassed = if ($SeparatedRolesMode) {
             $expectedTotal
         }
         else {
-            if ($FullSuiteMode) { $expectedTotal - 13 } else { 22 }
+            $expectedTotal - $singleRoleSkips
         }
 
         if ($SeparatedRolesMode -and $notExecuted -ne 0) {
@@ -553,6 +558,15 @@ try {
         Assert-DatabaseIdentity -User 'finvia_owner' -Password $ownerSecret -ExpectedRole 'finvia_owner'
         Assert-DatabaseIdentity -User 'finvia_app' -Password $appSecret -ExpectedRole 'finvia_app'
         Assert-SeparatedPosturePreflight -AppPassword $appSecret
+
+        # The credential-gated backup/restore evidence tests read catalogue and ACL metadata as the
+        # administrator. They are strictly read-only: no createdb, no pg_restore, no DDL, no DML.
+        $adminSecret = Read-Host -Prompt 'Password for PostgreSQL administrator postgres (backup/restore evidence tests)' -AsSecureString
+        if ($adminSecret.Length -eq 0) {
+            throw 'No administrator password was entered.'
+        }
+
+        $env:FINVIA_POSTGRES_ADMIN = New-ConnectionString -User 'postgres' -Password $adminSecret
 
         # Process-scoped only: the tests see both, and neither survives this script.
         $env:FINVIA_POSTGRES_OWNER = $ownerConnectionString
@@ -664,6 +678,7 @@ finally {
 
     [Environment]::SetEnvironmentVariable('FINVIA_POSTGRES', $previousPostgres, 'Process')
     [Environment]::SetEnvironmentVariable('FINVIA_POSTGRES_OWNER', $previousOwnerPostgres, 'Process')
+    [Environment]::SetEnvironmentVariable('FINVIA_POSTGRES_ADMIN', $previousAdminPostgres, 'Process')
     [Environment]::SetEnvironmentVariable('PGPASSWORD', $previousPgPassword, 'Process')
 
     if (Test-Path -LiteralPath $stderrFile) {

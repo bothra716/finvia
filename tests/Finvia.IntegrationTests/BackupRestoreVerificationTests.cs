@@ -452,7 +452,7 @@ public sealed class BackupRestoreVerificationTests
                     $"$evAst = [System.Management.Automation.Language.Parser]::ParseFile('{evidenceScriptPath}', [ref]$null, [ref]$null)",
                     "foreach ($fnName in @('Get-ExpectedM1Tables', 'Get-Sha256HexFromString')) { $fn = $evAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
                     $"$rsAst = [System.Management.Automation.Language.Parser]::ParseFile('{restoreScriptPath}', [ref]$null, [ref]$null)",
-                    "foreach ($fnName in @('ConvertTo-CanonicalMetadataJson', 'ConvertFrom-PgAclGrammar', 'Resolve-ObjectAclTuples', 'Test-NormalizedAclEquality', 'Test-SupportedMigrationProfile', 'Test-DigestInventory', 'Test-SecurityMetadataMatch', 'Test-DatabaseAndRoleSecurityInvariants', 'Test-PostRestoreVerification')) { $fn = $rsAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
+                    "foreach ($fnName in @('ConvertTo-CanonicalMetadataJson', 'Get-BytesSha256Hex', 'Resolve-ObjectAclTuples', 'Test-NormalizedAclEquality', 'Test-SupportedMigrationProfile', 'Test-DigestInventory', 'Test-SecurityMetadataMatch', 'Test-DatabaseAndRoleSecurityInvariants', 'Test-PostRestoreVerification')) { $fn = $rsAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
                     $"$m = (Get-Content -LiteralPath '{manifestPath.Replace("'", "''", StringComparison.Ordinal)}' -Raw) | ConvertFrom-Json",
                     $"$src = (Get-Content -LiteralPath '{sourceEvidencePath.Replace("'", "''", StringComparison.Ordinal)}' -Raw) | ConvertFrom-Json",
                     $"$rst = (Get-Content -LiteralPath '{verifyFile.Replace("'", "''", StringComparison.Ordinal)}' -Raw) | ConvertFrom-Json",
@@ -514,7 +514,7 @@ public sealed class BackupRestoreVerificationTests
             Assert.Contains("Table owner mismatch", ownOut, StringComparison.Ordinal);
 
             // 8. Unexpected DELETE privilege on runtime role fails.
-            var (delJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, evidenceOrigin: "PostRestoreVerification", companyAclOverride: "finvia_test=arwdDxtm/finvia_test,finvia_app=arwd/finvia_test");
+            var (delJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, evidenceOrigin: "PostRestoreVerification", extraRuntimeTableTuple: ("plt_company", "DELETE"));
             var (delExit, delOut) = RunVerify(delJson);
             Assert.NotEqual(0, delExit);
             Assert.Contains("unexpected DELETE privilege", delOut, StringComparison.Ordinal);
@@ -880,6 +880,7 @@ public sealed class BackupRestoreVerificationTests
                 manifestSha256 = canonManSha,
             }), new UTF8Encoding(false));
             var manifestBytesBefore = File.ReadAllBytes(manifestPath);
+            var manifestSha = Convert.ToHexString(SHA256.HashData(manifestBytesBefore)).ToLowerInvariant();
 
             // Build a restored evidence JSON with NULL/default aclState on __EFMigrationsHistory and canonical aclTuples
             var (rstBaseJson, _) = BuildValidPostgresEvidenceJson("finvia_ag01_verify_m1_snapshot", "finvia_owner", CurrentFiveMigrations, evidenceOrigin: "PostRestoreVerification");
@@ -914,7 +915,7 @@ public sealed class BackupRestoreVerificationTests
             File.WriteAllText(voPs1, string.Join(Environment.NewLine,
                 "$ErrorActionPreference = 'Stop'",
                 "$pw = ConvertTo-SecureString 'mock-admin-secret' -AsPlainText -Force",
-                $"& '{restoreScript.Replace("'", "''", StringComparison.Ordinal)}' -BackupPath '{backupPath.Replace("'", "''", StringComparison.Ordinal)}' -ManifestPath '{manifestPath.Replace("'", "''", StringComparison.Ordinal)}' -SourceEvidencePath '{srcPath.Replace("'", "''", StringComparison.Ordinal)}' -ExpectedSourceDatabase 'finvia_test' -ExpectedSourceEvidenceSha256 '{srcSha}' -ExpectedArtifactSha256 '{trustedSha}' -TargetDatabase 'finvia_ag01_verify_m1_snapshot' -VerifyExistingOnly -ConfirmExistingVerify 'I_APPROVE_EXISTING_VERIFY_ON_finvia_ag01_verify_m1_snapshot' -PostRestoreEvidenceOutputPath '{extOutPath.Replace("'", "''", StringComparison.Ordinal)}' -AdminPassword $pw -PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}' -PgRestorePath '{mockPgRestore.Replace("'", "''", StringComparison.Ordinal)}' -CreateDbPath '{mockCreateDb.Replace("'", "''", StringComparison.Ordinal)}'"), Encoding.UTF8);
+                $"& '{restoreScript.Replace("'", "''", StringComparison.Ordinal)}' -BackupPath '{backupPath.Replace("'", "''", StringComparison.Ordinal)}' -ManifestPath '{manifestPath.Replace("'", "''", StringComparison.Ordinal)}' -SourceEvidencePath '{srcPath.Replace("'", "''", StringComparison.Ordinal)}' -ExpectedSourceDatabase 'finvia_test' -ExpectedSourceEvidenceSha256 '{srcSha}' -ExpectedArtifactSha256 '{trustedSha}' -ExpectedManifestSha256 '{manifestSha}' -TargetDatabase 'finvia_ag01_verify_m1_snapshot' -VerifyExistingOnly -ConfirmExistingVerify 'I_APPROVE_EXISTING_VERIFY_ON_finvia_ag01_verify_m1_snapshot' -PostRestoreEvidenceOutputPath '{extOutPath.Replace("'", "''", StringComparison.Ordinal)}' -AdminPassword $pw -PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}' -PgRestorePath '{mockPgRestore.Replace("'", "''", StringComparison.Ordinal)}' -CreateDbPath '{mockCreateDb.Replace("'", "''", StringComparison.Ordinal)}'"), Encoding.UTF8);
             var (voExit, voOut) = RunScript(voPs1, Array.Empty<string>());
             Assert.True(voExit == 0, $"VerifyExistingOnly failed: {voOut}");
             Assert.Contains("POSTGRES_EXISTING_RESTORE_VERIFIED:", voOut, StringComparison.Ordinal);
@@ -973,11 +974,10 @@ public sealed class BackupRestoreVerificationTests
                 "$r8 = [pscustomobject]@{ acl='finvia_app=arw/finvia_owner,finvia_owner=arwdDxtm/finvia_owner'; aclState='explicit'; aclTuples=@($appTuples + $ownerTuples) }",
                 "$s8 = [pscustomobject]@{ acl='finvia_owner=arwdDxtm/finvia_owner,finvia_app=arw/finvia_owner'; aclState='explicit'; aclTuples=@($ownerTuples + $appTuples) }",
                 "Test-NormalizedAclEquality -SourceAcl (Resolve-ObjectAclTuples -Entry $s8 -ObjectLabel 't') -RestoredAcl (Resolve-ObjectAclTuples -Entry $r8 -ObjectLabel 't') -ObjectLabel 't'",
-                "# Case 9: Quoted and special-character role identifiers parsed without comma-split corruption",
-                "$qEntry = [pscustomobject]@{ acl='\"my,role=x/y\"=arw/\"own,er\",=r/finvia_owner' }",
-                "$qRes = Resolve-ObjectAclTuples -Entry $qEntry -ObjectLabel 'quoted'",
-                "if (@($qRes.Tuples | Where-Object { $_.grantee -ceq 'my,role=x/y' -and $_.grantor -ceq 'own,er' }).Count -ne 3) { throw 'Case 9 quoted role failed' }",
-                "if (@($qRes.Tuples | Where-Object { $_.granteeKind -ceq 'public' -and $_.privilegeType -ceq 'SELECT' }).Count -ne 1) { throw 'Case 9 PUBLIC failed' }",
+                "# Case 9: A legacy non-empty ACL without the PostgreSQL-native parser fails closed (F01).",
+                "$qEntry = [pscustomobject]@{ acl='\"my,role=x/y\"=arw/\"own,er\"' }",
+                "$qThrew=$false; try { $null = Resolve-ObjectAclTuples -Entry $qEntry -ObjectLabel 'quoted' } catch { if ($_.Exception.Message -match 'valid PostgreSQL psql executable is required') { $qThrew=$true } else { throw } }",
+                "if (-not $qThrew) { throw 'Case 9 failed: legacy non-empty ACL must fail closed without native psql parsing' }",
                 "# Case 6 & 7: Different grantors and grant-option differences rejected",
                 "$diffGrantor = [pscustomobject]@{ aclTuples=@(New-Tuple 'postgres' 'role' 'finvia_owner' 'SELECT' $false) }",
                 "$baseOne = [pscustomobject]@{ aclTuples=@(New-Tuple 'finvia_owner' 'role' 'finvia_owner' 'SELECT' $false) }",
@@ -991,31 +991,32 @@ public sealed class BackupRestoreVerificationTests
                 "$threw=$false; try { $null = Resolve-ObjectAclTuples -Entry $amb -ObjectLabel 'legacy' } catch { if ($_.Exception.Message -match 'Ambiguous legacy empty ACL') { $threw=$true } }",
                 "if (-not $threw) { throw 'Case 11 failed' }",
                 "# Case 14: Database-level & role-level security differences rejected",
-                "$badDbSec = [pscustomobject]@{ databaseSecurity=[pscustomobject]@{ owner='finvia_owner'; aclTuples=@(New-Tuple 'finvia_owner' 'public' 'PUBLIC' 'CONNECT' $false) } }",
-                "$threw=$false; try { Test-DatabaseAndRoleSecurityInvariants -RestoredSec $badDbSec -ExpectedOwnerRole 'finvia_owner' -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' } catch { $threw=$true }",
+                "$separationStub = [pscustomobject]@{ schemaOwnership=[pscustomobject]@{ owner='finvia_owner'; aclState='explicit'; aclTuples=@((New-Tuple 'finvia_owner' 'role' 'finvia_owner' 'USAGE' $false), (New-Tuple 'finvia_owner' 'role' 'finvia_app' 'USAGE' $false)) }; tables=@(); functions=@(); columnAcls=@(); defaultPrivileges=@(); roleSecurity=[pscustomobject]@{ roles=@([pscustomobject]@{ rolname='finvia_owner'; rolsuper=$false; rolinherit=$false; rolcreaterole=$false; rolcreatedb=$false; rolcanlogin=$true; rolreplication=$false; rolbypassrls=$false }, [pscustomobject]@{ rolname='finvia_app'; rolsuper=$false; rolinherit=$false; rolcreaterole=$false; rolcreatedb=$false; rolcanlogin=$true; rolreplication=$false; rolbypassrls=$false }); roleMemberships=@(); databaseConnectRoles=@([pscustomobject]@{ rolname='finvia_owner'; hasConnect=$true; hasCreate=$true; hasTemp=$true }, [pscustomobject]@{ rolname='finvia_app'; hasConnect=$true; hasCreate=$false; hasTemp=$false }) } }",
+                "$badDbSec = [pscustomobject]@{ databaseSecurity=[pscustomobject]@{ owner='finvia_owner'; aclState='explicit'; aclTuples=@((New-Tuple 'finvia_owner' 'role' 'finvia_owner' 'CONNECT' $false), (New-Tuple 'finvia_owner' 'role' 'finvia_app' 'CONNECT' $false), (New-Tuple 'finvia_owner' 'public' 'PUBLIC' 'CONNECT' $false)) }; schemaOwnership=$separationStub.schemaOwnership; tables=@(); functions=@(); columnAcls=@(); defaultPrivileges=@(); roleSecurity=$separationStub.roleSecurity }",
+                "$threw=$false; try { Test-DatabaseAndRoleSecurityInvariants -RestoredSec $badDbSec -ExpectedOwnerRole 'finvia_owner' -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' } catch { if ($_.Exception.Message -match 'PUBLIC holds privileges') { $threw=$true } else { throw } }",
                 "if (-not $threw) { throw 'Case 14 PUBLIC db failed' }",
-                "$badAppDb = [pscustomobject]@{ databaseSecurity=[pscustomobject]@{ owner='finvia_owner'; aclTuples=@(New-Tuple 'finvia_owner' 'role' 'finvia_app' 'CREATE' $false) } }",
-                "$threw=$false; try { Test-DatabaseAndRoleSecurityInvariants -RestoredSec $badAppDb -ExpectedOwnerRole 'finvia_owner' -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' } catch { $threw=$true }",
+                "$badAppDb = [pscustomobject]@{ databaseSecurity=[pscustomobject]@{ owner='finvia_owner'; aclState='explicit'; aclTuples=@((New-Tuple 'finvia_owner' 'role' 'finvia_owner' 'CONNECT' $false), (New-Tuple 'finvia_owner' 'role' 'finvia_app' 'CONNECT' $false), (New-Tuple 'finvia_owner' 'role' 'finvia_app' 'CREATE' $false)) }; schemaOwnership=$separationStub.schemaOwnership; tables=@(); functions=@(); columnAcls=@(); defaultPrivileges=@(); roleSecurity=$separationStub.roleSecurity }",
+                "$threw=$false; try { Test-DatabaseAndRoleSecurityInvariants -RestoredSec $badAppDb -ExpectedOwnerRole 'finvia_owner' -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' } catch { if ($_.Exception.Message -match 'CREATE or TEMPORARY') { $threw=$true } else { throw } }",
                 "if (-not $threw) { throw 'Case 14 app CREATE db failed' }",
                 "# Case 3, 4, 5, 10: SecurityMetadataMatch rejects missing owner privs, PUBLIC on BackupSnapshot, runtime DELETE, schema/fn/col/defaultPriv diffs, while Case 15 allows single-role legacy PreservedSourcePostHoc",
                 "$baseSec = (Get-Content -LiteralPath '" + rstJsonFile.Replace("'", "''", StringComparison.Ordinal) + "' -Raw | ConvertFrom-Json).securityMetadata",
                 "$legacySingle = (Get-Content -LiteralPath '" + rstJsonFile.Replace("'", "''", StringComparison.Ordinal) + "' -Raw | ConvertFrom-Json).securityMetadata",
-                "$legacySingle.schemaOwnership.owner = 'finvia_test'; $legacySingle.schemaOwnership.acl = '=U/finvia_test,finvia_test=UC/finvia_test'",
+                "$legacySingle.schemaOwnership.owner = 'finvia_test'; $legacySingle.schemaOwnership.aclTuples = @((New-Tuple 'finvia_test' 'public' 'PUBLIC' 'USAGE' $false), (New-Tuple 'finvia_test' 'role' 'finvia_test' 'USAGE' $false), (New-Tuple 'finvia_test' 'role' 'finvia_test' 'CREATE' $false))",
                 "Test-SecurityMetadataMatch -SourceSec $legacySingle -RestoredSec $legacySingle -ExpectedRuntimeRole 'finvia_test' -EvidenceOrigin 'PreservedSourcePostHoc'",
                 "$badPub = (Get-Content -LiteralPath '" + rstJsonFile.Replace("'", "''", StringComparison.Ordinal) + "' -Raw | ConvertFrom-Json).securityMetadata",
-                "$badPub.tables[0].acl = '=r/finvia_owner,finvia_owner=arwdDxtm/finvia_owner'",
+                "$badPub.tables[0].aclTuples += [pscustomobject]@{ grantor='finvia_owner'; granteeKind='public'; grantee='PUBLIC'; privilegeType='SELECT'; isGrantable=$false }",
                 "$threw=$false; try { Test-SecurityMetadataMatch -SourceSec $badPub -RestoredSec $badPub -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' } catch { $threw=$true }",
                 "if (-not $threw) { throw 'Case 4 failed' }",
                 "$noOwner = (Get-Content -LiteralPath '" + rstJsonFile.Replace("'", "''", StringComparison.Ordinal) + "' -Raw | ConvertFrom-Json).securityMetadata",
-                "$noOwner.tables[0].acl = 'finvia_app=arw/finvia_owner'",
+                "$noOwner.tables[0].aclTuples = @($noOwner.tables[0].aclTuples | Where-Object { -not ([string]$_.grantee -ceq 'finvia_owner') })",
                 "$threw=$false; try { Test-SecurityMetadataMatch -SourceSec $noOwner -RestoredSec $noOwner -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' } catch { $threw=$true }",
                 "if (-not $threw) { throw 'Case 3 failed' }",
                 "$badDel = (Get-Content -LiteralPath '" + rstJsonFile.Replace("'", "''", StringComparison.Ordinal) + "' -Raw | ConvertFrom-Json).securityMetadata",
-                "$badDel.tables[1].acl = 'finvia_owner=arwdDxtm/finvia_owner,finvia_app=arwd/finvia_owner'",
+                "$badDel.tables[1].aclTuples += [pscustomobject]@{ grantor='finvia_owner'; granteeKind='role'; grantee='finvia_app'; privilegeType='DELETE'; isGrantable=$false }",
                 "$threw=$false; try { Test-SecurityMetadataMatch -SourceSec $badDel -RestoredSec $badDel -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' } catch { $threw=$true }",
                 "if (-not $threw) { throw 'Case 5 failed' }",
                 "$badDef = (Get-Content -LiteralPath '" + rstJsonFile.Replace("'", "''", StringComparison.Ordinal) + "' -Raw | ConvertFrom-Json).securityMetadata",
-                "$badDef.defaultPrivileges = @([pscustomobject]@{ roleName='finvia_owner'; schemaName='public'; objType='r'; acl='finvia_app=r/finvia_owner' })",
+                "$badDef.defaultPrivileges = @([pscustomobject]@{ roleName='finvia_owner'; schemaName='public'; objType='r'; acl='finvia_app=r/finvia_owner'; aclState='explicit'; aclTuples=@([pscustomobject]@{ grantor='finvia_owner'; granteeKind='role'; grantee='finvia_app'; privilegeType='SELECT'; isGrantable=$false }) })",
                 "$threw=$false; try { Test-SecurityMetadataMatch -SourceSec $baseSec -RestoredSec $badDef -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' } catch { $threw=$true }",
                 "if (-not $threw) { throw 'Case 10 defaultPriv failed' }",
                 "Write-Output 'ACL_MATRIX_OK'"), Encoding.UTF8);
@@ -1863,6 +1864,7 @@ public sealed class BackupRestoreVerificationTests
                 "-Migrations", string.Join(",", CurrentFiveMigrations), "-PgRestorePath", mockPgRestore
             ]);
             Assert.True(snapManExit == 0, $"Snapshot manifest generation failed: {snapManOut}");
+            var snapManSha = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(snapManPath))).ToLowerInvariant();
 
             var (evMismatchJson, _) = BuildValidPostgresEvidenceJson("finvia_test", "finvia_owner", CurrentFiveMigrations, evidenceOrigin: "BackupSnapshot", importedSnapshotId: "00000003-00000099-1");
             var evMismatchPath = Path.Combine(tempDir, "ev-mismatch.json");
@@ -1873,7 +1875,7 @@ public sealed class BackupRestoreVerificationTests
             var (smExit, smOut) = RunScript(restoreScript, [
                 "-BackupPath", dumpFile, "-ManifestPath", snapManPath, "-SourceEvidencePath", evMismatchPath,
                 "-ExpectedSourceDatabase", "finvia_test", "-ExpectedSourceEvidenceSha256", evMismatchSha,
-                "-ExpectedArtifactSha256", dumpSha, "-TargetDatabase", "finvia_ag01_verify_snap",
+                "-ExpectedArtifactSha256", dumpSha, "-ExpectedManifestSha256", snapManSha, "-TargetDatabase", "finvia_ag01_verify_snap",
                 "-ConfirmDisposableRestore", "I_APPROVE_DISPOSABLE_RESTORE_ON_finvia_ag01_verify_snap"
             ]);
             Assert.NotEqual(0, smExit);
@@ -1888,7 +1890,7 @@ public sealed class BackupRestoreVerificationTests
             var (extExit, extOut) = RunScript(restoreScript, [
                 "-BackupPath", dumpFile, "-ManifestPath", snapManPath, "-SourceEvidencePath", evMatchPath,
                 "-ExpectedSourceDatabase", "finvia_test", "-ExpectedSourceEvidenceSha256", evMatchSha,
-                "-ExpectedArtifactSha256", dumpSha, "-TargetDatabase", "finvia_ag01_verify_snap",
+                "-ExpectedArtifactSha256", dumpSha, "-ExpectedManifestSha256", snapManSha, "-TargetDatabase", "finvia_ag01_verify_snap",
                 "-ConfirmDisposableRestore", "I_APPROVE_DISPOSABLE_RESTORE_ON_finvia_ag01_verify_snap",
                 "-PostRestoreEvidenceOutputPath", Path.Combine(tempDir, "inside-source-dir.json")
             ]);
@@ -1909,7 +1911,7 @@ public sealed class BackupRestoreVerificationTests
         }
     }
 
-    private static (string Json, string AggregateSha256) BuildValidPostgresEvidenceJson(
+    internal static (string Json, string AggregateSha256) BuildValidPostgresEvidenceJson(
         string db,
         string owner,
         string[] migrations,
@@ -1925,7 +1927,7 @@ public sealed class BackupRestoreVerificationTests
         (string OldName, string NewName)? replaceTableName = null,
         (string TableName, string Sha256)? overrideTableSha = null,
         string? companyOwnerOverride = null,
-        string? companyAclOverride = null,
+        (string TableName, string Privilege)? extraRuntimeTableTuple = null,
         bool extraColumnAcl = false,
         string? policyQualOverride = null,
         string? triggerDefOverride = null)
@@ -1938,6 +1940,27 @@ public sealed class BackupRestoreVerificationTests
             "sec_role", "sec_role_permission", "sec_session", "sec_user", "sec_user_role",
         };
         var tenantTables = tables.Where(t => t is not ("__EFMigrationsHistory" or "sec_user")).ToArray();
+
+        // The approved separated-role contract, mirrored from provision-postgres-roles.sql / repair-postgres-grants.sql.
+        string[] amendableTables =
+        [
+            "plt_company", "plt_company_period", "plt_statutory_parameter", "plt_statutory_domain_record",
+            "sec_role", "sec_role_permission", "sec_user", "sec_user_role", "sec_session",
+            "plt_sequence", "plt_command_idempotency", "plt_outbox", "plt_audit_chain",
+        ];
+        string[] appendOnlyTables = ["plt_audit_event", "plt_audit_checkpoint"];
+        string[] ownerTablePrivileges = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN"];
+
+        static object AclTuple(string grantor, string granteeKind, string grantee, string privilege, bool grantable) =>
+            new { grantor, granteeKind, grantee, privilegeType = privilege, isGrantable = grantable };
+
+        string[] RuntimeTablePrivileges(string tableName) =>
+            amendableTables.Contains(tableName)
+                ? new[] { "SELECT", "INSERT", "UPDATE" }
+                : appendOnlyTables.Contains(tableName) ? new[] { "SELECT", "INSERT" } : Array.Empty<string>();
+
+        string TableOwner(string tableName) =>
+            tableName == "plt_company" && companyOwnerOverride is not null ? companyOwnerOverride : owner;
 
         var digests = new List<object>();
         var canonicalLines = new List<string>();
@@ -1965,15 +1988,34 @@ public sealed class BackupRestoreVerificationTests
 
         var aggregateSha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", canonicalLines)))).ToLowerInvariant();
 
-        var tableMeta = tables.Select(t => new
+        var tableMeta = tables.Select(t =>
         {
-            tableName = t,
-            owner = t == "plt_company" && companyOwnerOverride is not null ? companyOwnerOverride : owner,
-            rowSecurityEnabled = tenantTables.Contains(t),
-            forceRowSecurity = tenantTables.Contains(t),
-            acl = t == "plt_company" && companyAclOverride is not null
-                ? companyAclOverride
-                : $"{owner}=arwdDxtm/{owner},finvia_app=arw/{owner}",
+            var tableOwner = TableOwner(t);
+            var runtimePrivileges = RuntimeTablePrivileges(t);
+            var tuples = new List<object>();
+            foreach (var p in ownerTablePrivileges)
+            {
+                tuples.Add(AclTuple(tableOwner, "role", tableOwner, p, false));
+            }
+            foreach (var p in runtimePrivileges)
+            {
+                tuples.Add(AclTuple(tableOwner, "role", "finvia_app", p, false));
+            }
+            if (extraRuntimeTableTuple is not null && extraRuntimeTableTuple.Value.TableName == t)
+            {
+                tuples.Add(AclTuple(tableOwner, "role", "finvia_app", extraRuntimeTableTuple.Value.Privilege, false));
+            }
+
+            return new
+            {
+                tableName = t,
+                owner = tableOwner,
+                rowSecurityEnabled = tenantTables.Contains(t),
+                forceRowSecurity = tenantTables.Contains(t),
+                acl = $"{tableOwner}=arwdDxtm/{tableOwner},finvia_app=arw/{tableOwner}",
+                aclState = t == "__EFMigrationsHistory" ? "default" : "explicit",
+                aclTuples = tuples.ToArray(),
+            };
         }).ToArray();
 
         var policies = tenantTables.Select(t => new
@@ -2003,13 +2045,29 @@ public sealed class BackupRestoreVerificationTests
                 identityArgs = "",
                 owner,
                 securityDefiner = false,
-                acl = owner == "finvia_owner" ? $"{owner}=X/{owner},finvia_app=X/{owner}" : $"=X/{owner},{owner}=X/{owner}",
+                acl = $"{owner}=X/{owner},finvia_app=X/{owner}",
+                aclState = "explicit",
+                aclTuples = new[]
+                {
+                    AclTuple(owner, "role", owner, "EXECUTE", false),
+                    AclTuple(owner, "role", "finvia_app", "EXECUTE", false),
+                },
                 definition = "CREATE OR REPLACE FUNCTION public.plt_audit_event_append_only() RETURNS trigger LANGUAGE plpgsql AS $function$ BEGIN RAISE EXCEPTION 'append only'; END; $function$",
             },
         };
 
         var columnAcls = extraColumnAcl
-            ? new object[] { new { tableName = "plt_company", columnName = "name", acl = "finvia_app=r/finvia_test" } }
+            ? new object[]
+            {
+                new
+                {
+                    tableName = "plt_company",
+                    columnName = "name",
+                    acl = "finvia_app=r/finvia_test",
+                    aclState = "explicit",
+                    aclTuples = new[] { AclTuple("finvia_test", "role", "finvia_app", "SELECT", false) },
+                },
+            }
             : Array.Empty<object>();
 
         var payload = new
@@ -2040,13 +2098,120 @@ public sealed class BackupRestoreVerificationTests
             aggregateSha256 = aggregateSha,
             securityMetadata = new
             {
-                schemaOwnership = new { schemaName = "public", owner, acl = $"{owner}=UC/{owner}" },
+                schemaOwnership = new
+                {
+                    schemaName = "public",
+                    owner,
+                    acl = $"{owner}=UC/{owner},finvia_app=U/{owner}",
+                    aclState = "explicit",
+                    aclTuples = new[]
+                    {
+                        AclTuple(owner, "role", owner, "USAGE", false),
+                        AclTuple(owner, "role", owner, "CREATE", false),
+                        AclTuple(owner, "role", "finvia_app", "USAGE", false),
+                    },
+                },
                 tables = tableMeta,
                 columnAcls,
                 functions,
                 defaultPrivileges = Array.Empty<object>(),
                 policies,
                 triggers,
+                databaseSecurity = new
+                {
+                    owner = databaseOwnerOverride ?? owner,
+                    aclState = "explicit",
+                    aclTuples = new[]
+                    {
+                        AclTuple(databaseOwnerOverride ?? owner, "role", owner, "CONNECT", false),
+                        AclTuple(databaseOwnerOverride ?? owner, "role", "finvia_app", "CONNECT", false),
+                    },
+                },
+                roleSecurity = new
+                {
+                    roles = new[]
+                    {
+                        new { rolname = owner, rolsuper = false, rolinherit = false, rolcreaterole = false, rolcreatedb = false, rolcanlogin = true, rolreplication = false, rolbypassrls = false },
+                        new { rolname = "finvia_app", rolsuper = false, rolinherit = false, rolcreaterole = false, rolcreatedb = false, rolcanlogin = true, rolreplication = false, rolbypassrls = false },
+                        new { rolname = "finvia_test", rolsuper = false, rolinherit = true, rolcreaterole = false, rolcreatedb = false, rolcanlogin = true, rolreplication = false, rolbypassrls = false },
+                        new { rolname = "postgres", rolsuper = true, rolinherit = true, rolcreaterole = true, rolcreatedb = true, rolcanlogin = true, rolreplication = true, rolbypassrls = true },
+                    },
+                    roleMemberships = Array.Empty<object>(),
+                    databaseConnectRoles = new[]
+                    {
+                        new { rolname = owner, hasConnect = true, hasCreate = true, hasTemp = true },
+                        new { rolname = "finvia_app", hasConnect = true, hasCreate = false, hasTemp = false },
+                        new { rolname = "finvia_test", hasConnect = false, hasCreate = false, hasTemp = false },
+                    },
+                },
+                objectInventory = new
+                {
+                    relations = tables.Select(t => new { name = t, relkind = "r", owner = TableOwner(t) }).ToArray(),
+                    procedures = new[]
+                    {
+                        new { name = "plt_audit_event_append_only", identityArgs = "", prokind = "f", owner },
+                    },
+                },
+                effectiveTablePrivileges = tables.SelectMany(t =>
+                {
+                    var runtimePrivileges = RuntimeTablePrivileges(t);
+                    return new object[]
+                    {
+                        new
+                        {
+                            tableName = t,
+                            role = "finvia_app",
+                            SELECT = runtimePrivileges.Contains("SELECT"),
+                            INSERT = runtimePrivileges.Contains("INSERT"),
+                            UPDATE = runtimePrivileges.Contains("UPDATE"),
+                            DELETE = false,
+                            TRUNCATE = false,
+                            REFERENCES = false,
+                            TRIGGER = false,
+                            MAINTAIN = false,
+                        },
+                        new
+                        {
+                            tableName = t,
+                            role = owner,
+                            SELECT = true,
+                            INSERT = true,
+                            UPDATE = true,
+                            DELETE = true,
+                            TRUNCATE = true,
+                            REFERENCES = true,
+                            TRIGGER = true,
+                            MAINTAIN = true,
+                        },
+                    };
+                }).ToArray(),
+                effectiveColumnPrivileges = tables.SelectMany(t =>
+                {
+                    var runtimePrivileges = RuntimeTablePrivileges(t);
+                    return new object[]
+                    {
+                        new
+                        {
+                            tableName = t,
+                            columnName = "id",
+                            role = "finvia_app",
+                            SELECT = runtimePrivileges.Contains("SELECT"),
+                            INSERT = runtimePrivileges.Contains("INSERT"),
+                            UPDATE = runtimePrivileges.Contains("UPDATE"),
+                            REFERENCES = false,
+                        },
+                        new
+                        {
+                            tableName = t,
+                            columnName = "id",
+                            role = owner,
+                            SELECT = true,
+                            INSERT = true,
+                            UPDATE = true,
+                            REFERENCES = true,
+                        },
+                    };
+                }).ToArray(),
             },
         };
 
@@ -2191,7 +2356,7 @@ public sealed class BackupRestoreVerificationTests
         File.WriteAllText(path, JsonSerializer.Serialize(obj), new UTF8Encoding(false));
     }
 
-    private static (int ExitCode, string Output) RunScript(string scriptPath, string[] args)
+    internal static (int ExitCode, string Output) RunScript(string scriptPath, string[] args)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -2246,7 +2411,7 @@ public sealed class BackupRestoreVerificationTests
         return (process.ExitCode, stdoutTask.GetAwaiter().GetResult() + Environment.NewLine + stderrTask.GetAwaiter().GetResult());
     }
 
-    private static string FindScriptPath(string fileName)
+    internal static string FindScriptPath(string fileName)
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
         while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "Finvia.slnx")))

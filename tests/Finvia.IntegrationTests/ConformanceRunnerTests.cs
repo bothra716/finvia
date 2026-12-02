@@ -52,25 +52,25 @@ public sealed class ConformanceRunnerTests
             Assert.Contains("Missing TRX evidence", missingOut, StringComparison.Ordinal);
 
             var abortedTrx = Path.Combine(tempDir, "aborted.trx");
-            WriteTrx(abortedTrx, outcome: "Aborted", total: 35, executed: 2, passed: 2, failed: 0, aborted: 1, notExecuted: 0);
+            WriteTrx(abortedTrx, outcome: "Aborted", total: 60, executed: 2, passed: 2, failed: 0, aborted: 1, notExecuted: 0);
             var (abortedExit, abortedOut) = RunAssertTrxEvidence(abortedTrx, separatedRoles: true);
             Assert.NotEqual(0, abortedExit);
             Assert.Contains("expected 'Completed'", abortedOut, StringComparison.Ordinal);
 
             var skippedTrx = Path.Combine(tempDir, "skipped.trx");
-            WriteTrx(skippedTrx, outcome: "Completed", total: 35, executed: 35, passed: 22, failed: 0, aborted: 0, notExecuted: 13);
+            WriteTrx(skippedTrx, outcome: "Completed", total: 60, executed: 60, passed: 44, failed: 0, aborted: 0, notExecuted: 16);
             var (skippedExit, skippedOut) = RunAssertTrxEvidence(skippedTrx, separatedRoles: true);
             Assert.NotEqual(0, skippedExit);
             Assert.Contains("NotExecuted", skippedOut, StringComparison.Ordinal);
 
             var undercountTrx = Path.Combine(tempDir, "undercount.trx");
-            WriteTrx(undercountTrx, outcome: "Completed", total: 30, executed: 30, passed: 30, failed: 0, aborted: 0, notExecuted: 0);
+            WriteTrx(undercountTrx, outcome: "Completed", total: 55, executed: 55, passed: 55, failed: 0, aborted: 0, notExecuted: 0);
             var (undercountExit, undercountOut) = RunAssertTrxEvidence(undercountTrx, separatedRoles: true);
             Assert.NotEqual(0, undercountExit);
-            Assert.Contains("expected exact inventory 35", undercountOut, StringComparison.Ordinal);
+            Assert.Contains("expected exact inventory 60", undercountOut, StringComparison.Ordinal);
 
             var validTrx = Path.Combine(tempDir, "valid.trx");
-            WriteTrx(validTrx, outcome: "Completed", total: 35, executed: 35, passed: 35, failed: 0, aborted: 0, notExecuted: 0);
+            WriteTrx(validTrx, outcome: "Completed", total: 60, executed: 60, passed: 60, failed: 0, aborted: 0, notExecuted: 0);
             var (validExit, validOut) = RunAssertTrxEvidence(validTrx, separatedRoles: true);
             Assert.True(validExit == 0, $"Expected exit code 0 for valid TRX, got {validExit}: {validOut}");
 
@@ -78,9 +78,9 @@ public sealed class ConformanceRunnerTests
             WriteTrx(
                 missingIdentityTrx,
                 outcome: "Completed",
-                total: 35,
-                executed: 35,
-                passed: 35,
+                total: 60,
+                executed: 60,
+                passed: 60,
                 failed: 0,
                 aborted: 0,
                 notExecuted: 0,
@@ -109,19 +109,19 @@ public sealed class ConformanceRunnerTests
         try
         {
             var mismatchTrx = Path.Combine(tempDir, "row-mismatch.trx");
-            WriteTrx(mismatchTrx, outcome: "Completed", total: 35, executed: 35, passed: 35, failed: 0, aborted: 0, notExecuted: 0, rowCountOverride: 10);
+            WriteTrx(mismatchTrx, outcome: "Completed", total: 60, executed: 60, passed: 60, failed: 0, aborted: 0, notExecuted: 0, rowCountOverride: 10);
             var (mismatchExit, mismatchOut) = RunAssertTrxEvidence(mismatchTrx, separatedRoles: true);
             Assert.NotEqual(0, mismatchExit);
-            Assert.Contains("10 result row(s), expected 35", mismatchOut, StringComparison.Ordinal);
+            Assert.Contains("10 result row(s), expected 60", mismatchOut, StringComparison.Ordinal);
 
             var duplicateTrx = Path.Combine(tempDir, "duplicate.trx");
-            WriteTrx(duplicateTrx, outcome: "Completed", total: 35, executed: 35, passed: 35, failed: 0, aborted: 0, notExecuted: 0, duplicateFirstTestId: true);
+            WriteTrx(duplicateTrx, outcome: "Completed", total: 60, executed: 60, passed: 60, failed: 0, aborted: 0, notExecuted: 0, duplicateFirstTestId: true);
             var (duplicateExit, duplicateOut) = RunAssertTrxEvidence(duplicateTrx, separatedRoles: true);
             Assert.NotEqual(0, duplicateExit);
             Assert.Contains("duplicate testId", duplicateOut, StringComparison.Ordinal);
 
             var disallowedTrx = Path.Combine(tempDir, "disallowed-outcome.trx");
-            WriteTrx(disallowedTrx, outcome: "Completed", total: 35, executed: 35, passed: 35, failed: 0, aborted: 0, notExecuted: 0, overrideLastOutcome: "Inconclusive");
+            WriteTrx(disallowedTrx, outcome: "Completed", total: 60, executed: 60, passed: 60, failed: 0, aborted: 0, notExecuted: 0, overrideLastOutcome: "Inconclusive");
             var (disallowedExit, disallowedOut) = RunAssertTrxEvidence(disallowedTrx, separatedRoles: true);
             Assert.NotEqual(0, disallowedExit);
             Assert.Contains("disallowed outcome 'Inconclusive'", disallowedOut, StringComparison.Ordinal);
@@ -149,9 +149,9 @@ public sealed class ConformanceRunnerTests
             WriteTrx(
                 theoryTrx,
                 outcome: "Completed",
-                total: 35,
-                executed: 35,
-                passed: 35,
+                total: 60,
+                executed: 60,
+                passed: 60,
                 failed: 0,
                 aborted: 0,
                 notExecuted: 0,
@@ -180,13 +180,13 @@ public sealed class ConformanceRunnerTests
         try
         {
             var dupExecTrx = Path.Combine(tempDir, "dup-exec.trx");
-            WriteTrx(dupExecTrx, outcome: "Completed", total: 35, executed: 35, passed: 35, failed: 0, aborted: 0, notExecuted: 0, duplicateFirstExecutionId: true);
+            WriteTrx(dupExecTrx, outcome: "Completed", total: 60, executed: 60, passed: 60, failed: 0, aborted: 0, notExecuted: 0, duplicateFirstExecutionId: true);
             var (dupExecExit, dupExecOut) = RunAssertTrxEvidence(dupExecTrx, separatedRoles: true);
             Assert.NotEqual(0, dupExecExit);
             Assert.Contains("duplicate executionId", dupExecOut, StringComparison.Ordinal);
 
             var undefTestTrx = Path.Combine(tempDir, "undef-test.trx");
-            WriteTrx(undefTestTrx, outcome: "Completed", total: 35, executed: 35, passed: 35, failed: 0, aborted: 0, notExecuted: 0, omitLastTestDefinition: true);
+            WriteTrx(undefTestTrx, outcome: "Completed", total: 60, executed: 60, passed: 60, failed: 0, aborted: 0, notExecuted: 0, omitLastTestDefinition: true);
             var (undefExit, undefOut) = RunAssertTrxEvidence(undefTestTrx, separatedRoles: true);
             Assert.NotEqual(0, undefExit);
             Assert.Contains("absent from TestDefinitions", undefOut, StringComparison.Ordinal);

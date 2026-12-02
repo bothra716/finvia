@@ -9,6 +9,14 @@
     - Requires 127.0.0.1:5432 and verifies actual connected server address and port.
     - Requires independently trusted -ExpectedArtifactSha256, verifies source archive and manifest,
       stages a temporary copy and verifies staging SHA-256 immediately before pg_restore (source untouched).
+    - Requires independently trusted -ExpectedManifestSha256 for -VerifyExistingOnly and for BackupSnapshot
+      verification, hashes the manifest bytes once and parses exactly those same bytes (F03).
+    - Refuses -VerifyExistingOnly combined with -RemappedOwner before any external utility runs (F02).
+    - Enforces the approved separated-role contract against complete current security evidence and fails
+      closed: LOGIN/NOINHERIT/NOREPLICATION with no elevated attribute, no role memberships in either
+      direction, no PUBLIC grant on database/schema/table/function, the exact eight-privilege table and
+      column matrices, database CONNECT without CREATE/TEMPORARY, no grant options, no default privileges,
+      no explicit column ACLs, no runtime ownership, and the exact approved relation inventory (F04/F05/F06).
     - Uses parameterized psql variables (-v) with zero SQL string interpolation.
     - Collects full read-only restored evidence via Get-FinviaPostgresBackupEvidence.ps1 and compares
       exact 16-table digest inventory + complete security metadata against -SourceEvidencePath.
@@ -31,6 +39,8 @@ param(
     [Parameter(Mandatory)][string]$ExpectedSourceEvidenceSha256,
 
     [Parameter(Mandatory)][string]$ExpectedArtifactSha256,
+
+    [string]$ExpectedManifestSha256 = '',
 
     [Parameter(Mandatory)][string]$TargetDatabase,
 
@@ -142,6 +152,17 @@ function New-RestrictedStagingDirectory {
     [Finvia.BackupNative.FsGuard]::NewRestrictedDirectoryExclusive($Path)
 }
 
+function Get-BytesSha256Hex {
+    param([byte[]]$Bytes = @())
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return ([System.BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-', '').ToLowerInvariant()
+    }
+    finally {
+        $sha.Dispose()
+    }
+}
+
 function Get-FileSha256Hex {
     param([Parameter(Mandatory)][string]$Path)
     $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -214,117 +235,6 @@ function Test-DigestInventory {
     }
 }
 
-function ConvertFrom-PgAclGrammar {
-    param([Parameter(Mandatory)][string]$AclText)
-
-    function Get-PgPrivilegeName {
-        param([string]$Code)
-        switch -CaseSensitive ($Code) {
-            'a' { return 'INSERT' }
-            'r' { return 'SELECT' }
-            'w' { return 'UPDATE' }
-            'd' { return 'DELETE' }
-            'D' { return 'TRUNCATE' }
-            'x' { return 'REFERENCES' }
-            't' { return 'TRIGGER' }
-            'm' { return 'MAINTAIN' }
-            'X' { return 'EXECUTE' }
-            'U' { return 'USAGE' }
-            'C' { return 'CREATE' }
-            'c' { return 'CONNECT' }
-            'T' { return 'TEMPORARY' }
-            default { return $null }
-        }
-    }
-
-    function Read-PgAclIdent {
-        param([string]$Text, [ref]$Pos, [char[]]$StopChars)
-        $i = $Pos.Value
-        $len = $Text.Length
-        if ($i -lt $len -and $Text[$i] -eq '"') {
-            $i++
-            $sb = New-Object System.Text.StringBuilder
-            while ($i -lt $len) {
-                $ch = $Text[$i]
-                if ($ch -eq '"') {
-                    if (($i + 1) -lt $len -and $Text[$i + 1] -eq '"') {
-                        [void]$sb.Append('"')
-                        $i += 2
-                        continue
-                    }
-                    $i++
-                    break
-                }
-                [void]$sb.Append($ch)
-                $i++
-            }
-            $Pos.Value = $i
-            return $sb.ToString()
-        }
-        $start = $i
-        while ($i -lt $len -and ($StopChars -notcontains $Text[$i])) {
-            $i++
-        }
-        $Pos.Value = $i
-        return $Text.Substring($start, $i - $start)
-    }
-
-    $tuples = New-Object 'System.Collections.Generic.List[object]'
-    $pos = 0
-    $len = $AclText.Length
-    while ($pos -lt $len) {
-        $granteeRaw = Read-PgAclIdent -Text $AclText -Pos ([ref]$pos) -StopChars @('=')
-        if ($pos -ge $len -or $AclText[$pos] -ne '=') {
-            throw "Malformed PostgreSQL ACL item near position $pos in '$AclText'."
-        }
-        $pos++ # skip '='
-        $privStart = $pos
-        while ($pos -lt $len -and $AclText[$pos] -ne '/') {
-            $pos++
-        }
-        if ($pos -ge $len -or $AclText[$pos] -ne '/') {
-            throw "Malformed PostgreSQL ACL privileges near position $pos in '$AclText'."
-        }
-        $privStr = $AclText.Substring($privStart, $pos - $privStart)
-        $pos++ # skip '/'
-        $grantor = Read-PgAclIdent -Text $AclText -Pos ([ref]$pos) -StopChars @(',')
-        if ([string]::IsNullOrEmpty($grantor)) {
-            throw "Malformed PostgreSQL ACL grantor in '$AclText'."
-        }
-        if ($pos -lt $len) {
-            if ($AclText[$pos] -ne ',') {
-                throw "Expected ',' separator in ACL string '$AclText' at position $pos."
-            }
-            $pos++
-        }
-
-        $granteeKind = if ([string]::IsNullOrEmpty($granteeRaw)) { 'public' } else { 'role' }
-        $grantee = if ([string]::IsNullOrEmpty($granteeRaw)) { 'PUBLIC' } else { $granteeRaw }
-
-        for ($j = 0; $j -lt $privStr.Length; $j++) {
-            $code = [string]$privStr[$j]
-            $privName = Get-PgPrivilegeName -Code $code
-            if ($null -eq $privName) {
-                throw "Unsupported PostgreSQL ACL privilege code '$code' in '$AclText'."
-            }
-            $isGrantable = $false
-            if (($j + 1) -lt $privStr.Length -and $privStr[$j + 1] -eq '*') {
-                $isGrantable = $true
-                $j++
-            }
-            $tuples.Add([pscustomobject]@{
-                grantor       = $grantor
-                granteeKind   = $granteeKind
-                grantee       = $grantee
-                privilegeType = $privName
-                isGrantable   = $isGrantable
-            })
-        }
-    }
-
-    return @($tuples | Sort-Object grantor, granteeKind, grantee, privilegeType, isGrantable)
-}
-
 function Resolve-ObjectAclTuples {
     param(
         [Parameter(Mandatory)]$Entry,
@@ -340,8 +250,29 @@ function Resolve-ObjectAclTuples {
     $hasState = ($null -ne $Entry.PSObject.Properties['aclState'])
     $aclState = if ($hasState) { [string]$Entry.aclState } else { '' }
 
+    $knownAclStates = @('', 'default', 'explicit', 'explicit_empty')
+    if ($aclState -cnotin $knownAclStates) {
+        throw "Unrecognized aclState '$aclState' on '$ObjectLabel' (expected default, explicit or explicit_empty)."
+    }
+
     if ($hasTuples) {
+        if ($null -eq $Entry.aclTuples) {
+            throw "Malformed aclTuples (null) on '$ObjectLabel'."
+        }
         if ([string]::IsNullOrWhiteSpace($aclState)) { $aclState = 'explicit' }
+        if ($aclState -ceq 'explicit_empty' -and @($Entry.aclTuples).Count -gt 0) {
+            throw "Contradictory ACL evidence on '$ObjectLabel': aclState='explicit_empty' with $(@($Entry.aclTuples).Count) tuple(s)."
+        }
+        foreach ($tp in @($Entry.aclTuples)) {
+            if ($null -eq $tp -or
+                [string]::IsNullOrWhiteSpace([string]$tp.grantor) -or
+                ([string]$tp.granteeKind -notin @('public', 'role')) -or
+                [string]::IsNullOrWhiteSpace([string]$tp.grantee) -or
+                [string]::IsNullOrWhiteSpace([string]$tp.privilegeType) -or
+                ($null -eq $tp.PSObject.Properties['isGrantable'])) {
+                throw "Malformed ACL tuple on '$ObjectLabel'."
+            }
+        }
         $sorted = @($Entry.aclTuples | Sort-Object grantor, granteeKind, grantee, privilegeType, isGrantable)
         return [pscustomobject]@{ AclState = $aclState; Tuples = $sorted }
     }
@@ -355,9 +286,11 @@ function Resolve-ObjectAclTuples {
         throw "Ambiguous legacy empty ACL on '$ObjectLabel': cannot distinguish NULL/default from explicitly empty '{}' without aclState/aclTuples."
     }
 
-    # Prefer PostgreSQL-native aclitem[] + aclexplode parsing when connected to a real PostgreSQL instance.
-    if (-not [string]::IsNullOrWhiteSpace($PsqlPath) -and (Test-Path -LiteralPath $PsqlPath -PathType Leaf) -and -not [string]::IsNullOrWhiteSpace($env:PGPASSWORD)) {
-        $aclSql = @"
+    if ([string]::IsNullOrWhiteSpace($PsqlPath) -or -not (Test-Path -LiteralPath $PsqlPath -PathType Leaf)) {
+        throw "Cannot canonicalize legacy non-empty ACL on '$ObjectLabel': valid PostgreSQL psql executable is required (fail-closed)."
+    }
+
+    $aclSql = @"
 BEGIN TRANSACTION READ ONLY;
 SET LOCAL finvia.acl_text = :'acl_text';
 SELECT COALESCE(json_agg(json_build_object(
@@ -370,30 +303,48 @@ SELECT COALESCE(json_agg(json_build_object(
 FROM aclexplode(('{' || current_setting('finvia.acl_text') || '}')::aclitem[]) AS a;
 ROLLBACK;
 "@
-        $prevErr = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            $pgOut = $aclSql | & $PsqlPath -X -q -t -A -w -h $PostgresHost -p $PostgresPort -U $AdminUser -d $TargetDatabase -v 'ON_ERROR_STOP=1' -v "acl_text=$aclText" 2>$null
-            $pgExit = $LASTEXITCODE
-        }
-        catch {
-            $pgExit = 1
-            $pgOut = @()
-        }
-        finally {
-            $ErrorActionPreference = $prevErr
-        }
-        if ($pgExit -eq 0) {
-            $jsonLine = @($pgOut | Where-Object { $_ -match '^\[' }) | Select-Object -Last 1
-            if ($jsonLine) {
-                $parsed = @($jsonLine | ConvertFrom-Json | Sort-Object grantor, granteeKind, grantee, privilegeType, isGrantable)
-                return [pscustomobject]@{ AclState = 'legacy_non_empty'; Tuples = $parsed }
-            }
-        }
+    $prevErr = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $pgOut = $aclSql | & $PsqlPath -X -q -t -A -w -h $PostgresHost -p $PostgresPort -U $AdminUser -d $TargetDatabase -v 'ON_ERROR_STOP=1' -v "acl_text=$aclText" 2>&1
+        $pgExit = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevErr
+    }
+    if ($pgExit -ne 0) {
+        throw "PostgreSQL-native legacy ACL canonicalization failed for '$ObjectLabel' (exit $pgExit): $($pgOut -join ' ')"
     }
 
-    $grammarTuples = ConvertFrom-PgAclGrammar -AclText $aclText
-    return [pscustomobject]@{ AclState = 'legacy_non_empty'; Tuples = $grammarTuples }
+    $jsonLine = @($pgOut | Where-Object { ([string]$_).Trim().StartsWith('[') }) | Select-Object -Last 1
+    if ([string]::IsNullOrWhiteSpace($jsonLine)) {
+        throw "PostgreSQL-native legacy ACL canonicalization returned no JSON array for '$ObjectLabel'."
+    }
+    try {
+        $parsedRaw = $jsonLine | ConvertFrom-Json
+    }
+    catch {
+        throw "PostgreSQL-native legacy ACL canonicalization returned invalid JSON for '$ObjectLabel': $($_.Exception.Message)"
+    }
+    if ($null -eq $parsedRaw) {
+        throw "PostgreSQL-native legacy ACL canonicalization returned null JSON for '$ObjectLabel'."
+    }
+    $parsedList = @($parsedRaw)
+    if ($parsedList.Count -eq 0) {
+        throw "PostgreSQL-native legacy ACL canonicalization returned empty tuple set for non-empty ACL on '$ObjectLabel'."
+    }
+    foreach ($tp in $parsedList) {
+        if ($null -eq $tp -or
+            [string]::IsNullOrWhiteSpace([string]$tp.grantor) -or
+            ([string]$tp.granteeKind -notin @('public', 'role')) -or
+            [string]::IsNullOrWhiteSpace([string]$tp.grantee) -or
+            [string]::IsNullOrWhiteSpace([string]$tp.privilegeType) -or
+            ($null -eq $tp.PSObject.Properties['isGrantable'])) {
+            throw "PostgreSQL-native legacy ACL canonicalization returned unexpected tuple shape for '$ObjectLabel'."
+        }
+    }
+    $sorted = @($parsedList | Sort-Object grantor, granteeKind, grantee, privilegeType, isGrantable)
+    return [pscustomobject]@{ AclState = 'legacy_non_empty'; Tuples = $sorted }
 }
 
 function Test-NormalizedAclEquality {
@@ -606,21 +557,53 @@ function Test-DatabaseAndRoleSecurityInvariants {
         [Parameter(Mandatory)]$RestoredSec,
         [Parameter(Mandatory)][string]$ExpectedOwnerRole,
         [Parameter(Mandatory)][string]$ExpectedRuntimeRole,
-        [Parameter(Mandatory)][string]$EvidenceOrigin,
-        [bool]$IsRemappedMode = $false
+        [Parameter(Mandatory)][string]$EvidenceOrigin
     )
 
-    if ($IsRemappedMode -or ($EvidenceOrigin -cne 'BackupSnapshot' -and $ExpectedOwnerRole -ceq $ExpectedRuntimeRole)) {
-        return
+    # The separated-role contract is authoritative for evidence captured from the separated finvia_test
+    # database. Historical PreservedSourcePostHoc evidence keeps its legacy shape and is still validated
+    # for every section it actually carries, but is not held to the separated contract.
+    $requireContract = ($EvidenceOrigin -ceq 'BackupSnapshot')
+
+    $amendableTables = @(
+        'plt_company', 'plt_company_period', 'plt_statutory_parameter', 'plt_statutory_domain_record',
+        'sec_role', 'sec_role_permission', 'sec_user', 'sec_user_role', 'sec_session',
+        'plt_sequence', 'plt_command_idempotency', 'plt_outbox', 'plt_audit_chain'
+    )
+    $appendOnlyTables = @('plt_audit_event', 'plt_audit_checkpoint')
+    $historyTable = '__EFMigrationsHistory'
+    $approvedTables = @($amendableTables + $appendOnlyTables + $historyTable)
+    $tablePrivileges = @('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'MAINTAIN')
+
+    function Get-RequiredPropertyValue {
+        param($Container, [string]$PropertyName, [string]$SectionLabel, [bool]$Mandatory)
+        $prop = $Container.PSObject.Properties[$PropertyName]
+        if ($null -eq $prop -or $null -eq $prop.Value) {
+            if ($Mandatory) {
+                throw "Security evidence is incomplete: '$SectionLabel' is missing from the evidence (fail-closed)."
+            }
+            return $null
+        }
+        return $prop.Value
     }
 
-    $dbSecProp = $RestoredSec.PSObject.Properties['databaseSecurity']
-    if ($dbSecProp -and $null -ne $dbSecProp.Value) {
-        $dbSec = $dbSecProp.Value
+    function Get-EffectivePrivilegeRows {
+        param($Rows, [string]$TableName, [string]$RoleName)
+        return @($Rows | Where-Object { [string]$_.tableName -ceq $TableName -and [string]$_.role -ceq $RoleName })
+    }
+
+    # --- Database-level security ----------------------------------------------------------------
+    $dbSec = Get-RequiredPropertyValue -Container $RestoredSec -PropertyName 'databaseSecurity' -SectionLabel 'databaseSecurity' -Mandatory $requireContract
+    if ($null -ne $dbSec) {
         if ([string]$dbSec.owner -cne $ExpectedOwnerRole) {
             throw "Database owner invariant failed: expected '$ExpectedOwnerRole', actual '$($dbSec.owner)'."
         }
-        $dbTuples = @($dbSec.aclTuples)
+        $dbAclStateProp = $dbSec.PSObject.Properties['aclState']
+        $dbAclState = if ($null -ne $dbAclStateProp) { [string]$dbSec.aclState } else { '' }
+        if ($requireContract -and $dbAclState -ceq 'default') {
+            throw "Database ACL invariant failed: database ACL is still the default, so PUBLIC retains CONNECT/TEMPORARY."
+        }
+        $dbTuples = @(if ($null -ne $dbSec.PSObject.Properties['aclTuples'] -and $null -ne $dbSec.aclTuples) { $dbSec.aclTuples })
         if (@($dbTuples | Where-Object { $_.granteeKind -ceq 'public' }).Count -gt 0) {
             throw "Database ACL invariant failed: PUBLIC holds privileges on target database."
         }
@@ -630,26 +613,243 @@ function Test-DatabaseAndRoleSecurityInvariants {
         if ($badAppDbPrivs.Count -gt 0) {
             throw "Database ACL invariant failed: runtime role '$ExpectedRuntimeRole' holds CREATE or TEMPORARY privilege on database."
         }
+        if ($requireContract) {
+            foreach ($connectRole in @($ExpectedOwnerRole, $ExpectedRuntimeRole)) {
+                if (@($dbTuples | Where-Object {
+                            $_.granteeKind -ceq 'role' -and $_.grantee -ceq $connectRole -and $_.privilegeType -ceq 'CONNECT'
+                        }).Count -eq 0) {
+                    throw "Database ACL invariant failed: role '$connectRole' does not hold CONNECT on the target database."
+                }
+            }
+        }
     }
 
-    $roleSecProp = $RestoredSec.PSObject.Properties['roleSecurity']
-    if ($roleSecProp -and $null -ne $roleSecProp.Value) {
-        $roleSec = $roleSecProp.Value
+    # --- Cluster role attributes and memberships ------------------------------------------------
+    $roleSec = Get-RequiredPropertyValue -Container $RestoredSec -PropertyName 'roleSecurity' -SectionLabel 'roleSecurity' -Mandatory $requireContract
+    if ($null -ne $roleSec) {
+        $roleRows = @(if ($null -ne $roleSec.PSObject.Properties['roles'] -and $null -ne $roleSec.roles) { $roleSec.roles })
         foreach ($rn in @($ExpectedOwnerRole, $ExpectedRuntimeRole)) {
-            $rObj = @($roleSec.roles | Where-Object { $_.rolname -ceq $rn }) | Select-Object -First 1
+            $rObj = @($roleRows | Where-Object { $_.rolname -ceq $rn }) | Select-Object -First 1
             if ($null -eq $rObj) {
                 throw "Cluster role invariant failed: expected role '$rn' not found."
             }
-            if ([bool]$rObj.rolsuper -or [bool]$rObj.rolcreatedb -or [bool]$rObj.rolcreaterole -or [bool]$rObj.rolbypassrls) {
-                throw "Cluster role invariant failed: role '$rn' holds elevated privilege (SUPERUSER/CREATEDB/CREATEROLE/BYPASSRLS)."
+            if ([bool]$rObj.rolsuper -or [bool]$rObj.rolcreatedb -or [bool]$rObj.rolcreaterole -or [bool]$rObj.rolbypassrls -or [bool]$rObj.rolreplication) {
+                throw "Cluster role invariant failed: role '$rn' holds elevated privilege (SUPERUSER/CREATEDB/CREATEROLE/BYPASSRLS/REPLICATION)."
+            }
+            if ($requireContract) {
+                if (-not [bool]$rObj.rolcanlogin) {
+                    throw "Cluster role invariant failed: role '$rn' does not hold LOGIN."
+                }
+                if ([bool]$rObj.rolinherit) {
+                    throw "Cluster role invariant failed: role '$rn' must be NOINHERIT."
+                }
             }
         }
-        $badMembership = @($roleSec.roleMemberships | Where-Object {
-                $_.member -ceq $ExpectedRuntimeRole -and $_.role -in @($ExpectedOwnerRole, 'postgres')
+
+        $memberships = @(if ($null -ne $roleSec.PSObject.Properties['roleMemberships'] -and $null -ne $roleSec.roleMemberships) {
+            $roleSec.roleMemberships
+        })
+
+        $badMembership = @($memberships | Where-Object {
+                ($_.member -ceq $ExpectedRuntimeRole -and $_.role -in @($ExpectedOwnerRole, 'postgres')) -or
+                ($_.member -ceq $ExpectedOwnerRole -and $_.role -ceq $ExpectedRuntimeRole)
             })
         if ($badMembership.Count -gt 0) {
-            throw "Cluster role invariant failed: runtime role '$ExpectedRuntimeRole' is a member of '$($badMembership[0].role)'."
+            throw "Cluster role invariant failed: unexpected role membership '$($badMembership[0].member)' -> '$($badMembership[0].role)'."
         }
+
+        if ($requireContract) {
+            $anyMembership = @($memberships | Where-Object {
+                    $_.member -in @($ExpectedOwnerRole, $ExpectedRuntimeRole) -or $_.role -in @($ExpectedOwnerRole, $ExpectedRuntimeRole)
+                })
+            if ($anyMembership.Count -gt 0) {
+                throw "Cluster role invariant failed: role membership exists in either direction ('$($anyMembership[0].member)' -> '$($anyMembership[0].role)'); the approved roles hold no memberships."
+            }
+
+            $connectRows = @(Get-RequiredPropertyValue -Container $roleSec -PropertyName 'databaseConnectRoles' -SectionLabel 'roleSecurity.databaseConnectRoles' -Mandatory $true)
+            foreach ($rn in @($ExpectedOwnerRole, $ExpectedRuntimeRole)) {
+                $connectRow = @($connectRows | Where-Object { $_.rolname -ceq $rn }) | Select-Object -First 1
+                if ($null -eq $connectRow) {
+                    throw "Database privilege invariant failed: no effective database privileges were recorded for role '$rn'."
+                }
+                if (-not [bool]$connectRow.hasConnect) {
+                    throw "Database privilege invariant failed: role '$rn' cannot connect to the target database."
+                }
+            }
+            $appConnectRow = @($connectRows | Where-Object { $_.rolname -ceq $ExpectedRuntimeRole }) | Select-Object -First 1
+            if ([bool]$appConnectRow.hasCreate) {
+                throw "Database privilege invariant failed: runtime role '$ExpectedRuntimeRole' can create schemas in the database."
+            }
+            if ([bool]$appConnectRow.hasTemp) {
+                throw "Database privilege invariant failed: runtime role '$ExpectedRuntimeRole' can create temporary objects."
+            }
+        }
+    }
+
+    if (-not $requireContract) {
+        return
+    }
+
+    # --- Schema ownership and ACL ---------------------------------------------------------------
+    $schemaSec = Get-RequiredPropertyValue -Container $RestoredSec -PropertyName 'schemaOwnership' -SectionLabel 'schemaOwnership' -Mandatory $true
+    if ([string]$schemaSec.owner -cne $ExpectedOwnerRole) {
+        throw "Schema owner invariant failed: expected '$ExpectedOwnerRole', actual '$($schemaSec.owner)'."
+    }
+    $schemaTuples = @(if ($null -ne $schemaSec.PSObject.Properties['aclTuples'] -and $null -ne $schemaSec.aclTuples) { $schemaSec.aclTuples })
+    if (@($schemaTuples | Where-Object { $_.granteeKind -ceq 'public' }).Count -gt 0) {
+        throw "Schema ACL invariant failed: PUBLIC holds privileges on schema 'public'."
+    }
+    if (@($schemaTuples | Where-Object { $_.granteeKind -ceq 'role' -and $_.grantee -ceq $ExpectedRuntimeRole -and $_.privilegeType -ceq 'USAGE' }).Count -eq 0) {
+        throw "Schema ACL invariant failed: runtime role '$ExpectedRuntimeRole' cannot use schema 'public'."
+    }
+    if (@($schemaTuples | Where-Object { $_.granteeKind -ceq 'role' -and $_.grantee -ceq $ExpectedRuntimeRole -and $_.privilegeType -ceq 'CREATE' }).Count -gt 0) {
+        throw "Schema ACL invariant failed: runtime role '$ExpectedRuntimeRole' can create objects in schema 'public'."
+    }
+
+    # --- Functions: exactly the append-only guard, no PUBLIC EXECUTE ---------------------------
+    $functions = @(if ($null -ne $RestoredSec.PSObject.Properties['functions'] -and $null -ne $RestoredSec.functions) { $RestoredSec.functions })
+    if ($functions.Count -ne 1 -or [string]$functions[0].functionName -cne 'plt_audit_event_append_only') {
+        throw "Function inventory invariant failed: expected exactly 'plt_audit_event_append_only', actual [$(@($functions | ForEach-Object { [string]$_.functionName }) -join ', ')]."
+    }
+    if ([string]$functions[0].owner -cne $ExpectedOwnerRole) {
+        throw "Function owner invariant failed: 'plt_audit_event_append_only' is owned by '$($functions[0].owner)', expected '$ExpectedOwnerRole'."
+    }
+    $fnAclStateProp = $functions[0].PSObject.Properties['aclState']
+    if ($null -eq $fnAclStateProp -or [string]$functions[0].aclState -ceq 'default') {
+        throw "Function ACL invariant failed: the append-only trigger function ACL is still the default, so PUBLIC may hold EXECUTE."
+    }
+    $fnTuples = @(if ($null -ne $functions[0].PSObject.Properties['aclTuples'] -and $null -ne $functions[0].aclTuples) { $functions[0].aclTuples })
+    if (@($fnTuples | Where-Object { $_.granteeKind -ceq 'public' }).Count -gt 0) {
+        throw "Function ACL invariant failed: PUBLIC holds EXECUTE on the append-only trigger function."
+    }
+    if (@($fnTuples | Where-Object { $_.granteeKind -ceq 'role' -and $_.grantee -ceq $ExpectedRuntimeRole -and $_.privilegeType -ceq 'EXECUTE' }).Count -eq 0) {
+        throw "Function ACL invariant failed: runtime role '$ExpectedRuntimeRole' cannot execute the append-only trigger function."
+    }
+
+    # --- Relation inventory ----------------------------------------------------------------------
+    # Scope: the collector enumerates relkind r (table), p (partitioned table), v (view),
+    # m (materialized view), f (foreign table) and S (sequence) in schema public. Indexes, TOAST
+    # relations and composite types are NOT enumerated and are therefore not claimed as inspected.
+    $inventory = Get-RequiredPropertyValue -Container $RestoredSec -PropertyName 'objectInventory' -SectionLabel 'objectInventory' -Mandatory $true
+    $relations = @(if ($null -ne $inventory.PSObject.Properties['relations'] -and $null -ne $inventory.relations) { $inventory.relations })
+    $unexpectedRelKinds = @($relations | Where-Object { [string]$_.relkind -cne 'r' })
+    if ($unexpectedRelKinds.Count -gt 0) {
+        throw "Object inventory invariant failed: unexpected relation class '$($unexpectedRelKinds[0].relkind)' for '$($unexpectedRelKinds[0].name)' in schema public (only ordinary tables are approved)."
+    }
+    $relationNames = @($relations | ForEach-Object { [string]$_.name } | Sort-Object)
+    $approvedSorted = @($approvedTables | Sort-Object)
+    if ($relations.Count -ne $approvedSorted.Count) {
+        throw "Object inventory invariant failed: expected $($approvedSorted.Count) relations in schema public, actual $($relations.Count) [$($relationNames -join ', ')] (indexes and TOAST objects are not enumerated)."
+    }
+    for ($i = 0; $i -lt $approvedSorted.Count; $i++) {
+        if ($relationNames[$i] -cne $approvedSorted[$i]) {
+            throw "Object inventory invariant failed: expected '$($approvedSorted[$i])', actual '$($relationNames[$i])'."
+        }
+    }
+    $wrongOwners = @($relations | Where-Object { [string]$_.owner -cne $ExpectedOwnerRole })
+    if ($wrongOwners.Count -gt 0) {
+        throw "Object inventory invariant failed: relation '$($wrongOwners[0].name)' is owned by '$($wrongOwners[0].owner)', expected '$ExpectedOwnerRole'."
+    }
+    $procedures = @(if ($null -ne $inventory.PSObject.Properties['procedures'] -and $null -ne $inventory.procedures) { $inventory.procedures })
+    if ($procedures.Count -ne 1 -or [string]$procedures[0].name -cne 'plt_audit_event_append_only' -or [string]$procedures[0].prokind -cne 'f') {
+        throw "Object inventory invariant failed: expected exactly one ordinary function 'plt_audit_event_append_only' in schema public, actual [$(@($procedures | ForEach-Object { [string]$_.name }) -join ', ')]."
+    }
+    if ([string]$procedures[0].owner -cne $ExpectedOwnerRole) {
+        throw "Object inventory invariant failed: function 'plt_audit_event_append_only' is owned by '$($procedures[0].owner)', expected '$ExpectedOwnerRole'."
+    }
+
+    # --- Exact effective privilege matrix --------------------------------------------------------
+    $effectiveRows = @(Get-RequiredPropertyValue -Container $RestoredSec -PropertyName 'effectiveTablePrivileges' -SectionLabel 'effectiveTablePrivileges' -Mandatory $true)
+    $strayEffective = @($effectiveRows | Where-Object { $approvedTables -notcontains [string]$_.tableName })
+    if ($strayEffective.Count -gt 0) {
+        throw "Effective privilege matrix invariant failed: unexpected relation '$($strayEffective[0].tableName)' in the collected privilege inventory."
+    }
+    foreach ($tbl in $approvedTables) {
+        $appRows = @(Get-EffectivePrivilegeRows -Rows $effectiveRows -TableName $tbl -RoleName $ExpectedRuntimeRole)
+        if ($appRows.Count -ne 1) {
+            throw "Effective privilege matrix invariant failed: expected exactly one privilege row for '$ExpectedRuntimeRole' on '$tbl', actual $($appRows.Count)."
+        }
+        $ownerRows = @(Get-EffectivePrivilegeRows -Rows $effectiveRows -TableName $tbl -RoleName $ExpectedOwnerRole)
+        if ($ownerRows.Count -ne 1) {
+            throw "Effective privilege matrix invariant failed: expected exactly one privilege row for '$ExpectedOwnerRole' on '$tbl', actual $($ownerRows.Count)."
+        }
+        foreach ($priv in $tablePrivileges) {
+            $expected = (($amendableTables -contains $tbl) -and ($priv -in @('SELECT', 'INSERT', 'UPDATE'))) -or
+                        (($appendOnlyTables -contains $tbl) -and ($priv -in @('SELECT', 'INSERT')))
+            if ($null -eq $appRows[0].PSObject.Properties[$priv]) {
+                throw "Effective privilege matrix invariant failed: privilege '$priv' was not collected for '$tbl'."
+            }
+            if ([bool]$appRows[0].$priv -ne $expected) {
+                throw "Effective privilege matrix invariant failed: '$tbl'/'$priv' expected $expected for '$ExpectedRuntimeRole', actual $([bool]$appRows[0].$priv)."
+            }
+            if (-not [bool]$ownerRows[0].$priv) {
+                throw "Effective privilege matrix invariant failed: '$tbl'/'$priv' is missing for '$ExpectedOwnerRole'."
+            }
+        }
+    }
+
+    # --- Effective column privileges --------------------------------------------------------------
+    $columnRows = @(Get-RequiredPropertyValue -Container $RestoredSec -PropertyName 'effectiveColumnPrivileges' -SectionLabel 'effectiveColumnPrivileges' -Mandatory $true)
+    if ($columnRows.Count -eq 0) {
+        throw "Effective column privilege invariant failed: no column privileges were collected."
+    }
+    foreach ($colRow in $columnRows) {
+        if ([string]$colRow.role -cne $ExpectedRuntimeRole) {
+            continue
+        }
+        $colTable = [string]$colRow.tableName
+        foreach ($colPriv in @('SELECT', 'INSERT', 'UPDATE', 'REFERENCES')) {
+            $expected = (($amendableTables -contains $colTable) -and ($colPriv -in @('SELECT', 'INSERT', 'UPDATE'))) -or
+                        (($appendOnlyTables -contains $colTable) -and ($colPriv -in @('SELECT', 'INSERT')))
+            if ($null -eq $colRow.PSObject.Properties[$colPriv]) {
+                throw "Effective column privilege invariant failed: privilege '$colPriv' was not collected for '$colTable'."
+            }
+            if ([bool]$colRow.$colPriv -ne $expected) {
+                throw "Effective column privilege invariant failed: '$colTable.$($colRow.columnName)'/'$colPriv' expected $expected for '$ExpectedRuntimeRole', actual $([bool]$colRow.$colPriv)."
+            }
+        }
+    }
+
+    # --- Explicit column ACLs, default privileges, grant options -------------------------------
+    $columnAcls = @(if ($null -ne $RestoredSec.PSObject.Properties['columnAcls'] -and $null -ne $RestoredSec.columnAcls) { $RestoredSec.columnAcls })
+    if ($columnAcls.Count -gt 0) {
+        throw "Column ACL invariant failed: explicit column-level ACLs exist on '$($columnAcls[0].tableName).$($columnAcls[0].columnName)'."
+    }
+
+    $defaultPrivileges = @(if ($null -ne $RestoredSec.PSObject.Properties['defaultPrivileges'] -and $null -ne $RestoredSec.defaultPrivileges) { $RestoredSec.defaultPrivileges })
+    $badDefaults = @($defaultPrivileges | Where-Object { [string]$_.roleName -in @($ExpectedOwnerRole, $ExpectedRuntimeRole) })
+    if ($badDefaults.Count -gt 0) {
+        throw "Default privilege invariant failed: default privileges exist for '$($badDefaults[0].roleName)' in schema '$($badDefaults[0].schemaName)'."
+    }
+
+    $tableTuples = @()
+    $tableList = @(if ($null -ne $RestoredSec.PSObject.Properties['tables'] -and $null -ne $RestoredSec.tables) { $RestoredSec.tables })
+    foreach ($tblEntry in $tableList) {
+        if ($null -ne $tblEntry.PSObject.Properties['aclTuples'] -and $null -ne $tblEntry.aclTuples) {
+            $tableTuples += @($tblEntry.aclTuples)
+        }
+        if ([string]$tblEntry.owner -ceq $ExpectedRuntimeRole) {
+            throw "Ownership invariant failed: runtime role '$ExpectedRuntimeRole' owns table '$($tblEntry.tableName)'."
+        }
+    }
+    $allAclTuples = @($schemaTuples + $fnTuples + $tableTuples)
+    $runtimeGrantOptions = @($allAclTuples | Where-Object { $_.isGrantable -and $_.granteeKind -ceq 'role' -and $_.grantee -ceq $ExpectedRuntimeRole })
+    if ($runtimeGrantOptions.Count -gt 0) {
+        throw "Grant option invariant failed: runtime role '$ExpectedRuntimeRole' holds '$($runtimeGrantOptions[0].privilegeType)' WITH GRANT OPTION."
+    }
+    $delegatedGrantOptions = @($allAclTuples | Where-Object { $_.isGrantable -and [string]$_.grantor -cne [string]$_.grantee })
+    if ($delegatedGrantOptions.Count -gt 0) {
+        throw "Grant option invariant failed: delegated grant option '$($delegatedGrantOptions[0].grantor)' -> '$($delegatedGrantOptions[0].grantee)' on '$($delegatedGrantOptions[0].privilegeType)'."
+    }
+
+    if ($null -ne $dbSec -and [string]$dbSec.owner -ceq $ExpectedRuntimeRole) {
+        throw "Ownership invariant failed: runtime role '$ExpectedRuntimeRole' owns the database."
+    }
+    if ([string]$schemaSec.owner -ceq $ExpectedRuntimeRole) {
+        throw "Ownership invariant failed: runtime role '$ExpectedRuntimeRole' owns schema 'public'."
+    }
+    if ([string]$functions[0].owner -ceq $ExpectedRuntimeRole) {
+        throw "Ownership invariant failed: runtime role '$ExpectedRuntimeRole' owns 'plt_audit_event_append_only'."
     }
 }
 
@@ -687,6 +887,7 @@ function Test-PostRestoreVerification {
         [Parameter(Mandatory)]$Manifest,
         [Parameter(Mandatory)][string]$ExpectedDatabase,
         [Parameter(Mandatory)][string]$ExpectedRuntimeRole,
+        [string]$ExpectedOwnerRole = '',
         [bool]$IsRemappedMode = $false
     )
 
@@ -755,12 +956,18 @@ function Test-PostRestoreVerification {
         -AdminUser $AdminUser `
         -TargetDatabase $ExpectedDatabase
 
+    $ownerForInvariants = if ([string]::IsNullOrWhiteSpace($ExpectedOwnerRole)) {
+        [string]$SourceEvidence.connection.databaseOwner
+    }
+    else {
+        $ExpectedOwnerRole
+    }
+
     Test-DatabaseAndRoleSecurityInvariants `
         -RestoredSec $RestoredEvidence.securityMetadata `
-        -ExpectedOwnerRole ([string]$SourceEvidence.connection.databaseOwner) `
+        -ExpectedOwnerRole $ownerForInvariants `
         -ExpectedRuntimeRole $ExpectedRuntimeRole `
-        -EvidenceOrigin ([string]$SourceEvidence.evidenceOrigin) `
-        -IsRemappedMode $IsRemappedMode
+        -EvidenceOrigin ([string]$SourceEvidence.evidenceOrigin)
 }
 
 if ($PostgresHost -ne '127.0.0.1' -or $PostgresPort -ne 5432 -or $ExpectedServerAddr -ne '127.0.0.1') {
@@ -781,6 +988,18 @@ if ($ExpectedArtifactSha256 -notmatch '^[0-9a-fA-F]{64}$') {
     throw "ExpectedArtifactSha256 must be a 64-character SHA-256 hex string."
 }
 $expectedShaNormalized = $ExpectedArtifactSha256.ToLowerInvariant()
+
+if (-not [string]::IsNullOrWhiteSpace($ExpectedManifestSha256) -and $ExpectedManifestSha256 -cnotmatch '^[0-9a-fA-F]{64}$') {
+    throw "ExpectedManifestSha256 must be a 64-character SHA-256 hex string."
+}
+$expectedManifestShaNormalized = if ([string]::IsNullOrWhiteSpace($ExpectedManifestSha256)) { '' } else { $ExpectedManifestSha256.ToLowerInvariant() }
+
+# F02: a remapped-owner restore always targets a database this run creates. Verifying an existing database
+# with a remapped owner would suppress the owner and ACL comparisons that give the verification meaning,
+# so refuse the combination before any external utility (psql, createdb, pg_restore) is invoked.
+if ($VerifyExistingOnly -and $RemappedOwner) {
+    throw "Refusing -VerifyExistingOnly combined with -RemappedOwner: existing-database verification requires the original owner and ACL evidence."
+}
 
 $authToken = if ($VerifyExistingOnly) { $ConfirmExistingVerify } else { $ConfirmDisposableRestore }
 Assert-DisposableRestoreTarget -DatabaseName $TargetDatabase -AuthorizationToken $authToken -IsVerifyExistingOnly ([bool]$VerifyExistingOnly)
@@ -806,7 +1025,15 @@ if ([string]$sourceEvidence.format -cne 'finvia-postgres-evidence-v1') {
     throw "Unexpected source evidence format '$($sourceEvidence.format)'."
 }
 
-$manifest = ([System.IO.File]::ReadAllText($ManifestPath, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
+# Read the manifest bytes once, hash exactly those bytes, and parse those same bytes. The trusted
+# manifest hash is required for -VerifyExistingOnly and for BackupSnapshot verification once the evidence
+# origin is known, so this comparison always covers the bytes that were actually parsed.
+if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
+    throw "Missing manifest file at '$ManifestPath'."
+}
+$manifestBytes = [System.IO.File]::ReadAllBytes($ManifestPath)
+$actualManifestSha = Get-BytesSha256Hex -Bytes $manifestBytes
+$manifest = ([System.Text.Encoding]::UTF8.GetString($manifestBytes)) | ConvertFrom-Json
 if ([string]$manifest.provider -ne 'PostgreSql') {
     throw "Expected PostgreSql manifest, found '$($manifest.provider)'."
 }
@@ -821,6 +1048,14 @@ if ([string]$sourceEvidence.evidenceOrigin -cne [string]$manifest.evidenceOrigin
 }
 if ([string]$sourceEvidence.evidenceOrigin -notin @('PreservedSourcePostHoc', 'BackupSnapshot')) {
     throw "Unsupported evidenceOrigin '$($sourceEvidence.evidenceOrigin)'."
+}
+
+$manifestShaRequired = ($VerifyExistingOnly -or [string]$sourceEvidence.evidenceOrigin -ceq 'BackupSnapshot')
+if ($manifestShaRequired -and [string]::IsNullOrWhiteSpace($expectedManifestShaNormalized)) {
+    throw "ExpectedManifestSha256 is required for -VerifyExistingOnly and for BackupSnapshot verification; supply the independently trusted manifest SHA-256."
+}
+if (-not [string]::IsNullOrWhiteSpace($expectedManifestShaNormalized) -and $actualManifestSha -cne $expectedManifestShaNormalized) {
+    throw "Manifest SHA-256 '$actualManifestSha' does not match trusted ExpectedManifestSha256 '$expectedManifestShaNormalized'."
 }
 
 $srcSnapProp = $sourceEvidence.connection.PSObject.Properties['importedSnapshotId']
@@ -1061,6 +1296,7 @@ try {
         -Manifest $manifest `
         -ExpectedDatabase $TargetDatabase `
         -ExpectedRuntimeRole $ExpectedRuntimeRole `
+        -ExpectedOwnerRole $expectedDbOwner `
         -IsRemappedMode ([bool]$RemappedOwner)
 
     if ($VerifyExistingOnly) {

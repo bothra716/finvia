@@ -13,6 +13,14 @@
       canonical aclexplode privilege tuples with granteeKind='public'|'role'), column ACLs,
       default privileges, RLS/FORCE RLS flags, full policy definitions, audit trigger/function
       definitions, and current databaseSecurity/roleSecurity posture.
+    - Effective privilege evidence: per-table has_table_privilege for SELECT, INSERT, UPDATE, DELETE,
+      TRUNCATE, REFERENCES, TRIGGER and MAINTAIN, and per-column has_column_privilege for SELECT,
+      INSERT, UPDATE and REFERENCES, both for finvia_owner and finvia_app.
+
+    Object inventory scope: 'objectInventory.relations' enumerates schema public for relkind r (ordinary
+    table), p (partitioned table), v (view), m (materialized view), f (foreign table) and S (sequence).
+    Indexes, TOAST relations, composite types, domains, extensions and event triggers are NOT enumerated
+    by this collector and are therefore not claimed as inspected by the verifier.
 
     Schema compatibility: emits format 'finvia-postgres-evidence-v1' with backward-compatible
     additive fields (aclState, aclTuples, databaseSecurity, roleSecurity). Legacy v1 files
@@ -439,6 +447,7 @@ SELECT json_build_object(
                     'rolcreaterole', r.rolcreaterole,
                     'rolcreatedb', r.rolcreatedb,
                     'rolcanlogin', r.rolcanlogin,
+                    'rolreplication', r.rolreplication,
                     'rolbypassrls', r.rolbypassrls
                 ) ORDER BY r.rolname)
                 FROM pg_roles r
@@ -457,10 +466,78 @@ SELECT json_build_object(
                 JOIN pg_roles r ON r.oid = am.roleid
                 JOIN pg_roles m ON m.oid = am.member
                 JOIN pg_roles g ON g.oid = am.grantor
-                WHERE r.rolname IN ('finvia_owner', 'finvia_app', 'finvia_test', 'postgres')
-                   OR m.rolname IN ('finvia_owner', 'finvia_app', 'finvia_test', 'postgres')
+            ), '[]'::json),
+            'databaseConnectRoles', COALESCE((
+                SELECT json_agg(json_build_object(
+                    'rolname', r.rolname,
+                    'hasConnect', has_database_privilege(r.rolname, current_database(), 'CONNECT'),
+                    'hasCreate', has_database_privilege(r.rolname, current_database(), 'CREATE'),
+                    'hasTemp', has_database_privilege(r.rolname, current_database(), 'TEMPORARY')
+                ) ORDER BY r.rolname)
+                FROM pg_roles r
+                WHERE r.rolname NOT LIKE 'pg_%' AND NOT r.rolsuper
             ), '[]'::json)
-        )
+        ),
+        'objectInventory', json_build_object(
+            'relations', COALESCE((
+                SELECT json_agg(json_build_object(
+                    'name', c.relname,
+                    'relkind', c.relkind::text,
+                    'owner', pg_get_userbyid(c.relowner)
+                ) ORDER BY c.relname, c.relkind::text)
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+            ), '[]'::json),
+            'procedures', COALESCE((
+                SELECT json_agg(json_build_object(
+                    'name', p.proname,
+                    'identityArgs', pg_get_function_identity_arguments(p.oid),
+                    'prokind', p.prokind::text,
+                    'owner', pg_get_userbyid(p.proowner)
+                ) ORDER BY p.proname, pg_get_function_identity_arguments(p.oid))
+                FROM pg_proc p
+                JOIN pg_namespace n ON n.oid = p.pronamespace
+                WHERE n.nspname = 'public'
+            ), '[]'::json)
+        ),
+        'effectiveTablePrivileges', COALESCE((
+            SELECT json_agg(json_build_object(
+                'tableName', c.relname,
+                'role', r.rolname,
+                'SELECT', has_table_privilege(r.rolname, format('public.%I', c.relname), 'SELECT'),
+                'INSERT', has_table_privilege(r.rolname, format('public.%I', c.relname), 'INSERT'),
+                'UPDATE', has_table_privilege(r.rolname, format('public.%I', c.relname), 'UPDATE'),
+                'DELETE', has_table_privilege(r.rolname, format('public.%I', c.relname), 'DELETE'),
+                'TRUNCATE', has_table_privilege(r.rolname, format('public.%I', c.relname), 'TRUNCATE'),
+                'REFERENCES', has_table_privilege(r.rolname, format('public.%I', c.relname), 'REFERENCES'),
+                'TRIGGER', has_table_privilege(r.rolname, format('public.%I', c.relname), 'TRIGGER'),
+                'MAINTAIN', has_table_privilege(r.rolname, format('public.%I', c.relname), 'MAINTAIN')
+            ) ORDER BY c.relname, r.rolname)
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_roles r ON r.rolname IN ('finvia_owner', 'finvia_app')
+            WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+        ), '[]'::json),
+        'effectiveColumnPrivileges', COALESCE((
+            SELECT json_agg(json_build_object(
+                'tableName', c.relname,
+                'columnName', a.attname,
+                'role', r.rolname,
+                'SELECT', has_column_privilege(r.rolname, format('public.%I', c.relname), a.attname, 'SELECT'),
+                'INSERT', has_column_privilege(r.rolname, format('public.%I', c.relname), a.attname, 'INSERT'),
+                'UPDATE', has_column_privilege(r.rolname, format('public.%I', c.relname), a.attname, 'UPDATE'),
+                'REFERENCES', has_column_privilege(r.rolname, format('public.%I', c.relname), a.attname, 'REFERENCES')
+            ) ORDER BY c.relname, a.attnum, r.rolname)
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_roles r ON r.rolname IN ('finvia_owner', 'finvia_app')
+            WHERE n.nspname = 'public'
+              AND c.relkind IN ('r', 'p')
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+        ), '[]'::json)
     )
 )::text;
 
