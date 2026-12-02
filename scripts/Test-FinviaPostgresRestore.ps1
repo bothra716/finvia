@@ -520,7 +520,7 @@ function Test-SecurityMetadataMatch {
         $srcCols = @($SourceSec.columnAcls | Sort-Object tableName, columnName)
         $rstCols = @($RestoredSec.columnAcls | Sort-Object tableName, columnName)
         if ($srcCols.Count -ne $rstCols.Count) {
-            throw "Column ACL count mismatch: source=$($srcCols.Count) restored=$($rstCols.Count)."
+            throw "Column ACL mismatch (count): source=$($srcCols.Count) restored=$($rstCols.Count)."
         }
         for ($i = 0; $i -lt $srcCols.Count; $i++) {
             $sc = $srcCols[$i]; $rc = $rstCols[$i]
