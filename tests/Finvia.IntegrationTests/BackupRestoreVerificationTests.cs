@@ -22,7 +22,19 @@ namespace Finvia.IntegrationTests;
 /// </summary>
 public sealed class BackupRestoreVerificationTests
 {
-    private static readonly string[] WrongMigrationIds = ["20261130122056_InitialCreate", "20261130999999_WrongMigration"];
+    private static readonly string[] HistoricalThreeMigrations =
+    [
+        "20261130122056_InitialCreate",
+        "20261130130343_AddAuditCheckpoint",
+        "20261130134050_AddStatutoryParameterRangeChecks",
+    ];
+    private static readonly string[] WrongMigrationIds =
+    [
+        "20261130122056_InitialCreate",
+        "20261130130343_AddAuditCheckpoint",
+        "20261130999999_WrongMigration",
+    ];
+    private static readonly string[] UnsupportedTwoMigrations = ["20261130122056_InitialCreate", "20261130130343_AddAuditCheckpoint"];
     private static readonly string[] PolicyRolesFinviaApp = ["finvia_app"];
     [SkippableFact]
     public async Task Sqlite_consistent_point_backup_with_wal_roundtrips_with_identical_logical_checksum_and_audit_chain()
@@ -408,12 +420,13 @@ public sealed class BackupRestoreVerificationTests
         try
         {
             var manifestPath = Path.Combine(tempDir, "pg.manifest.json");
-            var migrations = new[] { "20261130122056_InitialCreate", "20261130130343_AddAuditCheckpoint" };
+            var migrations = HistoricalThreeMigrations;
             var (baseSourceJson, baseAggregate) = BuildValidPostgresEvidenceJson(
                 db: "finvia_restore_check",
                 owner: "finvia_test",
-                migrations: migrations);
-            WriteForgedV2Manifest(manifestPath, "PostgreSql", "finvia_restore_check", "synthetic.dump", 1024, new string('A', 64), 10, migrations, baseAggregate, "2026-12-01T00:00:00.000000Z");
+                migrations: migrations,
+                evidenceOrigin: "PreservedSourcePostHoc");
+            WriteForgedV2Manifest(manifestPath, "PostgreSql", "finvia_restore_check", "synthetic.dump", 1024, new string('A', 64), 10, migrations, baseAggregate, "2026-12-01T00:00:00.000000Z", "PreservedSourcePostHoc");
 
             var sourceEvidencePath = Path.Combine(tempDir, "source-evidence.json");
             File.WriteAllText(sourceEvidencePath, baseSourceJson, Encoding.UTF8);
@@ -430,7 +443,7 @@ public sealed class BackupRestoreVerificationTests
                     $"$evAst = [System.Management.Automation.Language.Parser]::ParseFile('{evidenceScriptPath}', [ref]$null, [ref]$null)",
                     "foreach ($fnName in @('Get-ExpectedM1Tables', 'Get-Sha256HexFromString')) { $fn = $evAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
                     $"$rsAst = [System.Management.Automation.Language.Parser]::ParseFile('{restoreScriptPath}', [ref]$null, [ref]$null)",
-                    "foreach ($fnName in @('ConvertTo-CanonicalMetadataJson', 'Test-DigestInventory', 'Test-SecurityMetadataMatch', 'Test-PostRestoreVerification')) { $fn = $rsAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
+                    "foreach ($fnName in @('ConvertTo-CanonicalMetadataJson', 'Test-SupportedMigrationProfile', 'Test-DigestInventory', 'Test-SecurityMetadataMatch', 'Test-PostRestoreVerification')) { $fn = $rsAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
                     $"$m = (Get-Content -LiteralPath '{manifestPath.Replace("'", "''", StringComparison.Ordinal)}' -Raw) | ConvertFrom-Json",
                     $"$src = (Get-Content -LiteralPath '{sourceEvidencePath.Replace("'", "''", StringComparison.Ordinal)}' -Raw) | ConvertFrom-Json",
                     $"$rst = (Get-Content -LiteralPath '{verifyFile.Replace("'", "''", StringComparison.Ordinal)}' -Raw) | ConvertFrom-Json",
@@ -443,11 +456,17 @@ public sealed class BackupRestoreVerificationTests
             var (okExit, okOut) = RunVerify(validJson);
             Assert.True(okExit == 0, $"Expected valid verification to pass: {okOut}");
 
-            // 2. Wrong migration ID fails even though count = 2.
+            // 1b. Database owner mismatch fails.
+            var (dbOwnJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, databaseOwnerOverride: "postgres");
+            var (dbOwnExit, dbOwnOut) = RunVerify(dbOwnJson);
+            Assert.NotEqual(0, dbOwnExit);
+            Assert.Contains("Database owner mismatch", dbOwnOut, StringComparison.Ordinal);
+
+            // 2. Unsupported migration profile fails.
             var (wrongMigJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: WrongMigrationIds);
             var (migExit, migOut) = RunVerify(wrongMigJson);
             Assert.NotEqual(0, migExit);
-            Assert.Contains("Migration set mismatch", migOut, StringComparison.Ordinal);
+            Assert.Contains("unsupported migration profile", migOut, StringComparison.Ordinal);
 
             // 3. Missing table digest (15 instead of 16) fails.
             var (missingDigestJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, dropTableDigest: "plt_company");
@@ -533,16 +552,24 @@ public sealed class BackupRestoreVerificationTests
             File.WriteAllBytes(backupPath, backupBytes);
             var trustedSha = Convert.ToHexString(SHA256.HashData(backupBytes)).ToLowerInvariant();
 
-            var migrations = new[] { "20261130122056_InitialCreate", "20261130130343_AddAuditCheckpoint" };
-            var (sourceJson, aggregateSha) = BuildValidPostgresEvidenceJson("finvia_restore_check", "finvia_test", migrations);
-            var (restoredValidJson, _) = BuildValidPostgresEvidenceJson("finvia_ag01_verify_e2e", "finvia_test", migrations);
-            var (restoredBadJson, _) = BuildValidPostgresEvidenceJson("finvia_ag01_verify_e2e", "finvia_test", migrations, overrideTableSha: ("plt_company", new string('e', 64)));
+            var migrations = HistoricalThreeMigrations;
+            var (sourceJson, aggregateSha) = BuildValidPostgresEvidenceJson("finvia_restore_check", "finvia_test", migrations, evidenceOrigin: "PreservedSourcePostHoc");
+            var (restoredValidJson, _) = BuildValidPostgresEvidenceJson("finvia_ag01_verify_e2e", "finvia_test", migrations, evidenceOrigin: "BackupSnapshot");
+            var (restoredBadJson, _) = BuildValidPostgresEvidenceJson("finvia_ag01_verify_e2e", "finvia_test", migrations, evidenceOrigin: "BackupSnapshot", overrideTableSha: ("plt_company", new string('e', 64)));
 
             var sourceEvidencePath = Path.Combine(tempDir, "source-evidence.json");
-            File.WriteAllText(sourceEvidencePath, sourceJson, Encoding.UTF8);
+            var sourceEvidenceBytes = Encoding.UTF8.GetBytes(sourceJson);
+            File.WriteAllBytes(sourceEvidencePath, sourceEvidenceBytes);
+            var trustedSourceEvidenceSha = Convert.ToHexString(SHA256.HashData(sourceEvidenceBytes)).ToLowerInvariant();
 
             var manifestPath = Path.Combine(tempDir, "source.manifest.json");
-            WriteForgedV2Manifest(manifestPath, "PostgreSql", "finvia_restore_check", "source.dump", backupBytes.Length, trustedSha, 10, migrations, aggregateSha, "2026-12-01T00:00:00.000000Z");
+            WriteForgedV2Manifest(manifestPath, "PostgreSql", "finvia_restore_check", "source.dump", backupBytes.Length, trustedSha, 10, migrations, aggregateSha, "2026-12-01T00:00:00.000000Z", "PreservedSourcePostHoc");
+
+            var mismatchOriginManifestPath = Path.Combine(tempDir, "mismatch-origin.manifest.json");
+            WriteForgedV2Manifest(mismatchOriginManifestPath, "PostgreSql", "finvia_restore_check", "source.dump", backupBytes.Length, trustedSha, 10, migrations, aggregateSha, "2026-12-01T00:00:00.000000Z", "BackupSnapshot");
+
+            var unsupportedMigManifestPath = Path.Combine(tempDir, "unsupported-mig.manifest.json");
+            WriteForgedV2Manifest(unsupportedMigManifestPath, "PostgreSql", "finvia_restore_check", "source.dump", backupBytes.Length, trustedSha, 10, UnsupportedTwoMigrations, aggregateSha, "2026-12-01T00:00:00.000000Z", "PreservedSourcePostHoc");
 
             var restoredValidSingleLine = JsonSerializer.Serialize(JsonDocument.Parse(restoredValidJson).RootElement);
             var restoredBadSingleLine = JsonSerializer.Serialize(JsonDocument.Parse(restoredBadJson).RootElement);
@@ -579,9 +606,17 @@ public sealed class BackupRestoreVerificationTests
                 "$AllArgs = $args\r\n" +
                 $"Add-Content -LiteralPath '{callLogPath.Replace("'", "''", StringComparison.Ordinal)}' -Value ('PSQL ' + ($AllArgs -join ' '))\r\n" +
                 "$joined = $AllArgs -join ' '\r\n" +
+                "if (($joined -match '(^|\\s)-c\\s+') -and ($joined -match \":['`\"]?target_db\")) {\r\n" +
+                "  Write-Error 'FIX-01 regression: psql variable substitution is not supported with -c.'\r\n" +
+                "  exit 1\r\n" +
+                "}\r\n" +
                 "if ($joined -match '(^|\\s)-d\\s+postgres(\\s|$)') {\r\n" +
+                "  if ($joined -notmatch '(^|\\s)-f\\s+') {\r\n" +
+                "    Write-Error 'FIX-01 regression: preflight must supply SQL via -f.'\r\n" +
+                "    exit 1\r\n" +
+                "  }\r\n" +
                 "  if ([string]::IsNullOrEmpty($env:FINVIA_MOCK_PREFLIGHT_LINE)) {\r\n" +
-                "    Write-Output 'postgres|postgres|127.0.0.1|5432|0'\r\n" +
+                "    Write-Output 'postgres|postgres|127.0.0.1|5432|0|1'\r\n" +
                 "  } else {\r\n" +
                 "    Write-Output $env:FINVIA_MOCK_PREFLIGHT_LINE\r\n" +
                 "  }\r\n" +
@@ -610,6 +645,9 @@ public sealed class BackupRestoreVerificationTests
             (int Exit, string Out, string Calls) RunEndToEnd(
                 string targetDb = "finvia_ag01_verify_e2e",
                 string expectedSha = "",
+                string expectedSourceDb = "finvia_restore_check",
+                string expectedSourceEvSha = "",
+                string customManifestPath = "",
                 string preflightLine = "",
                 bool failPgRestore = false,
                 bool badEvidence = false)
@@ -620,6 +658,8 @@ public sealed class BackupRestoreVerificationTests
                 }
 
                 var shaToPass = string.IsNullOrEmpty(expectedSha) ? trustedSha : expectedSha;
+                var evShaToPass = string.IsNullOrEmpty(expectedSourceEvSha) ? trustedSourceEvidenceSha : expectedSourceEvSha;
+                var manToPass = string.IsNullOrEmpty(customManifestPath) ? manifestPath : customManifestPath;
                 var envSetup = string.Join("; ",
                     $"$env:FINVIA_MOCK_PREFLIGHT_LINE = '{preflightLine}'",
                     $"$env:FINVIA_MOCK_PGRESTORE_FAIL = '{(failPgRestore ? "1" : "0")}'",
@@ -632,8 +672,10 @@ public sealed class BackupRestoreVerificationTests
                     "$pw = ConvertTo-SecureString 'mock-admin-secret' -AsPlainText -Force",
                     $"& '{restoreScript}' " +
                     $"-BackupPath '{backupPath.Replace("'", "''", StringComparison.Ordinal)}' " +
-                    $"-ManifestPath '{manifestPath.Replace("'", "''", StringComparison.Ordinal)}' " +
+                    $"-ManifestPath '{manToPass.Replace("'", "''", StringComparison.Ordinal)}' " +
                     $"-SourceEvidencePath '{sourceEvidencePath.Replace("'", "''", StringComparison.Ordinal)}' " +
+                    $"-ExpectedSourceDatabase '{expectedSourceDb}' " +
+                    $"-ExpectedSourceEvidenceSha256 '{evShaToPass}' " +
                     $"-ExpectedArtifactSha256 '{shaToPass}' " +
                     $"-TargetDatabase '{targetDb}' " +
                     $"-ConfirmDisposableRestore 'I_APPROVE_DISPOSABLE_RESTORE_ON_{targetDb}' " +
@@ -653,19 +695,42 @@ public sealed class BackupRestoreVerificationTests
             Assert.True(shaOut.Replace("\r", string.Empty, StringComparison.Ordinal).Replace("\n", string.Empty, StringComparison.Ordinal).Contains("does not match trusted ExpectedArtifactSha256", StringComparison.Ordinal), $"Unexpected shaOut: {shaOut}");
             Assert.DoesNotContain("CREATEDB", shaCalls, StringComparison.Ordinal);
             Assert.DoesNotContain("PSQL", shaCalls, StringComparison.Ordinal);
-            Assert.DoesNotContain("POSTGRES_RESTORE_VERIFIED", shaOut, StringComparison.Ordinal);
+
+            // 1b. Source evidence SHA mismatch stops before any DB operations.
+            var (evShaExit, evShaOut, evShaCalls) = RunEndToEnd(expectedSourceEvSha: new string('0', 64));
+            Assert.NotEqual(0, evShaExit);
+            Assert.True(evShaOut.Replace("\r", string.Empty, StringComparison.Ordinal).Replace("\n", string.Empty, StringComparison.Ordinal).Contains("does not match trusted ExpectedSourceEvidenceSha256", StringComparison.Ordinal), $"Unexpected evShaOut: {evShaOut}");
+            Assert.DoesNotContain("CREATEDB", evShaCalls, StringComparison.Ordinal);
+
+            // 1c. Evidence origin mismatch stops before any DB operations.
+            var (orgExit, orgOut, orgCalls) = RunEndToEnd(customManifestPath: mismatchOriginManifestPath);
+            Assert.NotEqual(0, orgExit);
+            Assert.Contains("Evidence origin mismatch", orgOut, StringComparison.Ordinal);
+            Assert.DoesNotContain("CREATEDB", orgCalls, StringComparison.Ordinal);
+
+            // 1d. Unsupported migration profile stops before any DB operations.
+            var (unsupExit, unsupOut, unsupCalls) = RunEndToEnd(customManifestPath: unsupportedMigManifestPath);
+            Assert.NotEqual(0, unsupExit);
+            Assert.Contains("unsupported migration profile", unsupOut, StringComparison.Ordinal);
+            Assert.DoesNotContain("CREATEDB", unsupCalls, StringComparison.Ordinal);
 
             // 2. Wrong server/port/identity stops before createdb.
-            var (srvExit, srvOut, srvCalls) = RunEndToEnd(preflightLine: "postgres|postgres|10.0.0.5|5432|0");
+            var (srvExit, srvOut, srvCalls) = RunEndToEnd(preflightLine: "postgres|postgres|10.0.0.5|5432|0|1");
             Assert.NotEqual(0, srvExit);
             Assert.True(srvOut.Contains("Unexpected server endpoint", StringComparison.Ordinal), $"Unexpected srvOut: {srvOut}");
             Assert.DoesNotContain("CREATEDB", srvCalls, StringComparison.Ordinal);
 
             // 3. Existing target database stops before createdb / pg_restore.
-            var (existExit, existOut, existCalls) = RunEndToEnd(preflightLine: "postgres|postgres|127.0.0.1|5432|1");
+            var (existExit, existOut, existCalls) = RunEndToEnd(preflightLine: "postgres|postgres|127.0.0.1|5432|1|1");
             Assert.NotEqual(0, existExit);
             Assert.Contains("existing database", existOut, StringComparison.Ordinal);
             Assert.DoesNotContain("CREATEDB", existCalls, StringComparison.Ordinal);
+
+            // 3b. Missing expected owner role stops before createdb.
+            var (roleExit, roleOut, roleCalls) = RunEndToEnd(preflightLine: "postgres|postgres|127.0.0.1|5432|0|0");
+            Assert.NotEqual(0, roleExit);
+            Assert.Contains("does not exist in PostgreSQL cluster", roleOut, StringComparison.Ordinal);
+            Assert.DoesNotContain("CREATEDB", roleCalls, StringComparison.Ordinal);
 
             // 4. Failed pg_restore cannot emit success marker.
             var (failExit, failOut, _) = RunEndToEnd(failPgRestore: true);
@@ -679,12 +744,81 @@ public sealed class BackupRestoreVerificationTests
             Assert.Contains("Per-table logical digest mismatch", badEvOut, StringComparison.Ordinal);
             Assert.DoesNotContain("POSTGRES_RESTORE_VERIFIED", badEvOut, StringComparison.Ordinal);
 
-            // 6. Full valid end-to-end mocked orchestration succeeds cleanly.
+            // 6. Full valid end-to-end mocked orchestration succeeds cleanly and passes -O finvia_test.
             var (okExit, okOut, okCalls) = RunEndToEnd();
             Assert.True(okExit == 0, $"Expected mocked end-to-end orchestration to succeed: {okOut}");
             Assert.Contains($"POSTGRES_RESTORE_VERIFIED: db=finvia_ag01_verify_e2e artifactSha256={trustedSha} aggregateSha256={aggregateSha}", okOut, StringComparison.Ordinal);
             Assert.Contains("CREATEDB", okCalls, StringComparison.Ordinal);
+            Assert.Contains("-O finvia_test finvia_ag01_verify_e2e", okCalls, StringComparison.Ordinal);
             Assert.Contains("PGRESTORE", okCalls, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [SkippableFact]
+    public void Get_FinviaPostgresBackupEvidence_fails_closed_without_super_or_bypassrls_or_row_security_off()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "PowerShell 5.1 evidence script requires Windows.");
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"finvia-pg-rls-guard-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var mockPsqlScript = Path.Combine(tempDir, "psql-ev-mock.ps1");
+            File.WriteAllText(mockPsqlScript,
+                "Get-Content -LiteralPath $env:FINVIA_MOCK_EV_JSON_FILE -Raw | Write-Output\r\n" +
+                "exit 0\r\n",
+                Encoding.UTF8);
+
+            var mockPsql = Path.Combine(tempDir, "psql.cmd");
+            File.WriteAllText(mockPsql,
+                "@echo off\r\n" +
+                "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0psql-ev-mock.ps1\" %*\r\n" +
+                "exit /b %ERRORLEVEL%\r\n",
+                Encoding.ASCII);
+
+            var evidenceScript = FindScriptPath("Get-FinviaPostgresBackupEvidence.ps1").Replace("'", "''", StringComparison.Ordinal);
+
+            (int Exit, string Out) RunCollectorWithPayload(bool rolSuper, bool rolBypassRls, string rowSecurity, string txReadOnly)
+            {
+                var (json, _) = BuildValidPostgresEvidenceJson(
+                    db: "finvia_restore_check",
+                    owner: "finvia_test",
+                    migrations: HistoricalThreeMigrations,
+                    rolSuper: rolSuper,
+                    rolBypassRls: rolBypassRls,
+                    rowSecurity: rowSecurity,
+                    txReadOnly: txReadOnly);
+                var payloadFile = Path.Combine(tempDir, $"payload-{Guid.NewGuid():N}.json");
+                File.WriteAllText(payloadFile, JsonSerializer.Serialize(JsonDocument.Parse(json).RootElement), Encoding.UTF8);
+
+                var outFile = Path.Combine(tempDir, $"out-{Guid.NewGuid():N}.json");
+                var runPs1 = Path.Combine(tempDir, $"run-ev-{Guid.NewGuid():N}.ps1");
+                File.WriteAllText(runPs1, string.Join(Environment.NewLine,
+                    "$ErrorActionPreference = 'Stop'",
+                    $"$env:FINVIA_MOCK_EV_JSON_FILE = '{payloadFile.Replace("'", "''", StringComparison.Ordinal)}'",
+                    $"& '{evidenceScript}' -Database 'finvia_restore_check' -OutputPath '{outFile.Replace("'", "''", StringComparison.Ordinal)}' -PgUser 'postgres' -PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}'"), Encoding.UTF8);
+                return RunScript(runPs1, Array.Empty<string>());
+            }
+
+            var (noPrivExit, noPrivOut) = RunCollectorWithPayload(rolSuper: false, rolBypassRls: false, rowSecurity: "off", txReadOnly: "on");
+            Assert.NotEqual(0, noPrivExit);
+            Assert.Contains("lacks rolsuper and rolbypassrls", noPrivOut, StringComparison.Ordinal);
+
+            var (rlsOnExit, rlsOnOut) = RunCollectorWithPayload(rolSuper: false, rolBypassRls: true, rowSecurity: "on", txReadOnly: "on");
+            Assert.NotEqual(0, rlsOnExit);
+            Assert.Contains("Expected row_security=off", rlsOnOut, StringComparison.Ordinal);
+
+            var (rwExit, rwOut) = RunCollectorWithPayload(rolSuper: true, rolBypassRls: false, rowSecurity: "off", txReadOnly: "off");
+            Assert.NotEqual(0, rwExit);
+            Assert.Contains("Transaction was not read-only", rwOut, StringComparison.Ordinal);
         }
         finally
         {
@@ -699,6 +833,12 @@ public sealed class BackupRestoreVerificationTests
         string db,
         string owner,
         string[] migrations,
+        string evidenceOrigin = "PreservedSourcePostHoc",
+        string? databaseOwnerOverride = null,
+        bool rolSuper = true,
+        bool rolBypassRls = true,
+        string rowSecurity = "off",
+        string txReadOnly = "on",
         string? dropTableDigest = null,
         string? duplicateTableDigest = null,
         (string OldName, string NewName)? replaceTableName = null,
@@ -794,19 +934,23 @@ public sealed class BackupRestoreVerificationTests
         var payload = new
         {
             format = "finvia-postgres-evidence-v1",
-            evidenceOrigin = "PreservedSourcePostHoc",
+            evidenceOrigin,
             capturedAtUtc = "2026-12-01T00:00:00.0000000+00:00",
             connection = new
             {
                 currentDatabase = db,
+                databaseOwner = databaseOwnerOverride ?? owner,
                 currentUser = "postgres",
                 sessionUser = "postgres",
+                rolsuper = rolSuper,
+                rolbypassrls = rolBypassRls,
+                rowSecurity,
                 serverAddr = "127.0.0.1",
                 serverPort = 5432,
                 serverVersion = "18.0",
                 timeZone = "UTC",
                 clientEncoding = "UTF8",
-                transactionReadOnly = "on",
+                transactionReadOnly = txReadOnly,
                 transactionIsolation = "repeatable read",
             },
             migrations,
@@ -919,7 +1063,8 @@ public sealed class BackupRestoreVerificationTests
         int archiveEntryCount,
         string[] migrations,
         string logicalDataChecksum,
-        string backupCreatedAtUtc)
+        string backupCreatedAtUtc,
+        string evidenceOrigin = "BackupSnapshot")
     {
         var normalizedArtifactSha = artifactSha256.ToUpperInvariant();
         var normalizedLogicalChecksum = logicalDataChecksum.ToUpperInvariant();
@@ -932,7 +1077,7 @@ public sealed class BackupRestoreVerificationTests
         sb.Append(Tok("schemaVersion")).Append(Tok("finvia-backup-manifest-v2"));
         sb.Append(Tok("provider")).Append(Tok(provider));
         sb.Append(Tok("databaseIdentity")).Append(Tok(dbIdentity));
-        sb.Append(Tok("evidenceOrigin")).Append(Tok("BackupSnapshot"));
+        sb.Append(Tok("evidenceOrigin")).Append(Tok(evidenceOrigin));
         sb.Append(Tok("artifactFileName")).Append(Tok(fileName));
         sb.Append(Tok("artifactSizeBytes")).Append(Tok(sizeBytes.ToString(CultureInfo.InvariantCulture)));
         sb.Append(Tok("artifactSha256")).Append(Tok(normalizedArtifactSha));
@@ -949,7 +1094,7 @@ public sealed class BackupRestoreVerificationTests
             schemaVersion = "finvia-backup-manifest-v2",
             provider,
             databaseIdentity = dbIdentity,
-            evidenceOrigin = "BackupSnapshot",
+            evidenceOrigin,
             artifactFileName = fileName,
             artifactSizeBytes = sizeBytes,
             artifactSha256 = normalizedArtifactSha,

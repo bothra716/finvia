@@ -175,12 +175,17 @@ SET LOCAL client_encoding = 'UTF8';
 SET LOCAL DateStyle = 'ISO, YMD';
 SET LOCAL bytea_output = 'hex';
 SET LOCAL default_transaction_read_only = on;
+SET LOCAL row_security = off;
 
 SELECT json_build_object(
     'connection', json_build_object(
         'currentDatabase', current_database(),
+        'databaseOwner', (SELECT pg_get_userbyid(d.datdba) FROM pg_database d WHERE d.datname = current_database()),
         'currentUser', current_user,
         'sessionUser', session_user,
+        'rolsuper', (SELECT r.rolsuper FROM pg_roles r WHERE r.rolname = current_user),
+        'rolbypassrls', (SELECT r.rolbypassrls FROM pg_roles r WHERE r.rolname = current_user),
+        'rowSecurity', current_setting('row_security'),
         'serverAddr', COALESCE(host(inet_server_addr()), ''),
         'serverPort', COALESCE(inet_server_port(), 0),
         'serverVersion', current_setting('server_version'),
@@ -343,6 +348,15 @@ COMMIT;
         if ([int]$payload.connection.serverPort -ne $ExpectedServerPort) {
             throw "Connected server port '$($payload.connection.serverPort)' does not match expected '$ExpectedServerPort'."
         }
+        if ([string]::IsNullOrWhiteSpace($payload.connection.databaseOwner)) {
+            throw "Evidence collection did not return databaseOwner."
+        }
+        if ((-not ([bool]$payload.connection.rolsuper)) -and (-not ([bool]$payload.connection.rolbypassrls))) {
+            throw "Connected role '$($payload.connection.currentUser)' lacks rolsuper and rolbypassrls; refusing potentially RLS-filtered evidence."
+        }
+        if ($payload.connection.rowSecurity -cne 'off') {
+            throw "Expected row_security=off during evidence collection, got '$($payload.connection.rowSecurity)'."
+        }
         if ($payload.connection.transactionReadOnly -ne 'on') {
             throw "Transaction was not read-only ('$($payload.connection.transactionReadOnly)')."
         }
@@ -351,6 +365,9 @@ COMMIT;
         }
         if ($payload.connection.timeZone -ne 'UTC') {
             throw "Transaction TimeZone was not UTC ('$($payload.connection.timeZone)')."
+        }
+        if ($payload.connection.clientEncoding -cne 'UTF8') {
+            throw "Transaction client_encoding was not UTF8 ('$($payload.connection.clientEncoding)')."
         }
 
         $expectedTables = Get-ExpectedM1Tables

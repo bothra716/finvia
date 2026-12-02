@@ -26,6 +26,10 @@ param(
 
     [Parameter(Mandatory)][string]$SourceEvidencePath,
 
+    [Parameter(Mandatory)][string]$ExpectedSourceDatabase,
+
+    [Parameter(Mandatory)][string]$ExpectedSourceEvidenceSha256,
+
     [Parameter(Mandatory)][string]$ExpectedArtifactSha256,
 
     [Parameter(Mandatory)][string]$TargetDatabase,
@@ -298,6 +302,33 @@ function Test-SecurityMetadataMatch {
     }
 }
 
+function Test-SupportedMigrationProfile {
+    param(
+        [Parameter(Mandatory)]$Migrations,
+        [Parameter(Mandatory)][string]$Label
+    )
+
+    $actual = @($Migrations | ForEach-Object { [string]$_ } | Sort-Object -Unique)
+    $historical3 = @(
+        '20261130122056_InitialCreate',
+        '20261130130343_AddAuditCheckpoint',
+        '20261130134050_AddStatutoryParameterRangeChecks'
+    ) | Sort-Object
+    $current5 = @(
+        '20261130122056_InitialCreate',
+        '20261130130343_AddAuditCheckpoint',
+        '20261130134050_AddStatutoryParameterRangeChecks',
+        '20261201131502_AddSessionFamilyId',
+        '20261201134444_AddCommandIdempotencyRequestHash'
+    ) | Sort-Object
+
+    $actualJoined = $actual -join ','
+    if (($actualJoined -ceq ($historical3 -join ',')) -or ($actualJoined -ceq ($current5 -join ','))) {
+        return
+    }
+    throw "$Label contains unsupported migration profile: [$actualJoined]."
+}
+
 function Test-PostRestoreVerification {
     param(
         [Parameter(Mandatory)]$RestoredEvidence,
@@ -311,6 +342,18 @@ function Test-PostRestoreVerification {
     if ([string]$RestoredEvidence.connection.currentDatabase -cne $ExpectedDatabase) {
         throw "Post-restore database identity mismatch: expected '$ExpectedDatabase', actual '$($RestoredEvidence.connection.currentDatabase)'."
     }
+
+    if (-not $IsRemappedMode) {
+        $expectedDbOwner = [string]$SourceEvidence.connection.databaseOwner
+        $actualDbOwner = [string]$RestoredEvidence.connection.databaseOwner
+        if ([string]::IsNullOrWhiteSpace($expectedDbOwner) -or $actualDbOwner -cne $expectedDbOwner) {
+            throw "Database owner mismatch: expected '$expectedDbOwner', actual '$actualDbOwner'."
+        }
+    }
+
+    Test-SupportedMigrationProfile -Migrations $SourceEvidence.migrations -Label 'SourceEvidence'
+    Test-SupportedMigrationProfile -Migrations $Manifest.migrations -Label 'Manifest'
+    Test-SupportedMigrationProfile -Migrations $RestoredEvidence.migrations -Label 'RestoredEvidence'
 
     $manifestMigs = @($Manifest.migrations | ForEach-Object { [string]$_ } | Sort-Object -Unique)
     $sourceMigs = @($SourceEvidence.migrations | ForEach-Object { [string]$_ } | Sort-Object -Unique)
@@ -352,6 +395,14 @@ if ($PostgresHost -ne '127.0.0.1' -or $PostgresPort -ne 5432 -or $ExpectedServer
 if ($AdminUser -notmatch '^[a-zA-Z0-9_]+$') {
     throw "Invalid PostgreSQL admin user '$AdminUser'."
 }
+if ($ExpectedSourceDatabase -notmatch '^[a-zA-Z0-9_]+$') {
+    throw "Invalid ExpectedSourceDatabase identifier '$ExpectedSourceDatabase'."
+}
+if ($ExpectedSourceEvidenceSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+    throw "ExpectedSourceEvidenceSha256 must be a 64-character SHA-256 hex string."
+}
+$expectedSourceEvidenceShaNormalized = $ExpectedSourceEvidenceSha256.ToLowerInvariant()
+
 if ($ExpectedArtifactSha256 -notmatch '^[0-9a-fA-F]{64}$') {
     throw "ExpectedArtifactSha256 must be a 64-character SHA-256 hex string."
 }
@@ -363,10 +414,52 @@ if (-not (Test-Path -LiteralPath $SourceEvidencePath -PathType Leaf)) {
     throw "Missing source evidence file at '$SourceEvidencePath'."
 }
 
+# Read source evidence bytes once, verify against ExpectedSourceEvidenceSha256, and parse those exact bytes.
+$sourceEvidenceBytes = [System.IO.File]::ReadAllBytes($SourceEvidencePath)
+$shaEv = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $actualSourceEvidenceSha = ([System.BitConverter]::ToString($shaEv.ComputeHash($sourceEvidenceBytes))).Replace('-', '').ToLowerInvariant()
+}
+finally {
+    $shaEv.Dispose()
+}
+if ($actualSourceEvidenceSha -cne $expectedSourceEvidenceShaNormalized) {
+    throw "Source evidence SHA-256 '$actualSourceEvidenceSha' does not match trusted ExpectedSourceEvidenceSha256 '$expectedSourceEvidenceShaNormalized'."
+}
+$sourceEvidence = ([System.Text.Encoding]::UTF8.GetString($sourceEvidenceBytes)) | ConvertFrom-Json
+if ([string]$sourceEvidence.format -cne 'finvia-postgres-evidence-v1') {
+    throw "Unexpected source evidence format '$($sourceEvidence.format)'."
+}
+
 $manifest = ([System.IO.File]::ReadAllText($ManifestPath, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
 if ([string]$manifest.provider -ne 'PostgreSql') {
     throw "Expected PostgreSql manifest, found '$($manifest.provider)'."
 }
+if ([string]$sourceEvidence.connection.currentDatabase -cne $ExpectedSourceDatabase) {
+    throw "Source evidence database '$($sourceEvidence.connection.currentDatabase)' does not match ExpectedSourceDatabase '$ExpectedSourceDatabase'."
+}
+if ([string]$manifest.databaseIdentity -cne $ExpectedSourceDatabase) {
+    throw "Manifest databaseIdentity '$($manifest.databaseIdentity)' does not match ExpectedSourceDatabase '$ExpectedSourceDatabase'."
+}
+if ([string]$sourceEvidence.evidenceOrigin -cne [string]$manifest.evidenceOrigin) {
+    throw "Evidence origin mismatch: sourceEvidence='$($sourceEvidence.evidenceOrigin)' manifest='$($manifest.evidenceOrigin)'."
+}
+if ([string]$sourceEvidence.evidenceOrigin -notin @('PreservedSourcePostHoc', 'BackupSnapshot')) {
+    throw "Unsupported evidenceOrigin '$($sourceEvidence.evidenceOrigin)'."
+}
+Test-SupportedMigrationProfile -Migrations $sourceEvidence.migrations -Label 'SourceEvidence'
+Test-SupportedMigrationProfile -Migrations $manifest.migrations -Label 'Manifest'
+$srcMigsSorted = (@($sourceEvidence.migrations | ForEach-Object { [string]$_ } | Sort-Object -Unique) -join ',')
+$manMigsSorted = (@($manifest.migrations | ForEach-Object { [string]$_ } | Sort-Object -Unique) -join ',')
+if ($srcMigsSorted -cne $manMigsSorted) {
+    throw "Source evidence migrations [$srcMigsSorted] do not match manifest migrations [$manMigsSorted]."
+}
+
+$expectedDbOwner = if ($RemappedOwner) { $AdminUser } else { [string]$sourceEvidence.connection.databaseOwner }
+if ([string]::IsNullOrWhiteSpace($expectedDbOwner) -or $expectedDbOwner -notmatch '^[a-zA-Z0-9_]+$') {
+    throw "Invalid or missing expected database owner '$expectedDbOwner' in source evidence."
+}
+
 if (([string]$manifest.artifactSha256).ToLowerInvariant() -cne $expectedShaNormalized) {
     throw "Manifest artifactSha256 '$($manifest.artifactSha256)' does not match trusted ExpectedArtifactSha256 '$expectedShaNormalized'."
 }
@@ -409,15 +502,12 @@ foreach ($exe in @($PsqlPath, $PgRestorePath, $CreateDbPath)) {
     }
 }
 
-$sourceEvidence = ([System.IO.File]::ReadAllText($SourceEvidencePath, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
-if ([string]$sourceEvidence.format -cne 'finvia-postgres-evidence-v1') {
-    throw "Unexpected source evidence format '$($sourceEvidence.format)'."
-}
-
 $previousPgPassword = [Environment]::GetEnvironmentVariable('PGPASSWORD', 'Process')
 $allocations = New-Object System.Collections.Generic.List[IntPtr]
 $restoreStarted = $false
-$stagingBackupPath = Join-Path ([System.IO.Path]::GetTempPath()) ("finvia-restore-stage-" + [Guid]::NewGuid().ToString('N') + ".dump")
+$stagingDir = Join-Path ([System.IO.Path]::GetTempPath()) ("finvia-stage-" + [Guid]::NewGuid().ToString('N'))
+$stagingBackupPath = Join-Path $stagingDir "restore.dump"
+$preflightSqlPath = Join-Path $stagingDir "preflight.sql"
 $restoredEvidencePath = if ([string]::IsNullOrWhiteSpace($PostRestoreEvidenceOutputPath)) {
     Join-Path ([System.IO.Path]::GetTempPath()) ("finvia-restored-evidence-" + [Guid]::NewGuid().ToString('N') + ".json")
 } else {
@@ -425,6 +515,9 @@ $restoredEvidencePath = if ([string]::IsNullOrWhiteSpace($PostRestoreEvidenceOut
 }
 
 try {
+    New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
+    Assert-NoReparsePoint -PathToCheck $stagingDir
+
     $secret = if ($AdminPassword -and $AdminPassword.Length -gt 0) {
         $AdminPassword
     } else {
@@ -438,12 +531,14 @@ try {
     $allocations.Add($ptr)
     $env:PGPASSWORD = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
 
-    # Parameterized read-only identity & target check (zero SQL string interpolation).
-    $preflightSql = "SELECT current_database() || '|' || current_user || '|' || COALESCE(host(inet_server_addr()), '') || '|' || COALESCE(inet_server_port()::text, '') || '|' || (SELECT count(*) FROM pg_database WHERE datname = :'target_db');"
+    # Parameterized read-only identity, target, and expected-owner role check via -f SQL file (psql -c does not expand :'var').
+    $preflightSql = "SELECT current_database() || '|' || current_user || '|' || COALESCE(host(inet_server_addr()), '') || '|' || COALESCE(inet_server_port()::text, '') || '|' || (SELECT count(*) FROM pg_database WHERE datname = :'target_db') || '|' || (SELECT count(*) FROM pg_roles WHERE rolname = :'expected_owner');"
+    [System.IO.File]::WriteAllText($preflightSqlPath, $preflightSql, [System.Text.UTF8Encoding]::new($false))
+
     $prevErr = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $preflightOut = & $PsqlPath -X -q -t -A -w -h $PostgresHost -p $PostgresPort -U $AdminUser -d postgres -v 'ON_ERROR_STOP=1' -v "target_db=$TargetDatabase" -c $preflightSql 2>&1
+        $preflightOut = & $PsqlPath -X -q -t -A -w -h $PostgresHost -p $PostgresPort -U $AdminUser -d postgres -v 'ON_ERROR_STOP=1' -v "target_db=$TargetDatabase" -v "expected_owner=$expectedDbOwner" -f $preflightSqlPath 2>&1
         $pfExit = $LASTEXITCODE
     }
     finally {
@@ -454,7 +549,7 @@ try {
     }
 
     $pfParts = (@($preflightOut | Where-Object { $_ -match '\|' }) | Select-Object -First 1) -split '\|'
-    if ($pfParts.Count -ne 5 -or $pfParts[0] -cne 'postgres' -or $pfParts[1] -cne $AdminUser) {
+    if ($pfParts.Count -ne 6 -or $pfParts[0] -cne 'postgres' -or $pfParts[1] -cne $AdminUser) {
         throw "Unexpected server/admin identity during preflight: '$($pfParts -join '|')'."
     }
     if ($pfParts[2] -cne $ExpectedServerAddr -or [int]$pfParts[3] -ne $PostgresPort) {
@@ -463,8 +558,11 @@ try {
     if ([int]$pfParts[4] -ne 0) {
         throw "Refusing to restore into existing database '$TargetDatabase'. Supply a new disposable database name."
     }
+    if ([int]$pfParts[5] -ne 1) {
+        throw "Expected database owner role '$expectedDbOwner' does not exist in PostgreSQL cluster."
+    }
 
-    # Copy backup to staging and verify hash immediately prior to restore so verified == restored.
+    # Copy backup to restricted staging directory and verify hash.
     [System.IO.File]::Copy($BackupPath, $stagingBackupPath, $true)
     $stagingSha = Get-FileSha256Hex -Path $stagingBackupPath
     if ($stagingSha -cne $expectedShaNormalized) {
@@ -474,7 +572,7 @@ try {
     $prevErr = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & $CreateDbPath -h $PostgresHost -p $PostgresPort -U $AdminUser -T template0 $TargetDatabase 2>&1 | Out-Null
+        & $CreateDbPath -h $PostgresHost -p $PostgresPort -U $AdminUser -T template0 -O $expectedDbOwner $TargetDatabase 2>&1 | Out-Null
         $createDbExit = $LASTEXITCODE
     }
     finally {
@@ -497,6 +595,12 @@ try {
     $expectedEmptyLine = "$TargetDatabase|$AdminUser|$ExpectedServerAddr|$PostgresPort|0"
     if ($emptyExit -ne 0 -or (@($emptyCheckOut | Where-Object { $_ -ceq $expectedEmptyLine }).Count -eq 0)) {
         throw "New target database '$TargetDatabase' failed identity/empty-state precondition."
+    }
+
+    # Revalidate staged archive SHA-256 immediately before invoking pg_restore.
+    $preRestoreStageSha = Get-FileSha256Hex -Path $stagingBackupPath
+    if ($preRestoreStageSha -cne $expectedShaNormalized) {
+        throw "Pre-restore staging archive SHA-256 '$preRestoreStageSha' does not match trusted ExpectedArtifactSha256 '$expectedShaNormalized'."
     }
 
     $restoreStarted = $true
@@ -554,8 +658,8 @@ catch {
     throw
 }
 finally {
-    if (Test-Path -LiteralPath $stagingBackupPath) {
-        Remove-Item -LiteralPath $stagingBackupPath -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $stagingDir) {
+        Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
     }
     if ([string]::IsNullOrWhiteSpace($PostRestoreEvidenceOutputPath) -and (Test-Path -LiteralPath $restoredEvidencePath)) {
         Remove-Item -LiteralPath $restoredEvidencePath -Force -ErrorAction SilentlyContinue
