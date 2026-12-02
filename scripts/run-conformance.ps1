@@ -468,7 +468,7 @@ function Assert-TrxEvidence {
             'Finvia.UnitTests' { 49 }
             'Finvia.ArchitectureTests' { 30 }
             'Finvia.AcceptanceTests' { 14 }
-            'Finvia.IntegrationTests' { if ($FullSuiteMode) { 121 } else { 35 } }
+            'Finvia.IntegrationTests' { if ($FullSuiteMode) { 123 } else { 35 } }
             default { throw "Unexpected test project '$ProjectName'." }
         }
     }

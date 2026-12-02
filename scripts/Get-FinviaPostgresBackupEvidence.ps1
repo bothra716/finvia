@@ -1,0 +1,431 @@
+<#
+.SYNOPSIS
+    Collects read-only PostgreSQL source or restored database evidence for AG-01 backup/restore verification.
+
+.DESCRIPTION
+    Connects to a local PostgreSQL instance over 127.0.0.1:5432, opens a single
+    REPEATABLE READ READ ONLY transaction with pinned UTC/UTF8/ISO serialization,
+    validates server/database/user identity, and captures:
+    - Exact EF Core migration identifiers
+    - Per-table row counts and deterministic SHA-256 logical digests for all 16 M1 tables
+    - Aggregate logical SHA-256 digest
+    - Complete schema/table/function ownership, ACLs, column ACLs, default privileges,
+      RLS/FORCE RLS flags, full policy definitions, and audit trigger/function definitions
+
+    Writes the resulting evidence JSON using create-only semantics (FileMode.CreateNew)
+    without exposing any raw table rows.
+#>
+[CmdletBinding()]
+param(
+    [string]$Database = '',
+
+    [string]$OutputPath = '',
+
+    [string]$PgHost = '127.0.0.1',
+
+    [int]$PgPort = 5432,
+
+    [string]$PgUser = 'finvia_owner',
+
+    [string]$PsqlPath = 'psql',
+
+    [ValidateSet('PreservedSourcePostHoc', 'BackupSnapshot')]
+    [string]$EvidenceOrigin = 'PreservedSourcePostHoc',
+
+    [string]$ExpectedDatabase,
+
+    [string]$ExpectedServerAddr = '127.0.0.1',
+
+    [int]$ExpectedServerPort = 5432,
+
+    [string]$ExpectedUser,
+
+    [string[]]$ExpectedMigrations
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+function Assert-NoReparsePoint {
+    param([Parameter(Mandatory = $true)][string]$PathToCheck)
+    $resolved = [System.IO.Path]::GetFullPath($PathToCheck)
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    $current = $resolved
+    while ($current -and ($current -ne $root)) {
+        if (Test-Path -LiteralPath $current) {
+            $item = Get-Item -LiteralPath $current -Force
+            if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing reparse point/symlink path: $current"
+            }
+        }
+        $current = Split-Path -Parent $current
+    }
+}
+
+function Write-CreateOnlyUtf8File {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Content
+    )
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $parentDir = Split-Path -Parent $fullPath
+    if (-not $parentDir) {
+        throw "Output path must include a parent directory: $Path"
+    }
+    if (-not (Test-Path -LiteralPath $parentDir)) {
+        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+    }
+    Assert-NoReparsePoint -PathToCheck $parentDir
+    if (Test-Path -LiteralPath $fullPath) {
+        throw "Refusing to overwrite existing evidence file: $fullPath"
+    }
+    $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($Content)
+    $fs = [System.IO.File]::Open($fullPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+        $fs.Write($bytes, 0, $bytes.Length)
+        $fs.Flush()
+    }
+    finally {
+        $fs.Dispose()
+    }
+}
+
+function Get-Sha256HexFromString {
+    param([Parameter(Mandatory = $true)][string]$Text)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($Text)
+        $hash = $sha.ComputeHash($bytes)
+        return ([System.BitConverter]::ToString($hash)).Replace('-', '').ToLowerInvariant()
+    }
+    finally {
+        $sha.Dispose()
+    }
+}
+
+function Get-ExpectedM1Tables {
+    return @(
+        '__EFMigrationsHistory',
+        'plt_audit_chain',
+        'plt_audit_checkpoint',
+        'plt_audit_event',
+        'plt_command_idempotency',
+        'plt_company',
+        'plt_company_period',
+        'plt_outbox',
+        'plt_sequence',
+        'plt_statutory_domain_record',
+        'plt_statutory_parameter',
+        'sec_role',
+        'sec_role_permission',
+        'sec_session',
+        'sec_user',
+        'sec_user_role'
+    )
+}
+
+function Invoke-FinviaPostgresEvidenceCollection {
+    param(
+        [Parameter(Mandatory = $true)][string]$Database,
+        [Parameter(Mandatory = $true)][string]$OutputPath,
+        [string]$PgHost = '127.0.0.1',
+        [int]$PgPort = 5432,
+        [string]$PgUser = 'finvia_owner',
+        [string]$PsqlPath = 'psql',
+        [string]$EvidenceOrigin = 'PreservedSourcePostHoc',
+        [string]$ExpectedDatabase,
+        [string]$ExpectedServerAddr = '127.0.0.1',
+        [int]$ExpectedServerPort = 5432,
+        [string]$ExpectedUser,
+        [string[]]$ExpectedMigrations
+    )
+
+    if ($PgHost -ne '127.0.0.1' -or $PgPort -ne 5432) {
+        throw "PostgreSQL host and port must be pinned to 127.0.0.1:5432 (got ${PgHost}:${PgPort})."
+    }
+    if ($ExpectedServerAddr -ne '127.0.0.1' -or $ExpectedServerPort -ne 5432) {
+        throw "Expected server address and port must be 127.0.0.1:5432 (got ${ExpectedServerAddr}:${ExpectedServerPort})."
+    }
+    if ($Database -notmatch '^[a-zA-Z0-9_]+$') {
+        throw "Invalid PostgreSQL database identifier '$Database'."
+    }
+    if ($PgUser -notmatch '^[a-zA-Z0-9_]+$') {
+        throw "Invalid PostgreSQL user identifier '$PgUser'."
+    }
+
+    $targetExpectedDb = if ([string]::IsNullOrWhiteSpace($ExpectedDatabase)) { $Database } else { $ExpectedDatabase }
+    $targetExpectedUser = if ([string]::IsNullOrWhiteSpace($ExpectedUser)) { $PgUser } else { $ExpectedUser }
+
+    $normalizedMigrations = @()
+    if ($ExpectedMigrations) {
+        foreach ($entry in $ExpectedMigrations) {
+            foreach ($part in ($entry -split ',')) {
+                $trimmed = $part.Trim()
+                if ($trimmed) {
+                    $normalizedMigrations += $trimmed
+                }
+            }
+        }
+    }
+
+    $sql = @'
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL TimeZone = 'UTC';
+SET LOCAL client_encoding = 'UTF8';
+SET LOCAL DateStyle = 'ISO, YMD';
+SET LOCAL bytea_output = 'hex';
+SET LOCAL default_transaction_read_only = on;
+
+SELECT json_build_object(
+    'connection', json_build_object(
+        'currentDatabase', current_database(),
+        'currentUser', current_user,
+        'sessionUser', session_user,
+        'serverAddr', COALESCE(host(inet_server_addr()), ''),
+        'serverPort', COALESCE(inet_server_port(), 0),
+        'serverVersion', current_setting('server_version'),
+        'timeZone', current_setting('TimeZone'),
+        'clientEncoding', current_setting('client_encoding'),
+        'transactionReadOnly', current_setting('transaction_read_only'),
+        'transactionIsolation', current_setting('transaction_isolation')
+    ),
+    'migrations', COALESCE((
+        SELECT json_agg(m."MigrationId" ORDER BY m."MigrationId")
+        FROM public."__EFMigrationsHistory" m
+    ), '[]'::json),
+    'tableDigests', json_build_array(
+        (SELECT json_build_object('tableName', '__EFMigrationsHistory', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t."MigrationId"), ''), 'UTF8')), 'hex')) FROM public."__EFMigrationsHistory" t),
+        (SELECT json_build_object('tableName', 'plt_audit_chain', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id), ''), 'UTF8')), 'hex')) FROM public.plt_audit_chain t),
+        (SELECT json_build_object('tableName', 'plt_audit_checkpoint', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id, t.checkpoint_id), ''), 'UTF8')), 'hex')) FROM public.plt_audit_checkpoint t),
+        (SELECT json_build_object('tableName', 'plt_audit_event', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id, t.seq), ''), 'UTF8')), 'hex')) FROM public.plt_audit_event t),
+        (SELECT json_build_object('tableName', 'plt_command_idempotency', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id, t.command_id), ''), 'UTF8')), 'hex')) FROM public.plt_command_idempotency t),
+        (SELECT json_build_object('tableName', 'plt_company', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id), ''), 'UTF8')), 'hex')) FROM public.plt_company t),
+        (SELECT json_build_object('tableName', 'plt_company_period', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id, t.period_id), ''), 'UTF8')), 'hex')) FROM public.plt_company_period t),
+        (SELECT json_build_object('tableName', 'plt_outbox', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id, t.seq), ''), 'UTF8')), 'hex')) FROM public.plt_outbox t),
+        (SELECT json_build_object('tableName', 'plt_sequence', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id, t.name), ''), 'UTF8')), 'hex')) FROM public.plt_sequence t),
+        (SELECT json_build_object('tableName', 'plt_statutory_domain_record', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id, t.domain), ''), 'UTF8')), 'hex')) FROM public.plt_statutory_domain_record t),
+        (SELECT json_build_object('tableName', 'plt_statutory_parameter', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id, t.parameter_id), ''), 'UTF8')), 'hex')) FROM public.plt_statutory_parameter t),
+        (SELECT json_build_object('tableName', 'sec_role', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id, t.role_id), ''), 'UTF8')), 'hex')) FROM public.sec_role t),
+        (SELECT json_build_object('tableName', 'sec_role_permission', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id, t.role_id, t.permission_code), ''), 'UTF8')), 'hex')) FROM public.sec_role_permission t),
+        (SELECT json_build_object('tableName', 'sec_session', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id, t.session_id), ''), 'UTF8')), 'hex')) FROM public.sec_session t),
+        (SELECT json_build_object('tableName', 'sec_user', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.user_id), ''), 'UTF8')), 'hex')) FROM public.sec_user t),
+        (SELECT json_build_object('tableName', 'sec_user_role', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id, t.user_id, t.role_id), ''), 'UTF8')), 'hex')) FROM public.sec_user_role t)
+    ),
+    'securityMetadata', json_build_object(
+        'schemaOwnership', (
+            SELECT json_build_object(
+                'schemaName', n.nspname,
+                'owner', pg_get_userbyid(n.nspowner),
+                'acl', COALESCE(array_to_string(n.nspacl, ','), '')
+            )
+            FROM pg_namespace n
+            WHERE n.nspname = 'public'
+        ),
+        'tables', COALESCE((
+            SELECT json_agg(json_build_object(
+                'tableName', c.relname,
+                'owner', pg_get_userbyid(c.relowner),
+                'rowSecurityEnabled', c.relrowsecurity,
+                'forceRowSecurity', c.relforcerowsecurity,
+                'acl', COALESCE(array_to_string(c.relacl, ','), '')
+            ) ORDER BY c.relname)
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+        ), '[]'::json),
+        'columnAcls', COALESCE((
+            SELECT json_agg(json_build_object(
+                'tableName', c.relname,
+                'columnName', a.attname,
+                'acl', COALESCE(array_to_string(a.attacl, ','), '')
+            ) ORDER BY c.relname, a.attnum)
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+              AND c.relkind IN ('r', 'p')
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+              AND a.attacl IS NOT NULL
+        ), '[]'::json),
+        'functions', COALESCE((
+            SELECT json_agg(json_build_object(
+                'functionName', p.proname,
+                'identityArgs', pg_get_function_identity_arguments(p.oid),
+                'owner', pg_get_userbyid(p.proowner),
+                'securityDefiner', p.prosecdef,
+                'acl', COALESCE(array_to_string(p.proacl, ','), ''),
+                'definition', pg_get_functiondef(p.oid)
+            ) ORDER BY p.proname, pg_get_function_identity_arguments(p.oid))
+            FROM pg_proc p
+            JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public'
+              AND p.prokind = 'f'
+        ), '[]'::json),
+        'defaultPrivileges', COALESCE((
+            SELECT json_agg(json_build_object(
+                'roleName', pg_get_userbyid(d.defaclrole),
+                'schemaName', COALESCE(n.nspname, ''),
+                'objType', d.defaclobjtype::text,
+                'acl', COALESCE(array_to_string(d.defaclacl, ','), '')
+            ) ORDER BY pg_get_userbyid(d.defaclrole), COALESCE(n.nspname, ''), d.defaclobjtype::text)
+            FROM pg_default_acl d
+            LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace
+            WHERE d.defaclnamespace = 0 OR n.nspname = 'public'
+        ), '[]'::json),
+        'policies', COALESCE((
+            SELECT json_agg(json_build_object(
+                'tableName', p.tablename,
+                'policyName', p.policyname,
+                'permissive', p.permissive,
+                'roles', COALESCE((SELECT json_agg(r ORDER BY r) FROM unnest(p.roles) AS r), '[]'::json),
+                'cmd', p.cmd,
+                'qual', COALESCE(p.qual, ''),
+                'withCheck', COALESCE(p.with_check, '')
+            ) ORDER BY p.tablename, p.policyname)
+            FROM pg_policies p
+            WHERE p.schemaname = 'public'
+        ), '[]'::json),
+        'triggers', COALESCE((
+            SELECT json_agg(json_build_object(
+                'tableName', c.relname,
+                'triggerName', t.tgname,
+                'enabledState', t.tgenabled::text,
+                'definition', pg_get_triggerdef(t.oid, true)
+            ) ORDER BY c.relname, t.tgname)
+            FROM pg_trigger t
+            JOIN pg_class c ON c.oid = t.tgrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+              AND NOT t.tgisinternal
+        ), '[]'::json)
+    )
+)::text;
+
+COMMIT;
+'@
+
+    $tempSql = Join-Path ([System.IO.Path]::GetTempPath()) ("finvia-evidence-" + [Guid]::NewGuid().ToString('N') + ".sql")
+    try {
+        [System.IO.File]::WriteAllText($tempSql, $sql, [System.Text.UTF8Encoding]::new($false))
+
+        $prevErr = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $rawOut = & $PsqlPath -h $PgHost -p $PgPort -U $PgUser -d $Database -X -v 'ON_ERROR_STOP=1' -q -t -A -f $tempSql 2>&1
+            $exitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $prevErr
+        }
+
+        if ($exitCode -ne 0) {
+            $detail = ($rawOut | Out-String).Trim()
+            throw "Read-only PostgreSQL evidence collection failed (exit $exitCode): $detail"
+        }
+
+        $jsonLine = ($rawOut | Where-Object { $_ -and $_.ToString().Trim().StartsWith('{') } | Select-Object -Last 1)
+        if (-not $jsonLine) {
+            throw "PostgreSQL evidence query returned no JSON payload."
+        }
+
+        $payload = $jsonLine.ToString().Trim() | ConvertFrom-Json
+
+        if ($payload.connection.currentDatabase -ne $targetExpectedDb) {
+            throw "Connected database '$($payload.connection.currentDatabase)' does not match expected '$targetExpectedDb'."
+        }
+        if ($payload.connection.currentUser -ne $targetExpectedUser) {
+            throw "Connected user '$($payload.connection.currentUser)' does not match expected '$targetExpectedUser'."
+        }
+        if ($payload.connection.serverAddr -ne $ExpectedServerAddr) {
+            throw "Connected server address '$($payload.connection.serverAddr)' does not match expected '$ExpectedServerAddr'."
+        }
+        if ([int]$payload.connection.serverPort -ne $ExpectedServerPort) {
+            throw "Connected server port '$($payload.connection.serverPort)' does not match expected '$ExpectedServerPort'."
+        }
+        if ($payload.connection.transactionReadOnly -ne 'on') {
+            throw "Transaction was not read-only ('$($payload.connection.transactionReadOnly)')."
+        }
+        if ($payload.connection.transactionIsolation -ne 'repeatable read') {
+            throw "Transaction isolation was not repeatable read ('$($payload.connection.transactionIsolation)')."
+        }
+        if ($payload.connection.timeZone -ne 'UTC') {
+            throw "Transaction TimeZone was not UTC ('$($payload.connection.timeZone)')."
+        }
+
+        $expectedTables = Get-ExpectedM1Tables
+        $digests = @($payload.tableDigests | Sort-Object -Property tableName)
+        if ($digests.Count -ne $expectedTables.Count) {
+            throw "Expected $($expectedTables.Count) table digests, got $($digests.Count)."
+        }
+
+        $actualNames = @($digests | ForEach-Object { $_.tableName })
+        for ($i = 0; $i -lt $expectedTables.Count; $i++) {
+            if ($actualNames[$i] -ne $expectedTables[$i]) {
+                throw "Table digest inventory mismatch at index ${i}: expected '$($expectedTables[$i])', got '$($actualNames[$i])'."
+            }
+            if ([long]$digests[$i].rowCount -lt 0) {
+                throw "Negative row count for '$($digests[$i].tableName)'."
+            }
+            if ($digests[$i].sha256 -notmatch '^[0-9a-f]{64}$') {
+                throw "Malformed SHA-256 digest for '$($digests[$i].tableName)'."
+            }
+        }
+
+        if ($normalizedMigrations.Count -gt 0) {
+            $actualMigrations = @($payload.migrations)
+            $expectedSorted = @($normalizedMigrations | Sort-Object)
+            $actualSorted = @($actualMigrations | Sort-Object)
+            if (($expectedSorted -join ',') -ne ($actualSorted -join ',')) {
+                throw "Migration mismatch: expected [$($expectedSorted -join ', ')], got [$($actualSorted -join ', ')]."
+            }
+        }
+
+        $canonicalDigestLines = @($digests | ForEach-Object { "$($_.tableName):$($_.rowCount):$($_.sha256)" })
+        $aggregateSha256 = Get-Sha256HexFromString -Text ($canonicalDigestLines -join "`n")
+
+        $evidence = [ordered]@{
+            format           = 'finvia-postgres-evidence-v1'
+            evidenceOrigin   = $EvidenceOrigin
+            capturedAtUtc    = [DateTimeOffset]::UtcNow.ToString('o')
+            connection       = $payload.connection
+            migrations       = @($payload.migrations)
+            tableDigests     = $digests
+            aggregateSha256  = $aggregateSha256
+            securityMetadata = $payload.securityMetadata
+        }
+
+        $jsonOut = $evidence | ConvertTo-Json -Depth 12
+        Write-CreateOnlyUtf8File -Path $OutputPath -Content $jsonOut
+        return $evidence
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempSql) {
+            Remove-Item -LiteralPath $tempSql -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+if ($MyInvocation.InvocationName -ne '.') {
+    if ([string]::IsNullOrWhiteSpace($Database)) {
+        throw 'Parameter -Database is required.'
+    }
+    if ([string]::IsNullOrWhiteSpace($OutputPath)) {
+        throw 'Parameter -OutputPath is required.'
+    }
+    $result = Invoke-FinviaPostgresEvidenceCollection `
+        -Database $Database `
+        -OutputPath $OutputPath `
+        -PgHost $PgHost `
+        -PgPort $PgPort `
+        -PgUser $PgUser `
+        -PsqlPath $PsqlPath `
+        -EvidenceOrigin $EvidenceOrigin `
+        -ExpectedDatabase $ExpectedDatabase `
+        -ExpectedServerAddr $ExpectedServerAddr `
+        -ExpectedServerPort $ExpectedServerPort `
+        -ExpectedUser $ExpectedUser `
+        -ExpectedMigrations $ExpectedMigrations
+
+    Write-Output "POSTGRES_EVIDENCE_COLLECTED: db=$($result.connection.currentDatabase), origin=$($result.evidenceOrigin), tables=$($result.tableDigests.Count), aggregate_sha256=$($result.aggregateSha256), output=$OutputPath"
+}

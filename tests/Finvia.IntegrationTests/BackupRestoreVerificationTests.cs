@@ -22,6 +22,8 @@ namespace Finvia.IntegrationTests;
 /// </summary>
 public sealed class BackupRestoreVerificationTests
 {
+    private static readonly string[] WrongMigrationIds = ["20261130122056_InitialCreate", "20261130999999_WrongMigration"];
+    private static readonly string[] PolicyRolesFinviaApp = ["finvia_app"];
     [SkippableFact]
     public async Task Sqlite_consistent_point_backup_with_wal_roundtrips_with_identical_logical_checksum_and_audit_chain()
     {
@@ -54,6 +56,15 @@ public sealed class BackupRestoreVerificationTests
                 await pragmaCmd.ExecuteNonQueryAsync();
             }
 
+            // Hold a read snapshot before the WAL writes so PASSIVE checkpoint cannot advance past it.
+            await using var walReadHoldConn = new SqliteConnection(sourceConnStr);
+            await walReadHoldConn.OpenAsync();
+            await using (var holdCmd = walReadHoldConn.CreateCommand())
+            {
+                holdCmd.CommandText = "BEGIN DEFERRED; SELECT COUNT(*) FROM plt_company;";
+                await holdCmd.ExecuteScalarAsync();
+            }
+
             using (harness.EnterCompanyScope())
             {
                 var bus = harness.Get<ICommandBus>();
@@ -61,10 +72,21 @@ public sealed class BackupRestoreVerificationTests
                 await bus.SendAsync(new PingCommand(Ulid.New(), "wal-frame-2", new DateOnly(2026, 5, 2)), harness.OwnerContext);
             }
 
-            // Assert committed, uncheckpointed WAL frames actually exist on disk before backup (BR-09).
+            // Assert committed, uncheckpointed WAL frames actually exist on disk and are blocked from checkpointing (BR-09).
             var walPath = sourceDbPath + "-wal";
             Assert.True(File.Exists(walPath), "Expected SQLite WAL file to exist before backup.");
             Assert.True(new FileInfo(walPath).Length > 0, "Expected non-empty uncheckpointed WAL frames before backup.");
+            await using (var walStateCmd = walPinConn.CreateCommand())
+            {
+                walStateCmd.CommandText = "PRAGMA wal_checkpoint(PASSIVE);";
+                await using var walReader = await walStateCmd.ExecuteReaderAsync();
+                Assert.True(await walReader.ReadAsync());
+                var walLogFrames = walReader.GetInt32(1);
+                var walCheckpointedFrames = walReader.GetInt32(2);
+                Assert.True(walLogFrames > 0, $"Expected uncheckpointed WAL frames > 0, got {walLogFrames}.");
+                Assert.True(walCheckpointedFrames < walLogFrames,
+                    $"Expected uncheckpointed WAL frames (log={walLogFrames}, checkpointed={walCheckpointedFrames}).");
+            }
 
             var sourceLogicalChecksum = await ComputeSqliteFullLogicalDigestAsync(sourceConnStr);
             var appliedMigrations = (await harness.Get<FinviaDbContext>().Database.GetAppliedMigrationsAsync())
@@ -348,7 +370,8 @@ public sealed class BackupRestoreVerificationTests
     [InlineData("finvia_restore_check", "I_APPROVE_DISPOSABLE_RESTORE_ON_finvia_restore_check")]
     [InlineData("finvia_disposable_m1", "I_APPROVE_DISPOSABLE_RESTORE_ON_finvia_disposable_m1")]
     [InlineData("postgres", "I_APPROVE_DISPOSABLE_RESTORE_ON_postgres")]
-    [InlineData("finvia_verify_tmp", "wrong-token")]
+    [InlineData("finvia_wrong_prefix", "I_APPROVE_DISPOSABLE_RESTORE_ON_finvia_wrong_prefix")]
+    [InlineData("finvia_ag01_verify_tmp", "wrong-token")]
     public void Test_FinviaPostgresRestore_refuses_protected_databases_and_missing_authorization(
         string databaseName,
         string authorization)
@@ -369,6 +392,7 @@ public sealed class BackupRestoreVerificationTests
         Assert.NotEqual(0, exitCode);
         Assert.True(
             output.Contains("Refusing protected", StringComparison.Ordinal) ||
+            output.Contains("must match '^finvia_ag01_verify", StringComparison.Ordinal) ||
             output.Contains("Refusing restore without exact authorization", StringComparison.Ordinal),
             $"Unexpected guard output: {output}");
     }
@@ -385,94 +409,105 @@ public sealed class BackupRestoreVerificationTests
         {
             var manifestPath = Path.Combine(tempDir, "pg.manifest.json");
             var migrations = new[] { "20261130122056_InitialCreate", "20261130130343_AddAuditCheckpoint" };
-            var expectedDigestRows = new[]
+            var (baseSourceJson, baseAggregate) = BuildValidPostgresEvidenceJson(
+                db: "finvia_restore_check",
+                owner: "finvia_test",
+                migrations: migrations);
+            WriteForgedV2Manifest(manifestPath, "PostgreSql", "finvia_restore_check", "synthetic.dump", 1024, new string('A', 64), 10, migrations, baseAggregate, "2026-12-01T00:00:00.000000Z");
+
+            var sourceEvidencePath = Path.Combine(tempDir, "source-evidence.json");
+            File.WriteAllText(sourceEvidencePath, baseSourceJson, Encoding.UTF8);
+
+            var evidenceScriptPath = FindScriptPath("Get-FinviaPostgresBackupEvidence.ps1").Replace("'", "''", StringComparison.Ordinal);
+            var restoreScriptPath = FindScriptPath("Test-FinviaPostgresRestore.ps1").Replace("'", "''", StringComparison.Ordinal);
+
+            (int Exit, string Out) RunVerify(string restoredJson)
             {
-                "__EFMigrationsHistory|2:AAAA",
-                "plt_company|1:BBBB",
-            };
-            var expectedAggregate = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", expectedDigestRows.OrderBy(x => x, StringComparer.Ordinal)))));
-            WriteForgedV2Manifest(manifestPath, "PostgreSql", "finvia_test", "synthetic.dump", 1024, new string('A', 64), 10, migrations, expectedAggregate, "2026-12-01T00:00:00.000000Z");
-
-            var scriptPath = FindScriptPath("Test-FinviaPostgresRestore.ps1");
-            var escapedScript = scriptPath.Replace("'", "''", StringComparison.Ordinal);
-
-            string BuildValidVerifyOutput(
-                string db = "finvia_ag01_mock",
-                string mig2 = "20261130130343_AddAuditCheckpoint",
-                string companyOwner = "finvia_owner",
-                int delPriv = 0,
-                string digest2 = "1:BBBB")
-            {
-                var tables = new[]
-                {
-                    "plt_company", "plt_company_period", "plt_audit_event", "plt_audit_chain",
-                    "plt_audit_checkpoint", "plt_outbox", "plt_command_idempotency", "plt_sequence",
-                    "plt_statutory_parameter", "plt_statutory_domain_record",
-                    "sec_role", "sec_role_permission", "sec_user", "sec_user_role", "sec_session",
-                    "__EFMigrationsHistory",
-                };
-                var tenant = tables.Where(t => t is not ("sec_user" or "__EFMigrationsHistory")).ToArray();
-
-                var sb = new StringBuilder();
-                sb.AppendLine(CultureInfo.InvariantCulture, $"DB|{db}");
-                sb.AppendLine("MIG|20261130122056_InitialCreate");
-                sb.AppendLine(CultureInfo.InvariantCulture, $"MIG|{mig2}");
-                foreach (var t in tables)
-                {
-                    var owner = t == "plt_company" ? companyOwner : "finvia_owner";
-                    sb.AppendLine(CultureInfo.InvariantCulture, $"TBL|{t}|{owner}");
-                }
-                foreach (var t in tenant)
-                {
-                    sb.AppendLine(CultureInfo.InvariantCulture, $"RLS|{t}|true|true");
-                }
-                sb.AppendLine(CultureInfo.InvariantCulture, $"POLCOUNT|{tenant.Length}");
-                sb.AppendLine("TRGCOUNT|4");
-                sb.AppendLine("FNOWNER|finvia_owner");
-                sb.AppendLine(CultureInfo.InvariantCulture, $"DELPRIV|{delPriv}");
-                sb.AppendLine("DIGEST|__EFMigrationsHistory|2:AAAA");
-                sb.AppendLine(CultureInfo.InvariantCulture, $"DIGEST|plt_company|{digest2}");
-                return sb.ToString();
-            }
-
-            (int Exit, string Out) RunVerify(string verifyOut)
-            {
-                var verifyFile = Path.Combine(tempDir, $"v-{Guid.NewGuid():N}.txt");
-                File.WriteAllText(verifyFile, verifyOut, Encoding.UTF8);
+                var verifyFile = Path.Combine(tempDir, $"v-{Guid.NewGuid():N}.json");
+                File.WriteAllText(verifyFile, restoredJson, Encoding.UTF8);
                 var cmd = string.Join("; ",
                     "$ErrorActionPreference = 'Stop'",
-                    $"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{escapedScript}', [ref]$null, [ref]$null)",
-                    "$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-PostRestoreVerification' }, $true)",
-                    ". ([scriptblock]::Create($fn.Extent.Text))",
+                    $"$evAst = [System.Management.Automation.Language.Parser]::ParseFile('{evidenceScriptPath}', [ref]$null, [ref]$null)",
+                    "foreach ($fnName in @('Get-ExpectedM1Tables', 'Get-Sha256HexFromString')) { $fn = $evAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
+                    $"$rsAst = [System.Management.Automation.Language.Parser]::ParseFile('{restoreScriptPath}', [ref]$null, [ref]$null)",
+                    "foreach ($fnName in @('ConvertTo-CanonicalMetadataJson', 'Test-DigestInventory', 'Test-SecurityMetadataMatch', 'Test-PostRestoreVerification')) { $fn = $rsAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
                     $"$m = (Get-Content -LiteralPath '{manifestPath.Replace("'", "''", StringComparison.Ordinal)}' -Raw) | ConvertFrom-Json",
-                    $"$v = Get-Content -LiteralPath '{verifyFile.Replace("'", "''", StringComparison.Ordinal)}' -Raw",
-                    "Test-PostRestoreVerification -VerificationOutput $v -Manifest $m -ExpectedDatabase 'finvia_ag01_mock' -ExpectedOwner 'finvia_owner' -ExpectedRuntimeRole 'finvia_app'");
+                    $"$src = (Get-Content -LiteralPath '{sourceEvidencePath.Replace("'", "''", StringComparison.Ordinal)}' -Raw) | ConvertFrom-Json",
+                    $"$rst = (Get-Content -LiteralPath '{verifyFile.Replace("'", "''", StringComparison.Ordinal)}' -Raw) | ConvertFrom-Json",
+                    "Test-PostRestoreVerification -RestoredEvidence $rst -SourceEvidence $src -Manifest $m -ExpectedDatabase 'finvia_ag01_verify_mock' -ExpectedRuntimeRole 'finvia_app'");
                 return RunEncodedPowerShell(cmd);
             }
 
-            // 1. Valid baseline passes.
-            var (okExit, okOut) = RunVerify(BuildValidVerifyOutput());
+            // 1. Valid 16-table baseline passes (including historical finvia_test owner).
+            var (validJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations);
+            var (okExit, okOut) = RunVerify(validJson);
             Assert.True(okExit == 0, $"Expected valid verification to pass: {okOut}");
 
             // 2. Wrong migration ID fails even though count = 2.
-            var (migExit, migOut) = RunVerify(BuildValidVerifyOutput(mig2: "20261130999999_WrongMigration"));
+            var (wrongMigJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: WrongMigrationIds);
+            var (migExit, migOut) = RunVerify(wrongMigJson);
             Assert.NotEqual(0, migExit);
             Assert.Contains("Migration set mismatch", migOut, StringComparison.Ordinal);
 
-            // 3. Wrong table owner fails.
-            var (ownExit, ownOut) = RunVerify(BuildValidVerifyOutput(companyOwner: "finvia_app"));
+            // 3. Missing table digest (15 instead of 16) fails.
+            var (missingDigestJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, dropTableDigest: "plt_company");
+            var (missExit, missOut) = RunVerify(missingDigestJson);
+            Assert.NotEqual(0, missExit);
+            Assert.Contains("table digest count mismatch", missOut, StringComparison.Ordinal);
+
+            // 4. Duplicate table digest fails.
+            var (dupDigestJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, duplicateTableDigest: "plt_company");
+            var (dupExit, dupOut) = RunVerify(dupDigestJson);
+            Assert.NotEqual(0, dupExit);
+            Assert.Contains("duplicate digest record", dupOut, StringComparison.Ordinal);
+
+            // 5. Extra/unknown table digest fails.
+            var (extraDigestJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, replaceTableName: ("plt_company", "unexpected_table"));
+            var (extExit, extOut) = RunVerify(extraDigestJson);
+            Assert.NotEqual(0, extExit);
+            Assert.Contains("table digest inventory mismatch", extOut, StringComparison.Ordinal);
+
+            // 6. Malformed SHA-256 digest fails.
+            var (badShaJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, overrideTableSha: ("plt_company", "not-a-hex-sha"));
+            var (shaExit, shaOut) = RunVerify(badShaJson);
+            Assert.NotEqual(0, shaExit);
+            Assert.Contains("malformed SHA-256", shaOut, StringComparison.Ordinal);
+
+            // 7. Wrong table owner fails.
+            var (ownJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, companyOwnerOverride: "finvia_app");
+            var (ownExit, ownOut) = RunVerify(ownJson);
             Assert.NotEqual(0, ownExit);
-            Assert.Contains("Ownership mismatch", ownOut, StringComparison.Ordinal);
+            Assert.Contains("Table owner mismatch", ownOut, StringComparison.Ordinal);
 
-            // 4. Unexpected DELETE privilege on runtime role fails.
-            var (delExit, delOut) = RunVerify(BuildValidVerifyOutput(delPriv: 1));
+            // 8. Unexpected DELETE privilege on runtime role fails.
+            var (delJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, companyAclOverride: "finvia_test=arwdDxtm/finvia_test,finvia_app=arwd/finvia_test");
+            var (delExit, delOut) = RunVerify(delJson);
             Assert.NotEqual(0, delExit);
-            Assert.Contains("unexpected DELETE privileges", delOut, StringComparison.Ordinal);
+            Assert.Contains("unexpected DELETE privilege", delOut, StringComparison.Ordinal);
 
-            // 5. Mismatched logical checksum fails.
-            var (chkExit, chkOut) = RunVerify(BuildValidVerifyOutput(digest2: "1:CCCC"));
+            // 9. Column ACL mismatch fails.
+            var (colAclJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, extraColumnAcl: true);
+            var (colExit, colOut) = RunVerify(colAclJson);
+            Assert.NotEqual(0, colExit);
+            Assert.Contains("Column ACL mismatch", colOut, StringComparison.Ordinal);
+
+            // 10. RLS policy definition mismatch fails.
+            var (polJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, policyQualOverride: "(company_id = 'tampered'::text)");
+            var (polExit, polOut) = RunVerify(polJson);
+            Assert.NotEqual(0, polExit);
+            Assert.Contains("RLS policy definitions mismatch", polOut, StringComparison.Ordinal);
+
+            // 11. Trigger definition mismatch fails.
+            var (trgJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, triggerDefOverride: "TAMPERED TRIGGER");
+            var (trgExit, trgOut) = RunVerify(trgJson);
+            Assert.NotEqual(0, trgExit);
+            Assert.Contains("Trigger definitions or enabled states mismatch", trgOut, StringComparison.Ordinal);
+
+            // 12. Mismatched per-table logical checksum fails.
+            var (chkJson, _) = BuildValidPostgresEvidenceJson(db: "finvia_ag01_verify_mock", owner: "finvia_test", migrations: migrations, overrideTableSha: ("plt_company", new string('f', 64)));
+            var (chkExit, chkOut) = RunVerify(chkJson);
             Assert.NotEqual(0, chkExit);
-            Assert.Contains("Logical data checksum mismatch", chkOut, StringComparison.Ordinal);
+            Assert.Contains("Per-table logical digest mismatch", chkOut, StringComparison.Ordinal);
         }
         finally
         {
@@ -481,6 +516,315 @@ public sealed class BackupRestoreVerificationTests
                 Directory.Delete(tempDir, recursive: true);
             }
         }
+    }
+
+    [SkippableFact]
+    public void Test_FinviaPostgresRestore_end_to_end_mocked_orchestration()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "PowerShell 5.1 restore scripts require Windows.");
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"finvia-pg-e2e-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var backupPath = Path.Combine(tempDir, "source.dump");
+            var backupBytes = Encoding.UTF8.GetBytes("PGDMP-SYNTHETIC-ARCHIVE-PAYLOAD");
+            File.WriteAllBytes(backupPath, backupBytes);
+            var trustedSha = Convert.ToHexString(SHA256.HashData(backupBytes)).ToLowerInvariant();
+
+            var migrations = new[] { "20261130122056_InitialCreate", "20261130130343_AddAuditCheckpoint" };
+            var (sourceJson, aggregateSha) = BuildValidPostgresEvidenceJson("finvia_restore_check", "finvia_test", migrations);
+            var (restoredValidJson, _) = BuildValidPostgresEvidenceJson("finvia_ag01_verify_e2e", "finvia_test", migrations);
+            var (restoredBadJson, _) = BuildValidPostgresEvidenceJson("finvia_ag01_verify_e2e", "finvia_test", migrations, overrideTableSha: ("plt_company", new string('e', 64)));
+
+            var sourceEvidencePath = Path.Combine(tempDir, "source-evidence.json");
+            File.WriteAllText(sourceEvidencePath, sourceJson, Encoding.UTF8);
+
+            var manifestPath = Path.Combine(tempDir, "source.manifest.json");
+            WriteForgedV2Manifest(manifestPath, "PostgreSql", "finvia_restore_check", "source.dump", backupBytes.Length, trustedSha, 10, migrations, aggregateSha, "2026-12-01T00:00:00.000000Z");
+
+            var restoredValidSingleLine = JsonSerializer.Serialize(JsonDocument.Parse(restoredValidJson).RootElement);
+            var restoredBadSingleLine = JsonSerializer.Serialize(JsonDocument.Parse(restoredBadJson).RootElement);
+            var validJsonFile = Path.Combine(tempDir, "restored-valid-line.txt");
+            var badJsonFile = Path.Combine(tempDir, "restored-bad-line.txt");
+            File.WriteAllText(validJsonFile, restoredValidSingleLine, Encoding.UTF8);
+            File.WriteAllText(badJsonFile, restoredBadSingleLine, Encoding.UTF8);
+
+            var callLogPath = Path.Combine(tempDir, "calls.log");
+            var mockPsql = Path.Combine(tempDir, "psql.cmd");
+            var mockPgRestore = Path.Combine(tempDir, "pg_restore.cmd");
+            var mockCreateDb = Path.Combine(tempDir, "createdb.cmd");
+
+            File.WriteAllText(mockCreateDb,
+                "@echo off\r\n" +
+                $"echo CREATEDB %*>>\"{callLogPath}\"\r\n" +
+                "exit /b 0\r\n",
+                Encoding.ASCII);
+
+            File.WriteAllText(mockPgRestore,
+                "@echo off\r\n" +
+                $"echo PGRESTORE %*>>\"{callLogPath}\"\r\n" +
+                "if \"%1\"==\"--list\" (\r\n" +
+                "  echo ; Archive created at 2026-12-01\r\n" +
+                "  for /L %%i in (1,1,10) do echo %%i; 100%%i 200%%i TABLE public tbl_%%i finvia_test\r\n" +
+                "  exit /b 0\r\n" +
+                ")\r\n" +
+                "if \"%FINVIA_MOCK_PGRESTORE_FAIL%\"==\"1\" exit /b 1\r\n" +
+                "exit /b 0\r\n",
+                Encoding.ASCII);
+
+            var mockPsqlScript = Path.Combine(tempDir, "psql-mock.ps1");
+            File.WriteAllText(mockPsqlScript,
+                "$AllArgs = $args\r\n" +
+                $"Add-Content -LiteralPath '{callLogPath.Replace("'", "''", StringComparison.Ordinal)}' -Value ('PSQL ' + ($AllArgs -join ' '))\r\n" +
+                "$joined = $AllArgs -join ' '\r\n" +
+                "if ($joined -match '(^|\\s)-d\\s+postgres(\\s|$)') {\r\n" +
+                "  if ([string]::IsNullOrEmpty($env:FINVIA_MOCK_PREFLIGHT_LINE)) {\r\n" +
+                "    Write-Output 'postgres|postgres|127.0.0.1|5432|0'\r\n" +
+                "  } else {\r\n" +
+                "    Write-Output $env:FINVIA_MOCK_PREFLIGHT_LINE\r\n" +
+                "  }\r\n" +
+                "  exit 0\r\n" +
+                "}\r\n" +
+                "if ($joined -match '(^|\\s)-f\\s+') {\r\n" +
+                "  if ($env:FINVIA_MOCK_BAD_EVIDENCE -eq '1') {\r\n" +
+                $"    Get-Content -LiteralPath '{badJsonFile.Replace("'", "''", StringComparison.Ordinal)}' -Raw | Write-Output\r\n" +
+                "  } else {\r\n" +
+                $"    Get-Content -LiteralPath '{validJsonFile.Replace("'", "''", StringComparison.Ordinal)}' -Raw | Write-Output\r\n" +
+                "  }\r\n" +
+                "  exit 0\r\n" +
+                "}\r\n" +
+                "Write-Output 'finvia_ag01_verify_e2e|postgres|127.0.0.1|5432|0'\r\n" +
+                "exit 0\r\n",
+                Encoding.UTF8);
+
+            File.WriteAllText(mockPsql,
+                "@echo off\r\n" +
+                "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0psql-mock.ps1\" %*\r\n" +
+                "exit /b %ERRORLEVEL%\r\n",
+                Encoding.ASCII);
+
+            var restoreScript = FindScriptPath("Test-FinviaPostgresRestore.ps1").Replace("'", "''", StringComparison.Ordinal);
+
+            (int Exit, string Out, string Calls) RunEndToEnd(
+                string targetDb = "finvia_ag01_verify_e2e",
+                string expectedSha = "",
+                string preflightLine = "",
+                bool failPgRestore = false,
+                bool badEvidence = false)
+            {
+                if (File.Exists(callLogPath))
+                {
+                    File.Delete(callLogPath);
+                }
+
+                var shaToPass = string.IsNullOrEmpty(expectedSha) ? trustedSha : expectedSha;
+                var envSetup = string.Join("; ",
+                    $"$env:FINVIA_MOCK_PREFLIGHT_LINE = '{preflightLine}'",
+                    $"$env:FINVIA_MOCK_PGRESTORE_FAIL = '{(failPgRestore ? "1" : "0")}'",
+                    $"$env:FINVIA_MOCK_BAD_EVIDENCE = '{(badEvidence ? "1" : "0")}'");
+
+                var runPs1 = Path.Combine(tempDir, $"run-{Guid.NewGuid():N}.ps1");
+                File.WriteAllText(runPs1, string.Join(Environment.NewLine,
+                    "$ErrorActionPreference = 'Stop'",
+                    envSetup,
+                    "$pw = ConvertTo-SecureString 'mock-admin-secret' -AsPlainText -Force",
+                    $"& '{restoreScript}' " +
+                    $"-BackupPath '{backupPath.Replace("'", "''", StringComparison.Ordinal)}' " +
+                    $"-ManifestPath '{manifestPath.Replace("'", "''", StringComparison.Ordinal)}' " +
+                    $"-SourceEvidencePath '{sourceEvidencePath.Replace("'", "''", StringComparison.Ordinal)}' " +
+                    $"-ExpectedArtifactSha256 '{shaToPass}' " +
+                    $"-TargetDatabase '{targetDb}' " +
+                    $"-ConfirmDisposableRestore 'I_APPROVE_DISPOSABLE_RESTORE_ON_{targetDb}' " +
+                    "-AdminPassword $pw " +
+                    $"-PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}' " +
+                    $"-PgRestorePath '{mockPgRestore.Replace("'", "''", StringComparison.Ordinal)}' " +
+                    $"-CreateDbPath '{mockCreateDb.Replace("'", "''", StringComparison.Ordinal)}'"), Encoding.UTF8);
+
+                var (exitCode, output) = RunScript(runPs1, Array.Empty<string>());
+                var calls = File.Exists(callLogPath) ? File.ReadAllText(callLogPath, Encoding.UTF8) : string.Empty;
+                return (exitCode, output, calls);
+            }
+
+            // 1. Archive SHA mismatch stops before any DB operations.
+            var (shaExit, shaOut, shaCalls) = RunEndToEnd(expectedSha: new string('0', 64));
+            Assert.NotEqual(0, shaExit);
+            Assert.True(shaOut.Replace("\r", string.Empty, StringComparison.Ordinal).Replace("\n", string.Empty, StringComparison.Ordinal).Contains("does not match trusted ExpectedArtifactSha256", StringComparison.Ordinal), $"Unexpected shaOut: {shaOut}");
+            Assert.DoesNotContain("CREATEDB", shaCalls, StringComparison.Ordinal);
+            Assert.DoesNotContain("PSQL", shaCalls, StringComparison.Ordinal);
+            Assert.DoesNotContain("POSTGRES_RESTORE_VERIFIED", shaOut, StringComparison.Ordinal);
+
+            // 2. Wrong server/port/identity stops before createdb.
+            var (srvExit, srvOut, srvCalls) = RunEndToEnd(preflightLine: "postgres|postgres|10.0.0.5|5432|0");
+            Assert.NotEqual(0, srvExit);
+            Assert.True(srvOut.Contains("Unexpected server endpoint", StringComparison.Ordinal), $"Unexpected srvOut: {srvOut}");
+            Assert.DoesNotContain("CREATEDB", srvCalls, StringComparison.Ordinal);
+
+            // 3. Existing target database stops before createdb / pg_restore.
+            var (existExit, existOut, existCalls) = RunEndToEnd(preflightLine: "postgres|postgres|127.0.0.1|5432|1");
+            Assert.NotEqual(0, existExit);
+            Assert.Contains("existing database", existOut, StringComparison.Ordinal);
+            Assert.DoesNotContain("CREATEDB", existCalls, StringComparison.Ordinal);
+
+            // 4. Failed pg_restore cannot emit success marker.
+            var (failExit, failOut, _) = RunEndToEnd(failPgRestore: true);
+            Assert.NotEqual(0, failExit);
+            Assert.Contains("pg_restore failed", failOut, StringComparison.Ordinal);
+            Assert.DoesNotContain("POSTGRES_RESTORE_VERIFIED", failOut, StringComparison.Ordinal);
+
+            // 5. Mismatched post-restore evidence cannot emit success marker.
+            var (badEvExit, badEvOut, _) = RunEndToEnd(badEvidence: true);
+            Assert.NotEqual(0, badEvExit);
+            Assert.Contains("Per-table logical digest mismatch", badEvOut, StringComparison.Ordinal);
+            Assert.DoesNotContain("POSTGRES_RESTORE_VERIFIED", badEvOut, StringComparison.Ordinal);
+
+            // 6. Full valid end-to-end mocked orchestration succeeds cleanly.
+            var (okExit, okOut, okCalls) = RunEndToEnd();
+            Assert.True(okExit == 0, $"Expected mocked end-to-end orchestration to succeed: {okOut}");
+            Assert.Contains($"POSTGRES_RESTORE_VERIFIED: db=finvia_ag01_verify_e2e artifactSha256={trustedSha} aggregateSha256={aggregateSha}", okOut, StringComparison.Ordinal);
+            Assert.Contains("CREATEDB", okCalls, StringComparison.Ordinal);
+            Assert.Contains("PGRESTORE", okCalls, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    private static (string Json, string AggregateSha256) BuildValidPostgresEvidenceJson(
+        string db,
+        string owner,
+        string[] migrations,
+        string? dropTableDigest = null,
+        string? duplicateTableDigest = null,
+        (string OldName, string NewName)? replaceTableName = null,
+        (string TableName, string Sha256)? overrideTableSha = null,
+        string? companyOwnerOverride = null,
+        string? companyAclOverride = null,
+        bool extraColumnAcl = false,
+        string? policyQualOverride = null,
+        string? triggerDefOverride = null)
+    {
+        var tables = new[]
+        {
+            "__EFMigrationsHistory", "plt_audit_chain", "plt_audit_checkpoint", "plt_audit_event",
+            "plt_command_idempotency", "plt_company", "plt_company_period", "plt_outbox",
+            "plt_sequence", "plt_statutory_domain_record", "plt_statutory_parameter",
+            "sec_role", "sec_role_permission", "sec_session", "sec_user", "sec_user_role",
+        };
+        var tenantTables = tables.Where(t => t is not ("__EFMigrationsHistory" or "sec_user")).ToArray();
+
+        var digests = new List<object>();
+        var canonicalLines = new List<string>();
+        for (var i = 0; i < tables.Length; i++)
+        {
+            var t = tables[i];
+            if (t == dropTableDigest || (duplicateTableDigest is not null && t == "sec_user_role"))
+            {
+                continue;
+            }
+            var finalName = replaceTableName.HasValue && replaceTableName.Value.OldName == t
+                ? replaceTableName.Value.NewName
+                : t;
+            var sha = overrideTableSha.HasValue && overrideTableSha.Value.TableName == t
+                ? overrideTableSha.Value.Sha256
+                : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"digest-{t}"))).ToLowerInvariant();
+            var rowCount = (long)(i + 1);
+            digests.Add(new { tableName = finalName, rowCount, sha256 = sha });
+            canonicalLines.Add($"{finalName}:{rowCount}:{sha}");
+            if (t == duplicateTableDigest)
+            {
+                digests.Add(new { tableName = finalName, rowCount, sha256 = sha });
+            }
+        }
+
+        var aggregateSha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", canonicalLines)))).ToLowerInvariant();
+
+        var tableMeta = tables.Select(t => new
+        {
+            tableName = t,
+            owner = t == "plt_company" && companyOwnerOverride is not null ? companyOwnerOverride : owner,
+            rowSecurityEnabled = tenantTables.Contains(t),
+            forceRowSecurity = tenantTables.Contains(t),
+            acl = t == "plt_company" && companyAclOverride is not null
+                ? companyAclOverride
+                : $"{owner}=arwdDxtm/{owner},finvia_app=arw/{owner}",
+        }).ToArray();
+
+        var policies = tenantTables.Select(t => new
+        {
+            tableName = t,
+            policyName = $"tenant_isolation_{t}",
+            permissive = "PERMISSIVE",
+            roles = PolicyRolesFinviaApp,
+            cmd = "ALL",
+            qual = policyQualOverride ?? "(company_id = current_setting('app.current_company_id'::text, true))",
+            withCheck = "(company_id = current_setting('app.current_company_id'::text, true))",
+        }).ToArray();
+
+        var triggers = new[]
+        {
+            new { tableName = "plt_audit_event", triggerName = "trg_plt_audit_event_no_update", enabledState = "O", definition = triggerDefOverride ?? "CREATE TRIGGER trg_plt_audit_event_no_update BEFORE UPDATE ON public.plt_audit_event FOR EACH ROW EXECUTE FUNCTION plt_audit_event_append_only()" },
+            new { tableName = "plt_audit_event", triggerName = "trg_plt_audit_event_no_delete", enabledState = "O", definition = "CREATE TRIGGER trg_plt_audit_event_no_delete BEFORE DELETE ON public.plt_audit_event FOR EACH ROW EXECUTE FUNCTION plt_audit_event_append_only()" },
+            new { tableName = "plt_audit_chain", triggerName = "trg_plt_audit_chain_no_delete", enabledState = "O", definition = "CREATE TRIGGER trg_plt_audit_chain_no_delete BEFORE DELETE ON public.plt_audit_chain FOR EACH ROW EXECUTE FUNCTION plt_audit_event_append_only()" },
+            new { tableName = "plt_audit_checkpoint", triggerName = "trg_plt_audit_checkpoint_no_delete", enabledState = "O", definition = "CREATE TRIGGER trg_plt_audit_checkpoint_no_delete BEFORE DELETE ON public.plt_audit_checkpoint FOR EACH ROW EXECUTE FUNCTION plt_audit_event_append_only()" },
+        };
+
+        var functions = new[]
+        {
+            new
+            {
+                functionName = "plt_audit_event_append_only",
+                identityArgs = "",
+                owner,
+                securityDefiner = false,
+                acl = $"=X/{owner},{owner}=X/{owner}",
+                definition = "CREATE OR REPLACE FUNCTION public.plt_audit_event_append_only() RETURNS trigger LANGUAGE plpgsql AS $function$ BEGIN RAISE EXCEPTION 'append only'; END; $function$",
+            },
+        };
+
+        var columnAcls = extraColumnAcl
+            ? new object[] { new { tableName = "plt_company", columnName = "name", acl = "finvia_app=r/finvia_test" } }
+            : Array.Empty<object>();
+
+        var payload = new
+        {
+            format = "finvia-postgres-evidence-v1",
+            evidenceOrigin = "PreservedSourcePostHoc",
+            capturedAtUtc = "2026-12-01T00:00:00.0000000+00:00",
+            connection = new
+            {
+                currentDatabase = db,
+                currentUser = "postgres",
+                sessionUser = "postgres",
+                serverAddr = "127.0.0.1",
+                serverPort = 5432,
+                serverVersion = "18.0",
+                timeZone = "UTC",
+                clientEncoding = "UTF8",
+                transactionReadOnly = "on",
+                transactionIsolation = "repeatable read",
+            },
+            migrations,
+            tableDigests = digests,
+            aggregateSha256 = aggregateSha,
+            securityMetadata = new
+            {
+                schemaOwnership = new { schemaName = "public", owner, acl = $"{owner}=UC/{owner}" },
+                tables = tableMeta,
+                columnAcls,
+                functions,
+                defaultPrivileges = Array.Empty<object>(),
+                policies,
+                triggers,
+            },
+        };
+
+        return (JsonSerializer.Serialize(payload), aggregateSha);
     }
 
     private static async Task<string> ComputeSqliteFullLogicalDigestAsync(string connectionString)
@@ -577,6 +921,8 @@ public sealed class BackupRestoreVerificationTests
         string logicalDataChecksum,
         string backupCreatedAtUtc)
     {
+        var normalizedArtifactSha = artifactSha256.ToUpperInvariant();
+        var normalizedLogicalChecksum = logicalDataChecksum.ToUpperInvariant();
         var sortedMigs = migrations.OrderBy(x => x, StringComparer.Ordinal).ToArray();
         var manifestCreatedAtUtc = "2026-12-01T00:00:00.000000Z";
 
@@ -589,11 +935,11 @@ public sealed class BackupRestoreVerificationTests
         sb.Append(Tok("evidenceOrigin")).Append(Tok("BackupSnapshot"));
         sb.Append(Tok("artifactFileName")).Append(Tok(fileName));
         sb.Append(Tok("artifactSizeBytes")).Append(Tok(sizeBytes.ToString(CultureInfo.InvariantCulture)));
-        sb.Append(Tok("artifactSha256")).Append(Tok(artifactSha256));
+        sb.Append(Tok("artifactSha256")).Append(Tok(normalizedArtifactSha));
         sb.Append(Tok("archiveEntryCount")).Append(Tok(archiveEntryCount.ToString(CultureInfo.InvariantCulture)));
         sb.Append(Tok("migrations")).Append(Tok(sortedMigs.Length.ToString(CultureInfo.InvariantCulture)));
         foreach (var m in sortedMigs) { sb.Append(Tok(m)); }
-        sb.Append(Tok("logicalDataChecksum")).Append(Tok(logicalDataChecksum));
+        sb.Append(Tok("logicalDataChecksum")).Append(Tok(normalizedLogicalChecksum));
         sb.Append(Tok("backupCreatedAtUtc")).Append(Tok(backupCreatedAtUtc));
         sb.Append(Tok("manifestCreatedAtUtc")).Append(Tok(manifestCreatedAtUtc));
 
@@ -606,10 +952,10 @@ public sealed class BackupRestoreVerificationTests
             evidenceOrigin = "BackupSnapshot",
             artifactFileName = fileName,
             artifactSizeBytes = sizeBytes,
-            artifactSha256,
+            artifactSha256 = normalizedArtifactSha,
             archiveEntryCount,
             migrations = sortedMigs,
-            logicalDataChecksum,
+            logicalDataChecksum = normalizedLogicalChecksum,
             backupCreatedAtUtc,
             manifestCreatedAtUtc,
             manifestSha256 = manifestSha,
