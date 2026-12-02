@@ -452,7 +452,7 @@ public sealed class BackupRestoreVerificationTests
                     $"$evAst = [System.Management.Automation.Language.Parser]::ParseFile('{evidenceScriptPath}', [ref]$null, [ref]$null)",
                     "foreach ($fnName in @('Get-ExpectedM1Tables', 'Get-Sha256HexFromString')) { $fn = $evAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
                     $"$rsAst = [System.Management.Automation.Language.Parser]::ParseFile('{restoreScriptPath}', [ref]$null, [ref]$null)",
-                    "foreach ($fnName in @('ConvertTo-CanonicalMetadataJson', 'Test-SupportedMigrationProfile', 'Test-DigestInventory', 'Test-SecurityMetadataMatch', 'Test-PostRestoreVerification')) { $fn = $rsAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
+                    "foreach ($fnName in @('ConvertTo-CanonicalMetadataJson', 'ConvertFrom-PgAclGrammar', 'Resolve-ObjectAclTuples', 'Test-NormalizedAclEquality', 'Test-SupportedMigrationProfile', 'Test-DigestInventory', 'Test-SecurityMetadataMatch', 'Test-DatabaseAndRoleSecurityInvariants', 'Test-PostRestoreVerification')) { $fn = $rsAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
                     $"$m = (Get-Content -LiteralPath '{manifestPath.Replace("'", "''", StringComparison.Ordinal)}' -Raw) | ConvertFrom-Json",
                     $"$src = (Get-Content -LiteralPath '{sourceEvidencePath.Replace("'", "''", StringComparison.Ordinal)}' -Raw) | ConvertFrom-Json",
                     $"$rst = (Get-Content -LiteralPath '{verifyFile.Replace("'", "''", StringComparison.Ordinal)}' -Raw) | ConvertFrom-Json",
@@ -2002,7 +2002,7 @@ public sealed class BackupRestoreVerificationTests
                 identityArgs = "",
                 owner,
                 securityDefiner = false,
-                acl = $"=X/{owner},{owner}=X/{owner}",
+                acl = owner == "finvia_owner" ? $"{owner}=X/{owner},finvia_app=X/{owner}" : $"=X/{owner},{owner}=X/{owner}",
                 definition = "CREATE OR REPLACE FUNCTION public.plt_audit_event_append_only() RETURNS trigger LANGUAGE plpgsql AS $function$ BEGIN RAISE EXCEPTION 'append only'; END; $function$",
             },
         };

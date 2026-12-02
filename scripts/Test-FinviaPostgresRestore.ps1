@@ -94,14 +94,17 @@ function Assert-DisposableRestoreTarget {
         throw "Target database '$DatabaseName' must match '^finvia_ag01_verify(_[a-z0-9_]+)?$'."
     }
 
-    $expectedAuth = if ($IsVerifyExistingOnly) {
-        "I_APPROVE_EXISTING_VERIFY_ON_$DatabaseName"
+    if ($IsVerifyExistingOnly) {
+        $expectedAuth = "I_APPROVE_EXISTING_VERIFY_ON_$DatabaseName"
+        if ($AuthorizationToken -cne $expectedAuth) {
+            throw "Refusing existing verification without exact authorization token '$expectedAuth'."
+        }
     }
     else {
-        "I_APPROVE_DISPOSABLE_RESTORE_ON_$DatabaseName"
-    }
-    if ($AuthorizationToken -cne $expectedAuth) {
-        throw "Refusing operation without exact authorization token '$expectedAuth'."
+        $expectedAuth = "I_APPROVE_DISPOSABLE_RESTORE_ON_$DatabaseName"
+        if ($AuthorizationToken -cne $expectedAuth) {
+            throw "Refusing restore without exact authorization token '$expectedAuth'."
+        }
     }
 }
 
@@ -434,7 +437,7 @@ function Test-SecurityMetadataMatch {
         AdminUser      = $AdminUser
         TargetDatabase = $TargetDatabase
     }
-    $isSeparatedProfile = ($EvidenceOrigin -ceq 'BackupSnapshot') -or ([string]$SourceSec.schemaOwnership.owner -cne $ExpectedRuntimeRole)
+    $isSeparatedProfile = ($EvidenceOrigin -ceq 'BackupSnapshot')
 
     if (-not $IsRemappedMode) {
         if ([string]$SourceSec.schemaOwnership.schemaName -cne [string]$RestoredSec.schemaOwnership.schemaName -or
