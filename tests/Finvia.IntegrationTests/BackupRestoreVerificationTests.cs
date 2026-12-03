@@ -999,6 +999,11 @@ public sealed class BackupRestoreVerificationTests
                 Assert.Contains("requires -PostgresPort 55432", portOutput, StringComparison.Ordinal);
                 Assert.False(File.Exists(callLogPath), $"Invalid port {port} reached the psql stub.");
             }
+            var aclAuthRegression = Path.Combine(Path.GetDirectoryName(aclHarness)!,
+                "Test-FinviaPostgresRestoreDatabaseAclAuthentication.ps1");
+            var (authExit, authOutput) = RunScript(aclAuthRegression, []);
+            Assert.True(authExit == 0, authOutput);
+            Assert.Contains("POSTGRES_RESTORE_ACL_AUTHENTICATION_REGRESSION_PASSED", authOutput, StringComparison.Ordinal);
 
             // 2a. VerifyExistingOnly succeeds without invoking createdb or pg_restore (other than --list), writes external evidence, and leaves source artifacts untouched.
             var extOutPath = Path.Combine(tempDir, "ext-out", "verified-post-restore.json");

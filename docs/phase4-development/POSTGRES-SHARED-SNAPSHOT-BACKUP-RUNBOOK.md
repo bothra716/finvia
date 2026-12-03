@@ -349,11 +349,12 @@ in-database comparisons and the current target security contract described above
 
 Run the live ACL harness in a dedicated disposable PostgreSQL 18 environment on `127.0.0.1:55432`.
 The harness rejects other ports before invoking `psql`.
-Use a fresh cluster containing only `postgres`, `template0` and `template1`. Configure local login for
-the test administrator (`postgres`) and dynamically created test roles. Loopback-only trust
-authentication is suitable inside an isolated throwaway VM. Use English server messages for the
-connection rejection assertions (`lc_messages = 'C'`). Obtain the system identifier from the separately
-authorised cluster’s provisioning record or its `pg_controldata` output.
+Use a fresh cluster containing only `postgres`, `template0` and `template1`. Keep SCRAM-SHA-256
+authentication for the administrator (`postgres`) and the three generated test roles. The harness
+uses the PostgreSQL 18 client and requires SCRAM for each connection. Use Windows PowerShell 5.1
+with .NET Framework 4.7.2 or newer, and use English server messages for the connection rejection
+assertions (`lc_messages = 'C'`). Obtain the system identifier from the separately authorised
+cluster’s provisioning record or its `pg_controldata` output.
 
 ```powershell
 $testClusterId = Read-Host 'System identifier of the separately authorised disposable cluster'
@@ -363,10 +364,33 @@ $testClusterId = Read-Host 'System identifier of the separately authorised dispo
   -ConfirmIsolatedPostgresAclTests "I_APPROVE_POSTGRES_ACL_TESTS_ON_$testClusterId"
 ```
 
-The harness checks the cluster identity and empty database inventory before creating one new target
-and three test roles. It exercises the production SQL and real role connections. The cluster is
-retained for inspection and the owner disposes of the test environment separately. Use a fresh
-cluster for each run.
+Enter the administrator password at the harness’s secure prompt, or pass a `SecureString` with
+`-AdminPassword` from PowerShell. Each `psql` process receives only its selected role’s password in
+its own environment. The generated role passwords are independent, and role creation sends their
+SCRAM verifiers in SQL input.
+
+The harness checks identity and database inventory before creating the test roles and target.
+On success or script failure after role provisioning has been attempted, it checks the cluster
+identity again and disables only roles marked by that run, clearing their passwords. It retains
+the test database and roles for inspection. Abrupt interruption or loss of the administrator
+connection can prevent cleanup. The temporary SCRAM passwords expire one hour after creation.
+The fresh-cluster check blocks a retry while a retained test database is present. Prepare a fresh
+cluster or arrange separately authorised cleanup before retrying.
+
+The focused authentication regression uses a mocked transport with synthetic credentials.
+
+```powershell
+.\tests\Test-FinviaPostgresRestoreDatabaseAclAuthentication.ps1
+```
+
+### Authentication correction checkpoint
+
+The correction is based on `62cb03982a09b023a9c6e513c1e1cc7e1167ae2f`. The owner ran the corrected
+live harness on the isolated PostgreSQL 18 cluster with SCRAM-SHA-256 and reported the exact marker below.
+
+```text
+POSTGRES_RESTORE_DATABASE_ACL_TESTS_PASSED: target=finvia_ag01_verify_acl_test_5ef4a2030e34 cluster=7715034975659633288
+```
 
 ## Conformance execution: two credential-isolated phases
 
