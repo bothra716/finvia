@@ -421,6 +421,341 @@ function ConvertTo-CanonicalMetadataJson {
     return ($Value | ConvertTo-Json -Depth 12 -Compress)
 }
 
+function Assert-EvidenceFields {
+    param($Record, [string]$Path, [hashtable]$Fields)
+
+    if ($Record -isnot [pscustomobject]) {
+        throw "$Path must be a JSON object."
+    }
+    foreach ($name in $Fields.Keys) {
+        $property = $Record.PSObject.Properties[$name]
+        if ($null -eq $property -or $property.Name -cne $name -or $null -eq $property.Value) {
+            throw "$Path.$name is missing or null."
+        }
+        $value = $property.Value
+        $rule = $Fields[$name]
+        if ($rule -is [array]) {
+            if ($value -isnot [string] -or $value -cnotin $rule) {
+                throw "$Path.$name must be one of [$($rule -join ', ')]."
+            }
+            continue
+        }
+        $valid = switch ($rule) {
+            'object' { $value -is [pscustomobject] }
+            'array' { $value -is [array] }
+            'non-empty array' { $value -is [array] -and $value.Count -gt 0 }
+            'text' { $value -is [string] }
+            'string' { $value -is [string] -and -not [string]::IsNullOrEmpty($value) }
+            'non-blank string' { $value -is [string] -and -not [string]::IsNullOrWhiteSpace($value) }
+            'boolean' { $value -is [bool] }
+            'integer' { ($value -is [int] -or $value -is [long]) -and $value -ge 0 }
+            'SHA-256' { $value -is [string] -and $value -match '\A[0-9a-f]{64}\z' }
+            'UTC timestamp' {
+                $timestamp = [DateTimeOffset]::MinValue
+                $value -is [string] -and $value -cmatch '\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?(?:Z|\+00:00)\z' -and
+                    [DateTimeOffset]::TryParse($value, [Globalization.CultureInfo]::InvariantCulture,
+                    [Globalization.DateTimeStyles]::None, [ref]$timestamp)
+            }
+            default { throw "Unknown evidence field type '$rule'." }
+        }
+        if (-not $valid) {
+            throw "$Path.$name contains malformed $rule evidence."
+        }
+    }
+}
+
+function Assert-EvidenceRecords {
+    param($Rows, [string]$Path, [hashtable]$Fields, [string[]]$Identity = @())
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    for ($i = 0; $i -lt $Rows.Count; $i++) {
+        $row = $Rows[$i]
+        Assert-EvidenceFields $row "$Path[$i]" $Fields
+        if ($Identity.Count -gt 0) {
+            $key = ConvertTo-Json -InputObject @($Identity | ForEach-Object { $row.PSObject.Properties[$_].Value }) -Compress
+            if (-not $seen.Add($key)) {
+                throw "$Path[$i] duplicates an evidence record."
+            }
+        }
+    }
+}
+
+function Assert-EvidenceStrings {
+    param($Values, [string]$Path, [switch]$Distinct)
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    for ($i = 0; $i -lt $Values.Count; $i++) {
+        if ($Values[$i] -isnot [string] -or [string]::IsNullOrEmpty($Values[$i])) {
+            throw "$Path[$i] must be a non-empty JSON string."
+        }
+        if ($Distinct -and -not $seen.Add($Values[$i])) {
+            throw "$Path[$i] duplicates an evidence value."
+        }
+    }
+}
+
+function Assert-PostgresAclEvidence {
+    param($Entry, [string]$Path, [string]$ObjectKind, [switch]$Historical, [switch]$DefaultPrivileges)
+
+    $fields = @{}
+    $hasRawAcl = $null -ne $Entry.PSObject.Properties['acl']
+    $hasState = $null -ne $Entry.PSObject.Properties['aclState']
+    $hasTuples = $null -ne $Entry.PSObject.Properties['aclTuples']
+    if ((-not $Historical -and $ObjectKind -cne 'd') -or $hasRawAcl) { $fields['acl'] = 'text' }
+    if (-not $Historical -or $hasState) {
+        $fields['aclState'] = @('explicit', 'explicit_empty')
+        if ($ObjectKind -cne 'c') { $fields['aclState'] += 'default' }
+    }
+    if (-not $Historical -or $hasTuples) { $fields['aclTuples'] = 'array' }
+    Assert-EvidenceFields $Entry $Path $fields
+
+    $state = if ($hasState) { $Entry.aclState } else { '' }
+    if ($state -ceq 'explicit_empty' -and $hasRawAcl -and $Entry.acl -cne '') {
+        throw "$Path.acl contradicts aclState 'explicit_empty'."
+    }
+    if (-not $hasTuples) {
+        if ($state -cne 'explicit_empty' -and (-not $hasRawAcl -or [string]::IsNullOrWhiteSpace($Entry.acl))) {
+            throw "$Path.acl is missing or ambiguous legacy empty ACL evidence."
+        }
+        return
+    }
+    $emptyTuples = $Entry.aclTuples.Count -eq 0
+    if (($state -ceq 'explicit_empty' -and -not $emptyTuples) -or
+        ($emptyTuples -and ($state -ceq 'explicit' -or ($state -ceq 'default' -and -not $DefaultPrivileges)))) {
+        throw "$Path.aclTuples contradict aclState '$state'."
+    }
+    if (-not $Historical -and $hasRawAcl -and
+        ([string]::IsNullOrWhiteSpace($Entry.acl) -ne $emptyTuples)) {
+        throw "$Path.acl contradicts the emptiness of aclTuples."
+    }
+    $privileges = @(switch -CaseSensitive ($ObjectKind) {
+        'c' { 'SELECT', 'INSERT', 'UPDATE', 'REFERENCES' }
+        'd' { 'CONNECT', 'CREATE', 'TEMPORARY' }
+        'f' { 'EXECUTE' }
+        'L' { 'SELECT', 'UPDATE' }
+        'n' { 'CREATE', 'USAGE' }
+        'r' { 'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'MAINTAIN' }
+        'S' { 'SELECT', 'UPDATE', 'USAGE' }
+        'T' { 'USAGE' }
+    })
+    Assert-EvidenceRecords $Entry.aclTuples "$Path.aclTuples" @{
+        grantor = 'string'; granteeKind = @('public', 'role'); grantee = 'string'
+        privilegeType = $privileges; isGrantable = 'boolean'
+    } @('grantor', 'granteeKind', 'grantee', 'privilegeType')
+    for ($i = 0; $i -lt $Entry.aclTuples.Count; $i++) {
+        $tuple = $Entry.aclTuples[$i]
+        if ($tuple.granteeKind -ceq 'public' -and $tuple.grantee -cne 'PUBLIC') {
+            throw "$Path.aclTuples[$i].grantee must be 'PUBLIC' when granteeKind is 'public'."
+        }
+    }
+}
+
+function Assert-RoleMembershipEvidence {
+    param($RoleSecurity, [string]$Path)
+
+    Assert-EvidenceFields $RoleSecurity $Path @{ roleMemberships = 'array' }
+    Assert-EvidenceRecords $RoleSecurity.roleMemberships "$Path.roleMemberships" @{
+        role = 'string'; member = 'string'; grantor = 'string'
+        adminOption = 'boolean'; inheritOption = 'boolean'; setOption = 'boolean'
+    } @('role', 'member', 'grantor')
+}
+
+function Assert-PostgresSecurityEvidence {
+    param($Security, [string]$Path, [switch]$Historical)
+
+    Assert-EvidenceFields $Security $Path @{
+        schemaOwnership = 'object'
+        tables = 'non-empty array'; columnAcls = 'array'; functions = 'non-empty array'; defaultPrivileges = 'array'
+        policies = 'non-empty array'; triggers = 'non-empty array'
+    }
+    Assert-EvidenceFields $Security.schemaOwnership "$Path.schemaOwnership" @{ schemaName = @('public'); owner = 'string' }
+    Assert-PostgresAclEvidence $Security.schemaOwnership "$Path.schemaOwnership" 'n' -Historical:$Historical
+
+    foreach ($group in @(
+        @{ Name = 'tables'; Kind = 'r'; Key = @('tableName'); Fields = @{ tableName = 'string'; owner = 'string'; rowSecurityEnabled = 'boolean'; forceRowSecurity = 'boolean' } },
+        @{ Name = 'columnAcls'; Kind = 'c'; Key = @('tableName', 'columnName'); Fields = @{ tableName = 'string'; columnName = 'string' } },
+        @{ Name = 'functions'; Kind = 'f'; Key = @('functionName', 'identityArgs'); Fields = @{ functionName = 'string'; identityArgs = 'text'; owner = 'string'; securityDefiner = 'boolean'; definition = 'non-blank string' } },
+        @{ Name = 'defaultPrivileges'; Key = @('roleName', 'schemaName', 'objType'); Fields = @{ roleName = 'string'; schemaName = @('', 'public'); objType = @('r', 'S', 'f', 'T', 'n', 'L') } }
+    )) {
+        $name = $group.Name
+        $rows = $Security.$name
+        Assert-EvidenceRecords $rows "$Path.$name" $group.Fields $group.Key
+        $defaults = $name -ceq 'defaultPrivileges'
+        for ($i = 0; $i -lt $rows.Count; $i++) {
+            $kind = if ($defaults) { $rows[$i].objType } else { $group.Kind }
+            Assert-PostgresAclEvidence $rows[$i] "$Path.$name[$i]" $kind -Historical:$Historical -DefaultPrivileges:$defaults
+        }
+    }
+    Assert-EvidenceRecords $Security.policies "$Path.policies" @{
+        tableName = 'string'; policyName = 'string'; permissive = @('PERMISSIVE', 'RESTRICTIVE'); roles = 'array'
+        cmd = @('ALL', 'SELECT', 'INSERT', 'UPDATE', 'DELETE'); qual = 'text'; withCheck = 'text'
+    } @('tableName', 'policyName')
+    for ($i = 0; $i -lt $Security.policies.Count; $i++) {
+        Assert-EvidenceStrings $Security.policies[$i].roles "$Path.policies[$i].roles"
+    }
+    Assert-EvidenceRecords $Security.triggers "$Path.triggers" @{
+        tableName = 'string'; triggerName = 'string'; enabledState = @('O', 'D', 'R', 'A'); definition = 'non-blank string'
+    } @('tableName', 'triggerName')
+
+    $additive = @{
+        databaseSecurity = 'object'; roleSecurity = 'object'; objectInventory = 'object'
+        effectiveTablePrivileges = 'array'; effectiveColumnPrivileges = 'array'
+    }
+    foreach ($name in $additive.Keys) {
+        if (-not $Historical -or $null -ne $Security.PSObject.Properties[$name]) {
+            Assert-EvidenceFields $Security $Path @{ $name = $additive[$name] }
+        }
+    }
+    if ($null -ne $Security.PSObject.Properties['databaseSecurity']) {
+        Assert-EvidenceFields $Security.databaseSecurity "$Path.databaseSecurity" @{ owner = 'string' }
+        Assert-PostgresAclEvidence $Security.databaseSecurity "$Path.databaseSecurity" 'd'
+    }
+    if ($null -ne $Security.PSObject.Properties['roleSecurity']) {
+        $roles = $Security.roleSecurity
+        Assert-EvidenceFields $roles "$Path.roleSecurity" @{ roles = 'array'; databaseConnectRoles = 'array' }
+        Assert-RoleMembershipEvidence $roles "$Path.roleSecurity"
+        Assert-EvidenceRecords $roles.roles "$Path.roleSecurity.roles" @{
+            rolname = 'string'; rolsuper = 'boolean'; rolinherit = 'boolean'; rolcreaterole = 'boolean'
+            rolcreatedb = 'boolean'; rolcanlogin = 'boolean'; rolreplication = 'boolean'; rolbypassrls = 'boolean'
+        } @('rolname')
+        Assert-EvidenceRecords $roles.databaseConnectRoles "$Path.roleSecurity.databaseConnectRoles" @{
+            rolname = 'string'; hasConnect = 'boolean'; hasCreate = 'boolean'; hasTemp = 'boolean'
+        } @('rolname')
+    }
+    if ($null -ne $Security.PSObject.Properties['objectInventory']) {
+        $inventory = $Security.objectInventory
+        Assert-EvidenceFields $inventory "$Path.objectInventory" @{ relations = 'non-empty array'; procedures = 'non-empty array' }
+        Assert-EvidenceRecords $inventory.relations "$Path.objectInventory.relations" @{
+            name = 'string'; relkind = @('r', 'p', 'v', 'm', 'f', 'S'); owner = 'string'
+        } @('name')
+        Assert-EvidenceRecords $inventory.procedures "$Path.objectInventory.procedures" @{
+            name = 'string'; identityArgs = 'text'; prokind = @('f', 'p', 'a', 'w'); owner = 'string'
+        } @('name', 'identityArgs')
+    }
+    if ($null -ne $Security.PSObject.Properties['effectiveTablePrivileges']) {
+        Assert-EvidenceRecords $Security.effectiveTablePrivileges "$Path.effectiveTablePrivileges" @{
+            tableName = 'string'; role = 'string'; SELECT = 'boolean'; INSERT = 'boolean'; UPDATE = 'boolean'
+            DELETE = 'boolean'; TRUNCATE = 'boolean'; REFERENCES = 'boolean'; TRIGGER = 'boolean'; MAINTAIN = 'boolean'
+        } @('tableName', 'role')
+    }
+    if ($null -ne $Security.PSObject.Properties['effectiveColumnPrivileges']) {
+        Assert-EvidenceRecords $Security.effectiveColumnPrivileges "$Path.effectiveColumnPrivileges" @{
+            tableName = 'string'; columnName = 'string'; role = 'string'
+            SELECT = 'boolean'; INSERT = 'boolean'; UPDATE = 'boolean'; REFERENCES = 'boolean'
+        } @('tableName', 'columnName', 'role')
+    }
+}
+
+function Assert-SeparatedEvidenceCoverage {
+    param($Security, [string]$Path)
+
+    $tables = @(Get-ExpectedM1Tables)
+    $roles = @('finvia_owner', 'finvia_app')
+    foreach ($table in $tables) {
+        if ($Security.tables.tableName -cnotcontains $table) {
+            throw "$Path.tables omits '$table'."
+        }
+        if ($Security.objectInventory.relations.name -cnotcontains $table) {
+            throw "$Path.objectInventory.relations omits '$table'."
+        }
+    }
+    if ($Security.objectInventory.procedures.name -cnotcontains 'plt_audit_event_append_only') {
+        throw "$Path.objectInventory.procedures omits the append-only audit function."
+    }
+    foreach ($role in $roles) {
+        if ($Security.roleSecurity.roles.rolname -cnotcontains $role) {
+            throw "$Path.roleSecurity.roles omits '$role'."
+        }
+        if ($Security.roleSecurity.databaseConnectRoles.rolname -cnotcontains $role) {
+            throw "$Path.roleSecurity.databaseConnectRoles omits '$role'."
+        }
+    }
+    foreach ($name in @('effectiveTablePrivileges', 'effectiveColumnPrivileges')) {
+        foreach ($row in $Security.$name) {
+            if ($tables -cnotcontains $row.tableName -or $roles -cnotcontains $row.role) {
+                throw "$Path.$name contains a row outside the separated-role inventory."
+            }
+        }
+    }
+    # Type and uniqueness checks already establish an upper bound of one row per role and object.
+    if ($Security.effectiveTablePrivileges.Count -ne ($tables.Count * $roles.Count)) {
+        throw "$Path.effectiveTablePrivileges must cover both roles on every approved table."
+    }
+    $columnKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    $coveredTables = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($row in $Security.effectiveColumnPrivileges) {
+        [void]$columnKeys.Add("$($row.tableName)/$($row.columnName)")
+        [void]$coveredTables.Add($row.tableName)
+    }
+    if ($coveredTables.Count -ne $tables.Count -or $Security.effectiveColumnPrivileges.Count -ne ($columnKeys.Count * $roles.Count)) {
+        throw "$Path.effectiveColumnPrivileges must cover both roles for each column and every approved table."
+    }
+}
+
+function Assert-PostgresRestoreEvidence {
+    param($Evidence, [string]$Path, [switch]$SeparatedRoles)
+
+    # The live collector returns the envelope as an ordered dictionary. Its nested records are parsed JSON objects.
+    if ($Evidence -is [System.Collections.IDictionary]) { $Evidence = [pscustomobject]$Evidence }
+    Assert-EvidenceFields $Evidence $Path @{
+        format = 'string'; evidenceOrigin = 'string'; connection = 'object'; securityMetadata = 'object'
+        migrations = 'non-empty array'; tableDigests = 'non-empty array'; aggregateSha256 = 'SHA-256'
+    }
+    if ($Evidence.format -cne 'finvia-postgres-evidence-v1') {
+        throw "Unexpected $Path.format '$($Evidence.format)'."
+    }
+    if ($Path -ceq 'SourceEvidence' -and $Evidence.evidenceOrigin -cnotin @('BackupSnapshot', 'PreservedSourcePostHoc')) {
+        throw "Evidence origin mismatch: unsupported $Path.evidenceOrigin '$($Evidence.evidenceOrigin)'."
+    }
+    if ($Path -ceq 'RestoredEvidence' -and $Evidence.evidenceOrigin -cne 'PostRestoreVerification') {
+        throw "$Path.evidenceOrigin is invalid. Restored evidence origin must be 'PostRestoreVerification'."
+    }
+    $historical = $Evidence.evidenceOrigin -ceq 'PreservedSourcePostHoc'
+    if (-not $historical -or $null -ne $Evidence.PSObject.Properties['capturedAtUtc']) {
+        Assert-EvidenceFields $Evidence $Path @{ capturedAtUtc = 'UTC timestamp' }
+    }
+    Assert-EvidenceFields $Evidence.connection "$Path.connection" @{ currentDatabase = 'string'; databaseOwner = 'string' }
+    $sessionFields = @{
+        currentUser = 'string'; sessionUser = 'string'; rolsuper = 'boolean'; rolbypassrls = 'boolean'
+        rowSecurity = @('off'); importedSnapshotId = 'text'; serverAddr = @('127.0.0.1'); serverPort = 'integer'
+        serverVersion = 'non-blank string'; timeZone = @('UTC'); clientEncoding = @('UTF8')
+        transactionReadOnly = @('on'); transactionIsolation = @('repeatable read')
+    }
+    foreach ($name in $sessionFields.Keys) {
+        if (-not $historical -or $null -ne $Evidence.connection.PSObject.Properties[$name]) {
+            Assert-EvidenceFields $Evidence.connection "$Path.connection" @{ $name = $sessionFields[$name] }
+        }
+    }
+    $connection = $Evidence.connection
+    if ($null -ne $connection.PSObject.Properties['serverPort'] -and $connection.serverPort -ne 5432) {
+        throw "$Path.connection.serverPort must be 5432."
+    }
+    if ($null -ne $connection.PSObject.Properties['rolsuper'] -and $null -ne $connection.PSObject.Properties['rolbypassrls'] -and
+        -not ($connection.rolsuper -or $connection.rolbypassrls)) {
+        throw "$Path.connection.rolsuper or $Path.connection.rolbypassrls must be true for unfiltered evidence."
+    }
+    if ($Evidence.evidenceOrigin -ceq 'BackupSnapshot') {
+        if ($connection.importedSnapshotId -notmatch '\A[0-9a-f]+-[0-9a-f]+-[0-9]+\z') {
+            throw "BackupSnapshot source evidence requires a valid importedSnapshotId in $Path.connection.importedSnapshotId."
+        }
+    }
+    elseif ($null -ne $connection.PSObject.Properties['importedSnapshotId'] -and $connection.importedSnapshotId -cne '') {
+        throw "$Path.connection.importedSnapshotId must be empty for '$($Evidence.evidenceOrigin)'."
+    }
+    Assert-EvidenceStrings $Evidence.migrations "$Path.migrations" -Distinct
+    Assert-EvidenceRecords $Evidence.tableDigests "$Path.tableDigests" @{
+        tableName = 'string'; rowCount = 'integer'; sha256 = 'SHA-256'
+    }
+    Assert-PostgresSecurityEvidence $Evidence.securityMetadata "$Path.securityMetadata" -Historical:$historical
+    if ($null -ne $Evidence.securityMetadata.PSObject.Properties['databaseSecurity'] -and
+        $Evidence.securityMetadata.databaseSecurity.owner -cne $connection.databaseOwner) {
+        throw "$Path.securityMetadata.databaseSecurity.owner disagrees with connection.databaseOwner."
+    }
+    if ($SeparatedRoles -or $Evidence.evidenceOrigin -ceq 'BackupSnapshot') {
+        Assert-SeparatedEvidenceCoverage $Evidence.securityMetadata "$Path.securityMetadata"
+    }
+}
+
 function Test-DigestInventory {
     param(
         [Parameter(Mandatory)]$Digests,
@@ -449,7 +784,7 @@ function Test-DigestInventory {
             throw "$Label contains invalid rowCount '$($item.rowCount)' for '$tbl'."
         }
         $hashVal = [string]$item.sha256
-        if ($hashVal -cnotmatch '^[0-9a-f]{64}$') {
+        if ($hashVal -cnotmatch '\A[0-9a-f]{64}\z') {
             throw "$Label contains malformed SHA-256 '$hashVal' for '$tbl'."
         }
         $byName[$tbl] = $item
@@ -518,6 +853,12 @@ function Resolve-ObjectAclTuples {
 
     $hasTuples = ($null -ne $Entry.PSObject.Properties['aclTuples'])
     $hasState = ($null -ne $Entry.PSObject.Properties['aclState'])
+    if ($hasState -and $Entry.aclState -isnot [string]) {
+        throw "Malformed aclState on '$ObjectLabel': expected a JSON string."
+    }
+    if ($null -ne $Entry.PSObject.Properties['acl'] -and $Entry.acl -isnot [string]) {
+        throw "Malformed acl on '$ObjectLabel': expected a JSON string."
+    }
     $aclState = if ($hasState) { [string]$Entry.aclState } else { '' }
 
     $knownAclStates = @('', 'default', 'explicit', 'explicit_empty')
@@ -529,17 +870,18 @@ function Resolve-ObjectAclTuples {
         if ($null -eq $Entry.aclTuples) {
             throw "Malformed aclTuples (null) on '$ObjectLabel'."
         }
+        if ($Entry.aclTuples -isnot [array]) {
+            throw "Malformed aclTuples on '$ObjectLabel': expected a JSON array."
+        }
         if ([string]::IsNullOrWhiteSpace($aclState)) { $aclState = 'explicit' }
         if ($aclState -ceq 'explicit_empty' -and @($Entry.aclTuples).Count -gt 0) {
             throw "Contradictory ACL evidence on '$ObjectLabel': aclState='explicit_empty' with $(@($Entry.aclTuples).Count) tuple(s)."
         }
         foreach ($tp in @($Entry.aclTuples)) {
-            if ($null -eq $tp -or
-                [string]::IsNullOrWhiteSpace([string]$tp.grantor) -or
-                ([string]$tp.granteeKind -notin @('public', 'role')) -or
-                [string]::IsNullOrWhiteSpace([string]$tp.grantee) -or
-                [string]::IsNullOrWhiteSpace([string]$tp.privilegeType) -or
-                ($null -eq $tp.PSObject.Properties['isGrantable'])) {
+            Assert-EvidenceFields $tp "Malformed ACL tuple on '$ObjectLabel'" @{
+                grantor = 'string'; granteeKind = 'string'; grantee = 'string'; privilegeType = 'string'
+            }
+            if ($tp.granteeKind -cnotin @('public', 'role') -or ($tp.granteeKind -ceq 'public' -and $tp.grantee -cne 'PUBLIC')) {
                 throw "Malformed ACL tuple on '$ObjectLabel'."
             }
             Assert-AclGrantableBoolean -Tuple $tp -ObjectLabel $ObjectLabel -Origin 'supplied aclTuples'
@@ -552,7 +894,7 @@ function Resolve-ObjectAclTuples {
         return [pscustomobject]@{ AclState = 'explicit_empty'; Tuples = @() }
     }
 
-    $aclText = [string]$Entry.acl
+    $aclText = if ($null -ne $Entry.PSObject.Properties['acl']) { $Entry.acl } else { '' }
     if ([string]::IsNullOrWhiteSpace($aclText)) {
         throw "Ambiguous legacy empty ACL on '$ObjectLabel': cannot distinguish NULL/default from explicitly empty '{}' without aclState/aclTuples."
     }
@@ -605,12 +947,12 @@ ROLLBACK;
         throw "PostgreSQL-native legacy ACL canonicalization returned empty tuple set for non-empty ACL on '$ObjectLabel'."
     }
     foreach ($tp in $parsedList) {
-        if ($null -eq $tp -or
-            [string]::IsNullOrWhiteSpace([string]$tp.grantor) -or
-            ([string]$tp.granteeKind -notin @('public', 'role')) -or
-            [string]::IsNullOrWhiteSpace([string]$tp.grantee) -or
-            [string]::IsNullOrWhiteSpace([string]$tp.privilegeType) -or
-            ($null -eq $tp.PSObject.Properties['isGrantable'])) {
+        Assert-EvidenceFields $tp "PostgreSQL-native legacy ACL canonicalization returned unexpected tuple shape for '$ObjectLabel'" @{
+            grantor = 'string'; granteeKind = 'string'; grantee = 'string'; privilegeType = 'string'
+        }
+        if ($tp.granteeKind -cnotin @('public', 'role') -or
+            ($tp.granteeKind -ceq 'public' -and $tp.grantee -cne 'PUBLIC') -or
+            $null -eq $tp.PSObject.Properties['isGrantable']) {
             throw "PostgreSQL-native legacy ACL canonicalization returned unexpected tuple shape for '$ObjectLabel'."
         }
         Assert-AclGrantableBoolean -Tuple $tp -ObjectLabel $ObjectLabel -Origin 'PostgreSQL-native aclexplode output'
@@ -652,6 +994,9 @@ function Test-SecurityMetadataMatch {
         [string]$AdminUser = 'postgres',
         [string]$TargetDatabase = 'postgres'
     )
+
+    Assert-EvidenceFields $SourceSec 'SourceEvidence.securityMetadata' @{ columnAcls = 'array'; defaultPrivileges = 'array' }
+    Assert-EvidenceFields $RestoredSec 'RestoredEvidence.securityMetadata' @{ columnAcls = 'array'; defaultPrivileges = 'array' }
 
     $aclCtx = @{
         PsqlPath       = $PsqlPath
@@ -946,9 +1291,8 @@ function Test-DatabaseAndRoleSecurityInvariants {
             }
         }
 
-        $memberships = @(if ($null -ne $roleSec.PSObject.Properties['roleMemberships'] -and $null -ne $roleSec.roleMemberships) {
-            $roleSec.roleMemberships
-        })
+        Assert-RoleMembershipEvidence $roleSec 'roleSecurity'
+        $memberships = $roleSec.roleMemberships
 
         $badMembership = @($memberships | Where-Object {
                 ($_.member -ceq $ExpectedRuntimeRole -and $_.role -in @($ExpectedOwnerRole, 'postgres')) -or
@@ -1119,12 +1463,13 @@ function Test-DatabaseAndRoleSecurityInvariants {
     }
 
     # --- Explicit column ACLs, default privileges, grant options -------------------------------
-    $columnAcls = @(if ($null -ne $RestoredSec.PSObject.Properties['columnAcls'] -and $null -ne $RestoredSec.columnAcls) { $RestoredSec.columnAcls })
+    Assert-EvidenceFields $RestoredSec 'securityMetadata' @{ columnAcls = 'array'; defaultPrivileges = 'array' }
+    $columnAcls = $RestoredSec.columnAcls
     if ($columnAcls.Count -gt 0) {
         throw "Column ACL invariant failed: explicit column-level ACLs exist on '$($columnAcls[0].tableName).$($columnAcls[0].columnName)'."
     }
 
-    $defaultPrivileges = @(if ($null -ne $RestoredSec.PSObject.Properties['defaultPrivileges'] -and $null -ne $RestoredSec.defaultPrivileges) { $RestoredSec.defaultPrivileges })
+    $defaultPrivileges = $RestoredSec.defaultPrivileges
     $badDefaults = @($defaultPrivileges | Where-Object { [string]$_.roleName -in @($ExpectedOwnerRole, $ExpectedRuntimeRole) })
     if ($badDefaults.Count -gt 0) {
         throw "Default privilege invariant failed: default privileges exist for '$($badDefaults[0].roleName)' in schema '$($badDefaults[0].schemaName)'."
@@ -1167,7 +1512,7 @@ function Test-SupportedMigrationProfile {
         [Parameter(Mandatory)][string]$Label
     )
 
-    $actual = @($Migrations | ForEach-Object { [string]$_ } | Sort-Object -Unique)
+    $actual = @($Migrations | ForEach-Object { [string]$_ } | Sort-Object -CaseSensitive)
     $historical3 = @(
         '20261130122056_InitialCreate',
         '20261130130343_AddAuditCheckpoint',
@@ -1182,10 +1527,11 @@ function Test-SupportedMigrationProfile {
     ) | Sort-Object
 
     $actualJoined = $actual -join ','
-    if (($actualJoined -ceq ($historical3 -join ',')) -or ($actualJoined -ceq ($current5 -join ','))) {
+    if (($actual.Count -eq $historical3.Count -and $actualJoined.Equals(($historical3 -join ','), [StringComparison]::Ordinal)) -or
+        ($actual.Count -eq $current5.Count -and $actualJoined.Equals(($current5 -join ','), [StringComparison]::Ordinal))) {
         return
     }
-    throw "$Label contains unsupported migration profile: [$actualJoined]."
+    throw "$Label.migrations contains unsupported migration profile: [$actualJoined]."
 }
 
 function Test-PostRestoreVerification {
@@ -1200,18 +1546,12 @@ function Test-PostRestoreVerification {
         [bool]$RuntimeAccessWithheld = $false
     )
 
+    Assert-PostgresRestoreEvidence $SourceEvidence 'SourceEvidence'
+    $separated = $SourceEvidence.evidenceOrigin -ceq 'BackupSnapshot'
+    Assert-PostgresRestoreEvidence $RestoredEvidence 'RestoredEvidence' -SeparatedRoles:$separated
+
     if ([string]$RestoredEvidence.connection.currentDatabase -cne $ExpectedDatabase) {
         throw "Post-restore database identity mismatch: expected '$ExpectedDatabase', actual '$($RestoredEvidence.connection.currentDatabase)'."
-    }
-
-    if ([string]$SourceEvidence.evidenceOrigin -notin @('BackupSnapshot', 'PreservedSourcePostHoc')) {
-        throw "Source evidence origin '$($SourceEvidence.evidenceOrigin)' is not an accepted source provenance (expected BackupSnapshot or PreservedSourcePostHoc)."
-    }
-    if ([string]$RestoredEvidence.evidenceOrigin -cne 'PostRestoreVerification') {
-        throw "Restored evidence origin must be 'PostRestoreVerification', got '$($RestoredEvidence.evidenceOrigin)'."
-    }
-    if (-not [string]::IsNullOrWhiteSpace($RestoredEvidence.connection.importedSnapshotId)) {
-        throw "PostRestoreVerification evidence must not claim an importedSnapshotId."
     }
 
     if (-not $IsRemappedMode) {
@@ -1251,6 +1591,14 @@ function Test-PostRestoreVerification {
         $rstInv.Aggregate -cne ([string]$RestoredEvidence.aggregateSha256).ToLowerInvariant() -or
         $rstInv.Aggregate -cne $expectedChecksum) {
         throw ("Aggregate logical checksum mismatch: manifest={0}, source={1}, restored={2}." -f $expectedChecksum, $srcInv.Aggregate, $rstInv.Aggregate)
+    }
+
+    if ($separated) {
+        $sourceColumns = @($SourceEvidence.securityMetadata.effectiveColumnPrivileges | ForEach-Object { "$($_.tableName)/$($_.columnName)" } | Sort-Object -CaseSensitive -Unique)
+        $restoredColumns = @($RestoredEvidence.securityMetadata.effectiveColumnPrivileges | ForEach-Object { "$($_.tableName)/$($_.columnName)" } | Sort-Object -CaseSensitive -Unique)
+        if (@(Compare-Object -ReferenceObject $sourceColumns -DifferenceObject $restoredColumns -CaseSensitive).Count -gt 0) {
+            throw 'RestoredEvidence.securityMetadata.effectiveColumnPrivileges inventory differs from SourceEvidence.'
+        }
     }
 
     Test-SecurityMetadataMatch `
@@ -1330,10 +1678,17 @@ finally {
 if ($actualSourceEvidenceSha -cne $expectedSourceEvidenceShaNormalized) {
     throw "Source evidence SHA-256 '$actualSourceEvidenceSha' does not match trusted ExpectedSourceEvidenceSha256 '$expectedSourceEvidenceShaNormalized'."
 }
-$sourceEvidence = ([System.Text.Encoding]::UTF8.GetString($sourceEvidenceBytes)) | ConvertFrom-Json
-if ([string]$sourceEvidence.format -cne 'finvia-postgres-evidence-v1') {
-    throw "Unexpected source evidence format '$($sourceEvidence.format)'."
+$sourceEvidenceText = [System.Text.Encoding]::UTF8.GetString($sourceEvidenceBytes)
+if (-not $sourceEvidenceText.TrimStart([char]0xfeff).TrimStart().StartsWith('{', [System.StringComparison]::Ordinal)) {
+    throw 'SourceEvidence must be a JSON object.'
 }
+$jsonParameters = @{ InputObject = $sourceEvidenceText }
+if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) {
+    # Recent PowerShell versions otherwise convert ISO strings to DateTime before shape validation.
+    $jsonParameters['DateKind'] = 'String'
+}
+$sourceEvidence = ConvertFrom-Json @jsonParameters
+Assert-PostgresRestoreEvidence $sourceEvidence 'SourceEvidence'
 
 # Read the manifest bytes once, hash exactly those bytes, and parse those same bytes. The trusted
 # manifest hash is required for -VerifyExistingOnly and for BackupSnapshot verification once the evidence
@@ -1356,9 +1711,6 @@ if ([string]$manifest.databaseIdentity -cne $ExpectedSourceDatabase) {
 if ([string]$sourceEvidence.evidenceOrigin -cne [string]$manifest.evidenceOrigin) {
     throw "Evidence origin mismatch: sourceEvidence='$($sourceEvidence.evidenceOrigin)' manifest='$($manifest.evidenceOrigin)'."
 }
-if ([string]$sourceEvidence.evidenceOrigin -notin @('PreservedSourcePostHoc', 'BackupSnapshot')) {
-    throw "Unsupported evidenceOrigin '$($sourceEvidence.evidenceOrigin)'."
-}
 
 $manifestShaRequired = ($VerifyExistingOnly -or [string]$sourceEvidence.evidenceOrigin -ceq 'BackupSnapshot')
 if ($manifestShaRequired -and [string]::IsNullOrWhiteSpace($expectedManifestShaNormalized)) {
@@ -1374,9 +1726,6 @@ $manSnapProp = $manifest.PSObject.Properties['snapshotId']
 $manSnapshotId = if ($manSnapProp) { [string]$manifest.snapshotId } else { '' }
 
 if ([string]$sourceEvidence.evidenceOrigin -ceq 'BackupSnapshot') {
-    if ([string]::IsNullOrWhiteSpace($srcSnapshotId) -or ($srcSnapshotId -notmatch '^[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9]+$')) {
-        throw "BackupSnapshot source evidence requires a valid importedSnapshotId (got '$srcSnapshotId')."
-    }
     if ([string]::IsNullOrWhiteSpace($manSnapshotId) -or ($manSnapshotId -notmatch '^[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9]+$')) {
         throw "BackupSnapshot manifest requires a valid snapshotId (got '$manSnapshotId')."
     }

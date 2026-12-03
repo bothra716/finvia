@@ -464,7 +464,7 @@ public sealed class PostgresBackupSecurityInvariantsTests
             var harnessPath = Path.Combine(tempDir, "f04.ps1");
             File.WriteAllText(harnessPath, string.Join(Environment.NewLine,
                 "$ErrorActionPreference = 'Stop'",
-                "$PsqlPath = 'psql'; $ExpectedServerAddr = '127.0.0.1'",
+                "$PsqlPath = 'unused-psql.exe'; $ExpectedServerAddr = '127.0.0.1'",
                 $". '{Escape(helpersPath)}'",
                 $"$evidencePath = '{Escape(evidencePath)}'",
                 "function Get-FreshMetadata { return (Get-Content -LiteralPath $evidencePath -Raw | ConvertFrom-Json).securityMetadata }",
@@ -475,8 +475,10 @@ public sealed class PostgresBackupSecurityInvariantsTests
                 "  try { Test-DatabaseAndRoleSecurityInvariants -RestoredSec $sec -ExpectedOwnerRole 'finvia_owner' -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' } catch { $err = $_.Exception.Message }",
                 "  if ($err -notmatch $pattern) { throw ('missing {0} was not rejected as expected: {1}' -f $section, $err) }",
                 "}",
-                "# A complete separated-role metadata set is accepted before any mutation.",
-                "Test-DatabaseAndRoleSecurityInvariants -RestoredSec (Get-FreshMetadata) -ExpectedOwnerRole 'finvia_owner' -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot'",
+                "# A complete separated-role metadata set includes a genuine empty JSON membership array.",
+                "$complete = Get-FreshMetadata",
+                "if ($complete.roleSecurity.roleMemberships -isnot [array] -or $complete.roleSecurity.roleMemberships.Count -ne 0) { throw 'Expected the synthetic membership array to be empty.' }",
+                "Test-DatabaseAndRoleSecurityInvariants -RestoredSec $complete -ExpectedOwnerRole 'finvia_owner' -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot'",
                 "Assert-SectionRejected 'databaseSecurity' 'databaseSecurity'",
                 "Assert-SectionRejected 'roleSecurity' 'roleSecurity'",
                 "Assert-SectionRejected 'schemaOwnership' 'schemaOwnership'",
@@ -489,6 +491,39 @@ public sealed class PostgresBackupSecurityInvariantsTests
                 "$err = ''",
                 "try { Test-DatabaseAndRoleSecurityInvariants -RestoredSec $sec -ExpectedOwnerRole 'finvia_owner' -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' } catch { $err = $_.Exception.Message }",
                 "if ($err -notmatch 'databaseConnectRoles') { throw ('missing databaseConnectRoles was not rejected: ' + $err) }",
+                "function Assert-MembershipsRejected($sec, $label) {",
+                "  $err = ''",
+                "  try { Test-DatabaseAndRoleSecurityInvariants -RestoredSec $sec -ExpectedOwnerRole 'finvia_owner' -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' } catch { $err = $_.Exception.Message }",
+                "  if ($err -notmatch 'roleSecurity\\.roleMemberships') { throw ('{0} roleMemberships was not rejected as expected: {1}' -f $label, $err) }",
+                "}",
+                "$sec = Get-FreshMetadata",
+                "$sec.roleSecurity.PSObject.Properties.Remove('roleMemberships')",
+                "Assert-MembershipsRejected $sec 'missing'",
+                "$validMembership = '{\"role\":\"unrelated_group\",\"member\":\"unrelated_user\",\"grantor\":\"postgres\",\"adminOption\":false,\"inheritOption\":true,\"setOption\":false}'",
+                "$invalidMemberships = [ordered]@{",
+                "  'null field' = 'null'",
+                "  'boolean field' = 'false'",
+                "  'number field' = '0'",
+                "  'string field' = '\"[]\"'",
+                "  'object field' = $validMembership",
+                "  'null row' = '[null]'",
+                "  'scalar row' = '[true]'",
+                "  'nested array row' = '[[]]'",
+                "  'missing row fields' = '[{}]'",
+                "  'missing option' = ('[' + $validMembership.Replace(',\"setOption\":false', '') + ']')",
+                "  'numeric member' = ('[' + $validMembership.Replace('\"unrelated_user\"', '2') + ']')",
+                "  'empty grantor' = ('[' + $validMembership.Replace('\"postgres\"', '\"\"') + ']')",
+                "  'null role' = ('[' + $validMembership.Replace('\"unrelated_group\"', 'null') + ']')",
+                "  'string option' = ('[' + $validMembership.Replace('\"inheritOption\":true', '\"inheritOption\":\"true\"') + ']')",
+                "}",
+                "foreach ($case in $invalidMemberships.GetEnumerator()) {",
+                "  $sec = Get-FreshMetadata",
+                "  $sec.roleSecurity.roleMemberships = (('{\"value\":' + $case.Value + '}') | ConvertFrom-Json).value",
+                "  Assert-MembershipsRejected $sec $case.Key",
+                "}",
+                "# An actual singleton JSON array with a valid unrelated membership remains accepted.",
+                "$complete.roleSecurity.roleMemberships = (('{\"value\":[' + $validMembership + ']}') | ConvertFrom-Json).value",
+                "Test-DatabaseAndRoleSecurityInvariants -RestoredSec $complete -ExpectedOwnerRole 'finvia_owner' -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot'",
                 "# Historical single-role evidence keeps its legacy shape and is still accepted.",
                 "$legacy = Get-FreshMetadata",
                 "foreach ($section in @('databaseSecurity', 'roleSecurity', 'objectInventory', 'effectiveTablePrivileges', 'effectiveColumnPrivileges')) { $legacy.PSObject.Properties.Remove($section) }",
@@ -498,6 +533,7 @@ public sealed class PostgresBackupSecurityInvariantsTests
             var (exitCode, output) = RunScript(harnessPath, []);
             Assert.True(exitCode == 0, $"F04 fail-closed harness failed: {output}");
             Assert.Contains("F04_OK", output, StringComparison.Ordinal);
+            AssertCompleteEvidenceShapes(tempDir, helpersPath, evidencePath);
         }
         finally
         {
@@ -1007,6 +1043,191 @@ public sealed class PostgresBackupSecurityInvariantsTests
         var helpersPath = Path.Combine(directory, "restore-helpers.ps1");
         File.WriteAllText(helpersPath, helpers, Encoding.UTF8);
         return helpersPath;
+    }
+
+    private static void AssertCompleteEvidenceShapes(string directory, string helpersPath, string evidencePath)
+    {
+        var harnessPath = Path.Combine(directory, "complete-evidence.ps1");
+        File.WriteAllText(harnessPath, $$"""
+            $ErrorActionPreference = 'Stop'
+            $PsqlPath = 'unused-psql.exe'
+            $PostgresHost = '127.0.0.1'
+            $PostgresPort = 5432
+            $ExpectedServerAddr = '127.0.0.1'
+            $AdminUser = 'postgres'
+            . '{{Escape(helpersPath)}}'
+            $fixture = Get-Content -LiteralPath '{{Escape(evidencePath)}}' -Raw
+            function New-EvidencePair {
+                $src = $fixture | ConvertFrom-Json
+                $rst = $fixture | ConvertFrom-Json
+                $rst.evidenceOrigin = 'PostRestoreVerification'
+                $rst.connection.importedSnapshotId = ''
+                return [pscustomobject]@{ SourceEvidence = $src; RestoredEvidence = $rst }
+            }
+            function Test-EvidencePair($pair) {
+                $manifest = [pscustomobject]@{ migrations = $pair.SourceEvidence.migrations; logicalDataChecksum = $pair.SourceEvidence.aggregateSha256 }
+                Test-PostRestoreVerification -SourceEvidence $pair.SourceEvidence -RestoredEvidence $pair.RestoredEvidence -Manifest $manifest -ExpectedDatabase 'finvia_test' -ExpectedRuntimeRole 'finvia_app'
+            }
+            function Set-EvidenceValue($document, $path, $json) {
+                $parts = $path.Split('.')
+                $record = $document
+                for ($i = 0; $i -lt $parts.Count - 1; $i++) {
+                    if ($record -is [array]) { $record = $record[[int]$parts[$i]] }
+                    else { $record = $record.PSObject.Properties[$parts[$i]].Value }
+                }
+                $property = $parts[-1]
+                if ($json -ceq 'omit') { $record.PSObject.Properties.Remove($property) }
+                else {
+                    $value = (('{"value":' + $json + '}') | ConvertFrom-Json).value
+                    if ($record -is [array]) { $record[[int]$property] = $value }
+                    else { $record.PSObject.Properties[$property].Value = $value }
+                }
+            }
+            function Assert-ShapeRejected($pair, $side, $path) {
+                $failure = ''
+                try { Test-EvidencePair $pair } catch { $failure = $_.Exception.Message }
+                $label = "$side.$path" -replace '\.(\d+)(?=\.|$)', '[$1]'
+                if (-not $failure.Contains($label)) { throw "$label was not rejected as incomplete or malformed. Actual error: $failure" }
+            }
+            Test-EvidencePair (New-EvidencePair)
+            foreach ($side in @('SourceEvidence', 'RestoredEvidence')) {
+                foreach ($case in @(
+                    @{ Path = 'securityMetadata.columnAcls'; Json = 'null' }
+                    @{ Path = 'securityMetadata.defaultPrivileges'; Json = 'null' }
+                    @{ Path = 'securityMetadata.columnAcls'; Json = 'omit' }
+                    @{ Path = 'securityMetadata.columnAcls'; Json = '"[]"' }
+                    @{ Path = 'securityMetadata.columnAcls'; Json = '[{"tableName":"plt_company","columnName":null,"acl":"","aclState":"explicit_empty","aclTuples":[]}]' }
+                    @{ Path = 'securityMetadata.defaultPrivileges'; Json = 'omit' }
+                    @{ Path = 'securityMetadata.defaultPrivileges'; Json = '{}' }
+                    @{ Path = 'securityMetadata.defaultPrivileges'; Json = '[{"roleName":"postgres","schemaName":"","objType":"invalid","acl":"","aclState":"explicit_empty","aclTuples":[]}]' }
+                    @{ Path = 'securityMetadata'; Json = '[]' }
+                    @{ Path = 'connection'; Json = 'null' }
+                    @{ Path = 'connection.serverPort'; Json = '"5432"' }
+                    @{ Path = 'connection.serverPort'; Json = '55432' }
+                    @{ Path = 'connection.serverAddr'; Json = '"192.0.2.1"' }
+                    @{ Path = 'connection.rolsuper'; Json = '"true"' }
+                    @{ Path = 'connection.sessionUser'; Json = 'omit' }
+                    @{ Path = 'connection.currentDatabase'; Json = '["finvia_test"]' }
+                    @{ Path = 'connection.transactionReadOnly'; Json = '"off"' }
+                    @{ Path = 'connection.rowSecurity'; Json = '"on"' }
+                    @{ Path = 'connection.importedSnapshotId'; Json = 'null' }
+                    @{ Path = 'connection.importedSnapshotId'; Json = '"not-a-snapshot"' }
+                    @{ Path = 'capturedAtUtc'; Json = '"not-a-time"' }
+                    @{ Path = 'migrations'; Json = '{}' }
+                    @{ Path = 'migrations.0'; Json = 'null' }
+                    @{ Path = 'tableDigests.0.rowCount'; Json = 'null' }
+                    @{ Path = 'tableDigests.0.rowCount'; Json = '1.5' }
+                    @{ Path = 'tableDigests.0.rowCount'; Json = '"0"' }
+                    @{ Path = 'tableDigests.0.rowCount'; Json = '-1' }
+                    @{ Path = 'tableDigests.0.sha256'; Json = 'false' }
+                    @{ Path = 'tableDigests.0.sha256'; Json = '"not-a-digest"' }
+                    @{ Path = 'aggregateSha256'; Json = 'null' }
+                    @{ Path = 'securityMetadata.schemaOwnership.schemaName'; Json = '"private"' }
+                    @{ Path = 'securityMetadata.schemaOwnership.owner'; Json = '0' }
+                    @{ Path = 'securityMetadata.schemaOwnership.acl'; Json = 'null' }
+                    @{ Path = 'securityMetadata.schemaOwnership.aclTuples'; Json = '{}' }
+                    @{ Path = 'securityMetadata.schemaOwnership.aclTuples.0.grantor'; Json = '["finvia_owner"]' }
+                    @{ Path = 'securityMetadata.schemaOwnership.aclTuples.0.privilegeType'; Json = '"SELECT"' }
+                    @{ Path = 'securityMetadata.schemaOwnership.aclTuples.0.isGrantable'; Json = 'null' }
+                    @{ Path = 'securityMetadata.tables'; Json = '[null]' }
+                    @{ Path = 'securityMetadata.tables'; Json = '[]' }
+                    @{ Path = 'securityMetadata.tables.0.rowSecurityEnabled'; Json = '"false"' }
+                    @{ Path = 'securityMetadata.tables.0.forceRowSecurity'; Json = 'null' }
+                    @{ Path = 'securityMetadata.functions.0.securityDefiner'; Json = '0' }
+                    @{ Path = 'securityMetadata.functions.0.definition'; Json = '""' }
+                    @{ Path = 'securityMetadata.policies.0.permissive'; Json = 'false' }
+                    @{ Path = 'securityMetadata.policies.0.roles'; Json = '"public"' }
+                    @{ Path = 'securityMetadata.policies.0.roles.0'; Json = 'null' }
+                    @{ Path = 'securityMetadata.policies.0.qual'; Json = 'null' }
+                    @{ Path = 'securityMetadata.triggers.0.enabledState'; Json = '"unknown"' }
+                    @{ Path = 'securityMetadata.triggers.0.definition'; Json = 'omit' }
+                    @{ Path = 'securityMetadata.databaseSecurity'; Json = 'omit' }
+                    @{ Path = 'securityMetadata.databaseSecurity.owner'; Json = '"other_owner"' }
+                    @{ Path = 'securityMetadata.databaseSecurity.aclState'; Json = 'null' }
+                    @{ Path = 'securityMetadata.roleSecurity.roleMemberships'; Json = 'null' }
+                    @{ Path = 'securityMetadata.roleSecurity.roles.0.rolsuper'; Json = 'null' }
+                    @{ Path = 'securityMetadata.roleSecurity.databaseConnectRoles.0.hasTemp'; Json = '0' }
+                    @{ Path = 'securityMetadata.objectInventory.relations'; Json = 'omit' }
+                    @{ Path = 'securityMetadata.objectInventory.relations'; Json = '[]' }
+                    @{ Path = 'securityMetadata.objectInventory.relations.0.relkind'; Json = '"unknown"' }
+                    @{ Path = 'securityMetadata.objectInventory.procedures.0.identityArgs'; Json = 'null' }
+                    @{ Path = 'securityMetadata.objectInventory.procedures.0.prokind'; Json = '"unknown"' }
+                    @{ Path = 'securityMetadata.effectiveTablePrivileges.0.DELETE'; Json = 'null' }
+                    @{ Path = 'securityMetadata.effectiveColumnPrivileges.0.REFERENCES'; Json = '"false"' }
+                )) {
+                    $pair = New-EvidencePair
+                    Set-EvidenceValue $pair.$side $case.Path $case.Json
+                    Assert-ShapeRejected $pair $side $case.Path
+                }
+                $pair = New-EvidencePair
+                $sec = $pair.$side.securityMetadata
+                $sec.effectiveColumnPrivileges = @($sec.effectiveColumnPrivileges | Where-Object { $_.role -ceq 'finvia_owner' })
+                Assert-ShapeRejected $pair $side 'securityMetadata.effectiveColumnPrivileges'
+                $pair = New-EvidencePair
+                $sec = $pair.$side.securityMetadata
+                $sec.roleSecurity.roles += $sec.roleSecurity.roles[0]
+                Assert-ShapeRejected $pair $side 'securityMetadata.roleSecurity.roles'
+                $pair = New-EvidencePair
+                $pair.$side.connection.rolsuper = $false
+                $pair.$side.connection.rolbypassrls = $false
+                Assert-ShapeRejected $pair $side 'connection.rolbypassrls'
+                $pair = New-EvidencePair
+                $pair.$side.migrations = @($pair.$side.migrations -join ',')
+                Assert-ShapeRejected $pair $side 'migrations'
+                $pair = New-EvidencePair
+                $pair.$side.migrations = @($pair.$side.migrations[0].ToUpperInvariant()) + $pair.$side.migrations
+                Assert-ShapeRejected $pair $side 'migrations'
+            }
+            $pair = New-EvidencePair
+            $extraColumn = @($pair.SourceEvidence.securityMetadata.effectiveColumnPrivileges |
+                Where-Object { $_.tableName -ceq 'plt_company' } |
+                ForEach-Object {
+                    $copy = $_ | ConvertTo-Json -Compress | ConvertFrom-Json
+                    $copy.columnName = 'name'
+                    $copy
+                })
+            $pair.SourceEvidence.securityMetadata.effectiveColumnPrivileges += $extraColumn
+            Assert-ShapeRejected $pair 'RestoredEvidence' 'securityMetadata.effectiveColumnPrivileges'
+
+            $pair = New-EvidencePair
+            $pair.SourceEvidence.evidenceOrigin = 'backupsnapshot'
+            Assert-ShapeRejected $pair 'SourceEvidence' 'evidenceOrigin'
+            $legacy = New-EvidencePair
+            $legacy.SourceEvidence.evidenceOrigin = 'PreservedSourcePostHoc'
+            $legacy.SourceEvidence.PSObject.Properties.Remove('capturedAtUtc')
+            foreach ($property in @($legacy.SourceEvidence.connection.PSObject.Properties.Name)) {
+                if ($property -cnotin @('currentDatabase', 'databaseOwner')) {
+                    $legacy.SourceEvidence.connection.PSObject.Properties.Remove($property)
+                }
+            }
+            foreach ($section in @('databaseSecurity', 'roleSecurity', 'objectInventory', 'effectiveTablePrivileges', 'effectiveColumnPrivileges')) {
+                $legacy.SourceEvidence.securityMetadata.PSObject.Properties.Remove($section)
+            }
+            # Exercise legitimate nested empty values and both supported structured legacy ACL forms.
+            foreach ($side in @('SourceEvidence', 'RestoredEvidence')) {
+                $evidence = $legacy.$side
+                $evidence.securityMetadata.policies[0].qual = ''
+                $evidence.securityMetadata.policies[0].withCheck = ''
+                $evidence.securityMetadata.defaultPrivileges = ('{"rows":[{"roleName":"postgres","schemaName":"","objType":"r","acl":"","aclState":"explicit_empty","aclTuples":[]}]}' | ConvertFrom-Json).rows
+                $evidence.securityMetadata.columnAcls = ('{"rows":[{"tableName":"plt_company","columnName":"id","acl":"","aclState":"explicit_empty","aclTuples":[]}]}' | ConvertFrom-Json).rows
+                $evidence.tableDigests[0].rowCount = 0
+                $evidence.aggregateSha256 = (Test-DigestInventory -Digests $evidence.tableDigests -Label $side).Aggregate
+            }
+            $legacy.SourceEvidence.securityMetadata.schemaOwnership.PSObject.Properties.Remove('aclState')
+            $legacy.SourceEvidence.securityMetadata.schemaOwnership.PSObject.Properties.Remove('acl')
+            $legacy.SourceEvidence.securityMetadata.columnAcls[0].PSObject.Properties.Remove('aclTuples')
+            $legacy.SourceEvidence.securityMetadata.columnAcls[0].PSObject.Properties.Remove('acl')
+            Test-EvidencePair $legacy
+            $legacy.SourceEvidence.securityMetadata | Add-Member -NotePropertyName 'roleSecurity' -NotePropertyValue $null
+            Assert-ShapeRejected $legacy 'SourceEvidence' 'securityMetadata.roleSecurity'
+            $legacy.SourceEvidence.securityMetadata.PSObject.Properties.Remove('roleSecurity')
+            $legacy.SourceEvidence.securityMetadata.columnAcls[0] | Add-Member -NotePropertyName 'acl' -NotePropertyValue 'finvia_app=r/finvia_owner'
+            Assert-ShapeRejected $legacy 'SourceEvidence' 'securityMetadata.columnAcls.0.acl'
+            Write-Output 'COMPLETE_SECURITY_EVIDENCE_OK'
+            """, Encoding.UTF8);
+        var (exitCode, output) = RunScript(harnessPath, []);
+        Assert.True(exitCode == 0, $"Synthetic source and restored evidence shape checks failed: {output}");
+        Assert.Contains("COMPLETE_SECURITY_EVIDENCE_OK", output, StringComparison.Ordinal);
     }
 
     private static string EmitEvidence(string directory)

@@ -203,6 +203,62 @@ directly and accepts `-CreateDbPath` for compatibility with older operator comma
 - [Get-FinviaPostgresBackupEvidence.ps1](../../scripts/Get-FinviaPostgresBackupEvidence.ps1) emits `format = "finvia-postgres-evidence-v1"` with backward-compatible additive fields (`aclState`, `aclTuples` with `granteeKind: "public" | "role"`, `databaseSecurity`, and `roleSecurity`), using PostgreSQL-native `acldefault` and `aclexplode` while preserving all data digest algorithms unchanged.
 - [Test-FinviaPostgresRestore.ps1](../../scripts/Test-FinviaPostgresRestore.ps1) accepts equivalent `'default'` (`relacl IS NULL`) vs. `'explicit'` ACLs only when ownership and canonical `aclTuples` match, rejects `'explicit_empty'` (`'{}'::aclitem[]`) vs. `'default'`, parses non-empty legacy ACL strings via PostgreSQL `aclitem[]`/`aclexplode` (failing closed on ambiguous legacy empty `acl == ""`), and validates current `databaseSecurity`/`roleSecurity` invariants without claiming backup-time equivalence for uncaptured cluster metadata.
 
+### Security evidence validation matrix
+
+The verifier checks the trusted source evidence before opening a database connection and validates both
+evidence documents before comparing them. Required fields reject missing values, JSON `null` and type
+coercions. The matrix lists representative synthetic regression cases for each group in the
+`Postgres_restore_invariants_fail_closed_when_security_evidence_is_incomplete` test and the existing
+verification tests. [Synthetic regressions](../../tests/Finvia.IntegrationTests/PostgresBackupSecurityInvariantsTests.cs)
+
+| Field | Required JSON type and values | Empty-value policy | Regression coverage |
+| --- | --- | --- | --- |
+| Evidence document, `connection`, `securityMetadata`, `securityMetadata.schemaOwnership` | Objects | Required members below | Valid documents, null connection, array metadata |
+| `format`, `evidenceOrigin` | Strings `finvia-postgres-evidence-v1` and the exact origin for the source or restored document | No empty strings | Valid pair, noncanonical source origin, wrong restored origin |
+| `capturedAtUtc` | ISO 8601 UTC string | No empty string | Valid timestamp and malformed timestamp |
+| `connection.currentDatabase`, `databaseOwner`, `currentUser`, `sessionUser`, `serverVersion` | Strings | No empty strings | Valid session, array database name, missing session user, owner mismatch |
+| `connection.rolsuper`, `rolbypassrls` | Booleans. At least one must be true when both are recorded | No nulls or coercion | String Boolean and neither flag set |
+| `connection.serverAddr`, `serverPort` | String `127.0.0.1` and integer `5432` | No empty values | Wrong address, wrong port, string port |
+| `connection.rowSecurity`, `timeZone`, `clientEncoding`, `transactionReadOnly`, `transactionIsolation` | Strings `off`, `UTC`, `UTF8`, `on`, `repeatable read` | No empty strings | Valid settings, RLS on, read-only off |
+| `connection.importedSnapshotId` | String. Snapshot identifier of the form hex-hex-decimal for `BackupSnapshot`, matching the manifest | Empty string for other origins | Malformed and null IDs, valid imported and empty IDs, manifest ID mismatch |
+| `migrations` | Array of exact, distinct strings in a supported M1 migration profile | No empty array or elements | Supported profiles, collapsed list, extra case variant, object instead of array, null element |
+| `tableDigests` and `aggregateSha256` | Array with every approved table exactly once, and a 64-hex string respectively | No empty values | Missing, duplicate and unexpected table digests, null aggregate, checksum mismatch |
+| `tableDigests[].tableName`, `rowCount`, `sha256` | Name string, nonnegative 64-bit integer, 64 lowercase hex characters | Zero rows allowed | Zero, negative, null, string and fractional counts, malformed hash |
+| `securityMetadata.tables`, `functions`, `policies`, `triggers` | Arrays of records | Nonempty for supported M1 evidence | Valid inventory, empty tables, null table record, policy and trigger mismatches |
+| `securityMetadata.columnAcls`, `defaultPrivileges` | Arrays of records | `[]` allowed | Empty arrays accepted, missing, null and non-array evidence rejected, malformed source refused before tools run |
+| `schemaOwnership.schemaName`, `owner` | String `public` and owner string | No empty strings | Wrong schema and numeric owner |
+| `tables[].tableName`, `owner`, `rowSecurityEnabled`, `forceRowSecurity` | Names as strings and RLS flags as Booleans | No empty names | String and null RLS flags, owner mismatch |
+| `columnAcls[].tableName`, `columnName` | Strings | No empty names | Valid explicit-empty ACL record, null column name, differing column ACL inventory |
+| `functions[].functionName`, `identityArgs`, `owner`, `securityDefiner`, `definition` | Name, signature, owner and definition strings, and a Boolean flag | Empty signature allowed | Zero-argument function, numeric flag, empty definition |
+| `defaultPrivileges[].roleName`, `schemaName`, `objType` | Strings. Schema is `public` or global. Kind is `r`, `S`, `f`, `T`, `n` or `L` | Empty schema means global | Valid global ACL record, invalid kind, default privilege drift |
+| `policies[].tableName`, `policyName`, `permissive`, `roles`, `cmd`, `qual`, `withCheck` | Names and expressions as strings. Mode is `PERMISSIVE` or `RESTRICTIVE`. Roles are an array of name strings. Command is `ALL`, `SELECT`, `INSERT`, `UPDATE` or `DELETE` | Empty expressions and `[]` roles allowed by the collector format | Boolean mode, scalar and null-element roles, null and empty expressions |
+| `triggers[].tableName`, `triggerName`, `enabledState`, `definition` | Strings. State is `O`, `D`, `R` or `A` | No empty names or definition | Unknown state and missing definition |
+| Object `acl` and `aclState` | Strings on schema, table, column, function and default privilege records. Database records emit `aclState`. State is `default`, `explicit` or `explicit_empty`, with no `default` for column ACLs | Empty raw ACL text accompanies an empty tuple array | Null raw ACL and state, explicit-empty, default and legacy cases |
+| Object and database `aclTuples`, `aclTuples[].grantor`, `granteeKind`, `grantee`, `privilegeType`, `isGrantable` | Array of distinct tuple records. Names and privilege are strings. Kind is `role` or `public`, with `PUBLIC` as the latter grantee. Privilege must match the object kind. Grant option is Boolean | Empty tuple array only where consistent with state and object kind | Object instead of array, array grantor, wrong privilege kind, non-Boolean grant option |
+| `databaseSecurity` and `databaseSecurity.owner` | Object and owner string matching `connection.databaseOwner`, with ACL state and tuples above | No empty owner | Missing section, conflicting owner, null ACL state, exact ACL regression |
+| `roleSecurity` and `roleSecurity.roles[].rolname`, `rolsuper`, `rolinherit`, `rolcreaterole`, `rolcreatedb`, `rolcanlogin`, `rolreplication`, `rolbypassrls` | Object containing a `roles` array. Each record has a name string and seven Booleans | No empty name. Both approved roles required for separated verification | Valid roles, duplicate role and null role flag |
+| `roleSecurity.roleMemberships[].role`, `member`, `grantor`, `adminOption`, `inheritOption`, `setOption` | `roleMemberships` array of records with three name strings and three Booleans | `[]` allowed | Empty and unrelated singleton arrays accepted, missing, null, scalar, malformed and prohibited memberships rejected |
+| `roleSecurity.databaseConnectRoles[].rolname`, `hasConnect`, `hasCreate`, `hasTemp` | `databaseConnectRoles` array of records with a name string and three Booleans | No empty name. Both approved roles required for separated verification | Missing collection, numeric flag, staged and final privileges |
+| `objectInventory`, `relations[].name`, `relkind`, `owner`, `procedures[].name`, `identityArgs`, `prokind`, `owner` | Object with `relations` and `procedures` arrays of string fields. Relation kinds are `r`, `p`, `v`, `m`, `f`, `S`. Procedure kinds are `f`, `p`, `a`, `w` | Nonempty inventories for M1. Empty signature allowed | Missing or empty relations, unknown kind, null and empty signature |
+| `effectiveTablePrivileges[].tableName`, `role`, `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`, `MAINTAIN` | `effectiveTablePrivileges` array of records with two name strings and eight Booleans | Both roles on every approved table for separated verification. `[]` allowed without that role contract | Missing collection, null privilege, exact role matrix |
+| `effectiveColumnPrivileges[].tableName`, `columnName`, `role`, `SELECT`, `INSERT`, `UPDATE`, `REFERENCES` | `effectiveColumnPrivileges` array of records with three name strings and four Booleans | Both roles per recorded column, every approved table and matching column identities across separated evidence. `[]` allowed without that role contract | String privilege, owner-only rows, differing column inventories |
+
+Historical `PreservedSourcePostHoc` source evidence may omit `capturedAtUtc`, session fields other than
+`currentDatabase` and `databaseOwner`, and the five additive sections `databaseSecurity`, `roleSecurity`,
+`objectInventory`, `effectiveTablePrivileges` and `effectiveColumnPrivileges`. Supplied fields still
+follow the matrix. Legacy object ACLs may supply canonical tuples without a state, non-empty ACL text
+for native parsing, or `explicit_empty` state without tuples. Current `BackupSnapshot` and
+`PostRestoreVerification` evidence require the full collector shape.
+
+### Accepted M1 limitations
+
+- Independent column catalogue coverage is deferred. The verifier compares the two collected inventories,
+  so an identical omission in both documents can escape detection.
+- The current M1 acceptance restore supports only the original-owner mode. Assigning ownership to the
+  administrator through `-RemappedOwner` can conflict with the elevated-role invariants.
+- Historical raw ACL parsing may reject quoted identifiers containing delimiters. If PostgreSQL cannot
+  parse the evidence, verification fails closed.
+
 ## Stage 3b — Guarded Verification-Only Mode (Existing Restored Database)
 
 Stage 3b uses read-only transactions for identity, database ACL and evidence queries. Local archive

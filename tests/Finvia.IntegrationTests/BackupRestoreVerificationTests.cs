@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Finvia.Kernel.Commands;
 using Finvia.Kernel.Primitives;
 using Finvia.Modules.Platform.Infrastructure;
@@ -452,7 +453,7 @@ public sealed class BackupRestoreVerificationTests
                     $"$evAst = [System.Management.Automation.Language.Parser]::ParseFile('{evidenceScriptPath}', [ref]$null, [ref]$null)",
                     "foreach ($fnName in @('Get-ExpectedM1Tables', 'Get-Sha256HexFromString')) { $fn = $evAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
                     $"$rsAst = [System.Management.Automation.Language.Parser]::ParseFile('{restoreScriptPath}', [ref]$null, [ref]$null)",
-                    "foreach ($fnName in @('ConvertTo-CanonicalMetadataJson', 'Get-BytesSha256Hex', 'Assert-AclGrantableBoolean', 'Resolve-ObjectAclTuples', 'Test-NormalizedAclEquality', 'Test-SupportedMigrationProfile', 'Test-DigestInventory', 'Test-SecurityMetadataMatch', 'Test-DatabaseAndRoleSecurityInvariants', 'Test-PostRestoreVerification')) { $fn = $rsAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
+                    "foreach ($fnName in @('ConvertTo-CanonicalMetadataJson', 'Get-BytesSha256Hex', 'Assert-EvidenceFields', 'Assert-EvidenceRecords', 'Assert-EvidenceStrings', 'Assert-PostgresAclEvidence', 'Assert-RoleMembershipEvidence', 'Assert-PostgresSecurityEvidence', 'Assert-SeparatedEvidenceCoverage', 'Assert-PostgresRestoreEvidence', 'Assert-AclGrantableBoolean', 'Resolve-ObjectAclTuples', 'Test-NormalizedAclEquality', 'Test-SupportedMigrationProfile', 'Test-DigestInventory', 'Test-SecurityMetadataMatch', 'Test-DatabaseAndRoleSecurityInvariants', 'Test-PostRestoreVerification')) { $fn = $rsAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
                     $"$m = (Get-Content -LiteralPath '{manifestPath.Replace("'", "''", StringComparison.Ordinal)}' -Raw) | ConvertFrom-Json",
                     $"$src = (Get-Content -LiteralPath '{sourceEvidencePath.Replace("'", "''", StringComparison.Ordinal)}' -Raw) | ConvertFrom-Json",
                     $"$rst = (Get-Content -LiteralPath '{verifyFile.Replace("'", "''", StringComparison.Ordinal)}' -Raw) | ConvertFrom-Json",
@@ -582,6 +583,13 @@ public sealed class BackupRestoreVerificationTests
             File.WriteAllBytes(sourceEvidencePath, sourceEvidenceBytes);
             var trustedSourceEvidenceSha = Convert.ToHexString(SHA256.HashData(sourceEvidenceBytes)).ToLowerInvariant();
 
+            var incompleteSource = JsonNode.Parse(sourceJson)!.AsObject();
+            incompleteSource["securityMetadata"]!["columnAcls"] = null;
+            var incompleteSourceBytes = JsonSerializer.SerializeToUtf8Bytes(incompleteSource);
+            var incompleteSourcePath = Path.Combine(tempDir, "source-null-column-acls.json");
+            File.WriteAllBytes(incompleteSourcePath, incompleteSourceBytes);
+            var incompleteSourceSha = Convert.ToHexString(SHA256.HashData(incompleteSourceBytes)).ToLowerInvariant();
+
             var (postRestoreAsSourceJson, _) = BuildValidPostgresEvidenceJson("finvia_restore_check", "finvia_test", migrations, evidenceOrigin: "PostRestoreVerification");
             var postRestoreAsSourcePath = Path.Combine(tempDir, "postrestore-as-source.json");
             var postRestoreAsSourceBytes = Encoding.UTF8.GetBytes(postRestoreAsSourceJson);
@@ -703,7 +711,8 @@ public sealed class BackupRestoreVerificationTests
                 bool badEvidence = false,
                 bool aclEnforceFail = false,
                 bool aclEnableFail = false,
-                bool aclVerifyFail = false)
+                bool aclVerifyFail = false,
+                string customSourceEvidencePath = "")
             {
                 if (File.Exists(callLogPath))
                 {
@@ -712,6 +721,7 @@ public sealed class BackupRestoreVerificationTests
 
                 var shaToPass = string.IsNullOrEmpty(expectedSha) ? trustedSha : expectedSha;
                 var evShaToPass = string.IsNullOrEmpty(expectedSourceEvSha) ? trustedSourceEvidenceSha : expectedSourceEvSha;
+                var evPathToPass = string.IsNullOrEmpty(customSourceEvidencePath) ? sourceEvidencePath : customSourceEvidencePath;
                 var manToPass = string.IsNullOrEmpty(customManifestPath) ? manifestPath : customManifestPath;
                 var envSetup = string.Join("; ",
                     $"$env:FINVIA_MOCK_PREFLIGHT_LINE = '{preflightLine}'",
@@ -730,7 +740,7 @@ public sealed class BackupRestoreVerificationTests
                     $"& '{restoreScript}' " +
                     $"-BackupPath '{backupPath.Replace("'", "''", StringComparison.Ordinal)}' " +
                     $"-ManifestPath '{manToPass.Replace("'", "''", StringComparison.Ordinal)}' " +
-                    $"-SourceEvidencePath '{sourceEvidencePath.Replace("'", "''", StringComparison.Ordinal)}' " +
+                    $"-SourceEvidencePath '{evPathToPass.Replace("'", "''", StringComparison.Ordinal)}' " +
                     $"-ExpectedSourceDatabase '{expectedSourceDb}' " +
                     $"-ExpectedSourceEvidenceSha256 '{evShaToPass}' " +
                     $"-ExpectedArtifactSha256 '{shaToPass}' " +
@@ -758,6 +768,14 @@ public sealed class BackupRestoreVerificationTests
             Assert.NotEqual(0, evShaExit);
             Assert.True(evShaOut.Replace("\r", string.Empty, StringComparison.Ordinal).Replace("\n", string.Empty, StringComparison.Ordinal).Contains("does not match trusted ExpectedSourceEvidenceSha256", StringComparison.Ordinal), $"Unexpected evShaOut: {evShaOut}");
             Assert.DoesNotContain("CREATEDB", evShaCalls, StringComparison.Ordinal);
+
+            // Trusted bytes still have to carry complete evidence before any tool runs.
+            var (incompleteExit, incompleteOut, incompleteCalls) = RunEndToEnd(
+                expectedSourceEvSha: incompleteSourceSha,
+                customSourceEvidencePath: incompleteSourcePath);
+            Assert.NotEqual(0, incompleteExit);
+            Assert.Contains("SourceEvidence.securityMetadata.columnAcls", incompleteOut, StringComparison.Ordinal);
+            Assert.Empty(incompleteCalls);
 
             // 1c. Evidence origin mismatch stops before any DB operations.
             var (orgExit, orgOut, orgCalls) = RunEndToEnd(customManifestPath: mismatchOriginManifestPath);
@@ -2146,22 +2164,26 @@ public sealed class BackupRestoreVerificationTests
             {
                 tuples.Add(AclTuple(tableOwner, "role", tableOwner, p, false));
             }
-            foreach (var p in runtimePrivileges)
+            if (tableOwner != "finvia_app")
             {
-                tuples.Add(AclTuple(tableOwner, "role", "finvia_app", p, false));
+                foreach (var p in runtimePrivileges)
+                {
+                    tuples.Add(AclTuple(tableOwner, "role", "finvia_app", p, false));
+                }
             }
             if (extraRuntimeTableTuple is not null && extraRuntimeTableTuple.Value.TableName == t)
             {
                 tuples.Add(AclTuple(tableOwner, "role", "finvia_app", extraRuntimeTableTuple.Value.Privilege, false));
             }
 
+            var ownerAcl = $"{tableOwner}=arwdDxtm/{tableOwner}";
             return new
             {
                 tableName = t,
                 owner = tableOwner,
                 rowSecurityEnabled = tenantTables.Contains(t),
                 forceRowSecurity = tenantTables.Contains(t),
-                acl = $"{tableOwner}=arwdDxtm/{tableOwner},finvia_app=arw/{tableOwner}",
+                acl = tableOwner == "finvia_app" ? ownerAcl : $"{ownerAcl},finvia_app=arw/{tableOwner}",
                 aclState = t == "__EFMigrationsHistory" ? "default" : "explicit",
                 aclTuples = tuples.ToArray(),
             };
@@ -2286,14 +2308,14 @@ public sealed class BackupRestoreVerificationTests
                         new { rolname = "finvia_app", rolsuper = false, rolinherit = false, rolcreaterole = false, rolcreatedb = false, rolcanlogin = true, rolreplication = false, rolbypassrls = false },
                         new { rolname = "finvia_test", rolsuper = false, rolinherit = true, rolcreaterole = false, rolcreatedb = false, rolcanlogin = true, rolreplication = false, rolbypassrls = false },
                         new { rolname = "postgres", rolsuper = true, rolinherit = true, rolcreaterole = true, rolcreatedb = true, rolcanlogin = true, rolreplication = true, rolbypassrls = true },
-                    },
+                    }.DistinctBy(role => role.rolname, StringComparer.Ordinal).ToArray(),
                     roleMemberships = Array.Empty<object>(),
                     databaseConnectRoles = new[]
                     {
                         new { rolname = owner, hasConnect = true, hasCreate = true, hasTemp = true },
                         new { rolname = "finvia_app", hasConnect = true, hasCreate = false, hasTemp = false },
                         new { rolname = "finvia_test", hasConnect = false, hasCreate = false, hasTemp = false },
-                    },
+                    }.DistinctBy(role => role.rolname, StringComparer.Ordinal).ToArray(),
                 },
                 objectInventory = new
                 {
