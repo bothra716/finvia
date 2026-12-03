@@ -632,6 +632,26 @@ public sealed class BackupRestoreVerificationTests
                 "$AllArgs = $args\r\n" +
                 $"Add-Content -LiteralPath '{callLogPath.Replace("'", "''", StringComparison.Ordinal)}' -Value ('PSQL ' + ($AllArgs -join ' '))\r\n" +
                 "$joined = $AllArgs -join ' '\r\n" +
+                "$sqlPath = ''\r\n" +
+                "$fIdx = [Array]::IndexOf($AllArgs, '-f')\r\n" +
+                "if ($fIdx -ge 0 -and ($fIdx + 1) -lt $AllArgs.Count) { $sqlPath = $AllArgs[$fIdx + 1] }\r\n" +
+                "if (-not [string]::IsNullOrEmpty($sqlPath) -and (Test-Path -LiteralPath $sqlPath)) {\r\n" +
+                "  $sql = Get-Content -LiteralPath $sqlPath -Raw\r\n" +
+                "  $markers = @()\r\n" +
+                "  if ($sql.Contains('ALLOW_CONNECTIONS false')) { $markers += 'allowconn_false' }\r\n" +
+                "  if ($sql.Contains('TEMPLATE template0')) { $markers += 'template0' }\r\n" +
+                "  if ($sql.Contains(\"set_config('finvia.target_db'\")) { $markers += 'session_binding' }\r\n" +
+                "  if ($sql.Contains('REVOKE ALL ON DATABASE')) { $markers += 'revoke_public' }\r\n" +
+                "  if ($sql.Contains('GRANT CONNECT, CREATE, TEMPORARY ON DATABASE')) { $markers += 'grant_connect' }\r\n" +
+                $"  Add-Content -LiteralPath '{callLogPath.Replace("'", "''", StringComparison.Ordinal)}' -Value ('SQLFILE ' + (Split-Path -Leaf $sqlPath) + ' ' + ($markers -join ','))\r\n" +
+                "  if ($sqlPath -like '*database-acl-*') {\r\n" +
+                "    $doIdx = $sql.IndexOf('DO $finvia_db_acl$')\r\n" +
+                "    if ($doIdx -ge 0 -and $sql.Substring($doIdx).Contains(\":'\")) { Write-Error 'BINDING VIOLATION: psql variables must not appear inside the dollar-quoted block'; exit 1 }\r\n" +
+                "  }\r\n" +
+                "  if ($sqlPath -like '*create-target*' -or $sqlPath -like '*database-acl-*' -or $sqlPath -like '*enable-connections*') {\r\n" +
+                "    if (-not [string]::IsNullOrEmpty($env:FINVIA_MOCK_TARGET_DB) -and $sql.Contains($env:FINVIA_MOCK_TARGET_DB)) { Write-Error 'INTERPOLATION VIOLATION: the target identifier must be bound, never interpolated'; exit 1 }\r\n" +
+                "  }\r\n" +
+                "}\r\n" +
                 "if (($joined -match '(^|\\s)-c\\s+') -and ($joined -match \":['`\"]?target_db\")) {\r\n" +
                 "  Write-Error 'FIX-01 regression: psql variable substitution is not supported with -c.'\r\n" +
                 "  exit 1\r\n" +
@@ -641,8 +661,12 @@ public sealed class BackupRestoreVerificationTests
                 "    Write-Error 'FIX-01 regression: preflight must supply SQL via -f.'\r\n" +
                 "    exit 1\r\n" +
                 "  }\r\n" +
+                "  if ($sqlPath -like '*database-acl-enforce*' -and $env:FINVIA_MOCK_ACL_ENFORCE_FAIL -eq '1') { Write-Error 'assertion failed: PUBLIC holds a database privilege'; exit 1 }\r\n" +
+                "  if ($sqlPath -like '*enable-connections*' -and $env:FINVIA_MOCK_ACL_ENABLE_FAIL -eq '1') { Write-Error 'assertion failed: target does not match the exact database ACL contract'; exit 1 }\r\n" +
+                "  if ($sqlPath -like '*database-acl-verify*' -and $env:FINVIA_MOCK_ACL_VERIFY_FAIL -eq '1') { Write-Error 'assertion failed: the database ACL grants a privilege to an unexpected grantee'; exit 1 }\r\n" +
+                "  if ($sqlPath -like '*create-target*') { Write-Output '16400'; exit 0 }\r\n" +
                 "  if ([string]::IsNullOrEmpty($env:FINVIA_MOCK_PREFLIGHT_LINE)) {\r\n" +
-                "    Write-Output 'postgres|postgres|127.0.0.1|5432|0|1'\r\n" +
+                "    Write-Output 'postgres|postgres|127.0.0.1|5432|0|1|true'\r\n" +
                 "  } else {\r\n" +
                 "    Write-Output $env:FINVIA_MOCK_PREFLIGHT_LINE\r\n" +
                 "  }\r\n" +
@@ -676,7 +700,10 @@ public sealed class BackupRestoreVerificationTests
                 string customManifestPath = "",
                 string preflightLine = "",
                 bool failPgRestore = false,
-                bool badEvidence = false)
+                bool badEvidence = false,
+                bool aclEnforceFail = false,
+                bool aclEnableFail = false,
+                bool aclVerifyFail = false)
             {
                 if (File.Exists(callLogPath))
                 {
@@ -689,7 +716,11 @@ public sealed class BackupRestoreVerificationTests
                 var envSetup = string.Join("; ",
                     $"$env:FINVIA_MOCK_PREFLIGHT_LINE = '{preflightLine}'",
                     $"$env:FINVIA_MOCK_PGRESTORE_FAIL = '{(failPgRestore ? "1" : "0")}'",
-                    $"$env:FINVIA_MOCK_BAD_EVIDENCE = '{(badEvidence ? "1" : "0")}'");
+                    $"$env:FINVIA_MOCK_BAD_EVIDENCE = '{(badEvidence ? "1" : "0")}'",
+                    $"$env:FINVIA_MOCK_ACL_ENFORCE_FAIL = '{(aclEnforceFail ? "1" : "0")}'",
+                    $"$env:FINVIA_MOCK_ACL_ENABLE_FAIL = '{(aclEnableFail ? "1" : "0")}'",
+                    $"$env:FINVIA_MOCK_ACL_VERIFY_FAIL = '{(aclVerifyFail ? "1" : "0")}'",
+                    $"$env:FINVIA_MOCK_TARGET_DB = '{targetDb}'");
 
                 var runPs1 = Path.Combine(tempDir, $"run-{Guid.NewGuid():N}.ps1");
                 File.WriteAllText(runPs1, string.Join(Environment.NewLine,
@@ -741,19 +772,19 @@ public sealed class BackupRestoreVerificationTests
             Assert.DoesNotContain("CREATEDB", unsupCalls, StringComparison.Ordinal);
 
             // 2. Wrong server/port/identity stops before createdb.
-            var (srvExit, srvOut, srvCalls) = RunEndToEnd(preflightLine: "postgres|postgres|10.0.0.5|5432|0|1");
+            var (srvExit, srvOut, srvCalls) = RunEndToEnd(preflightLine: "postgres|postgres|10.0.0.5|5432|0|1|true");
             Assert.NotEqual(0, srvExit);
             Assert.True(srvOut.Contains("Unexpected server endpoint", StringComparison.Ordinal), $"Unexpected srvOut: {srvOut}");
             Assert.DoesNotContain("CREATEDB", srvCalls, StringComparison.Ordinal);
 
             // 3. Existing target database stops before createdb / pg_restore.
-            var (existExit, existOut, existCalls) = RunEndToEnd(preflightLine: "postgres|postgres|127.0.0.1|5432|1|1");
+            var (existExit, existOut, existCalls) = RunEndToEnd(preflightLine: "postgres|postgres|127.0.0.1|5432|1|1|true");
             Assert.NotEqual(0, existExit);
             Assert.Contains("existing database", existOut, StringComparison.Ordinal);
             Assert.DoesNotContain("CREATEDB", existCalls, StringComparison.Ordinal);
 
             // 3b. Missing expected owner role stops before createdb.
-            var (roleExit, roleOut, roleCalls) = RunEndToEnd(preflightLine: "postgres|postgres|127.0.0.1|5432|0|0");
+            var (roleExit, roleOut, roleCalls) = RunEndToEnd(preflightLine: "postgres|postgres|127.0.0.1|5432|0|0|true");
             Assert.NotEqual(0, roleExit);
             Assert.Contains("does not exist in PostgreSQL cluster", roleOut, StringComparison.Ordinal);
             Assert.DoesNotContain("CREATEDB", roleCalls, StringComparison.Ordinal);
@@ -763,6 +794,29 @@ public sealed class BackupRestoreVerificationTests
             Assert.NotEqual(0, failExit);
             Assert.Contains("pg_restore failed", failOut, StringComparison.Ordinal);
             Assert.DoesNotContain("POSTGRES_RESTORE_VERIFIED", failOut, StringComparison.Ordinal);
+
+            // 4b. A pre-restore ACL establishment failure aborts before pg_restore and reports incomplete state.
+            var (aclEarlyExit, aclEarlyOut, aclEarlyCalls) = RunEndToEnd(aclEnforceFail: true);
+            Assert.NotEqual(0, aclEarlyExit);
+            Assert.Contains("Pre-restore database ACL establishment", aclEarlyOut, StringComparison.Ordinal);
+            Assert.Contains("INCOMPLETE_RESTORE_STATE", aclEarlyOut, StringComparison.Ordinal);
+            Assert.DoesNotContain("--exit-on-error", aclEarlyCalls, StringComparison.Ordinal);
+            Assert.DoesNotContain("POSTGRES_RESTORE_VERIFIED", aclEarlyOut, StringComparison.Ordinal);
+
+            // 4c. A failed enable-time ACL check stops before pg_restore despite successful establishment.
+            var (aclEnableExit, aclEnableOut, aclEnableCalls) = RunEndToEnd(aclEnableFail: true);
+            Assert.NotEqual(0, aclEnableExit);
+            Assert.Contains("exact database ACL contract", aclEnableOut, StringComparison.Ordinal);
+            Assert.Contains("INCOMPLETE_RESTORE_STATE", aclEnableOut, StringComparison.Ordinal);
+            Assert.DoesNotContain("--exit-on-error", aclEnableCalls, StringComparison.Ordinal);
+            Assert.DoesNotContain("POSTGRES_RESTORE_VERIFIED", aclEnableOut, StringComparison.Ordinal);
+
+            // 4d. Post-restore ACL drift fails closed after pg_restore and before any success marker.
+            var (aclDriftExit, aclDriftOut, aclDriftCalls) = RunEndToEnd(aclVerifyFail: true);
+            Assert.NotEqual(0, aclDriftExit);
+            Assert.Contains("Post-restore database ACL verification", aclDriftOut, StringComparison.Ordinal);
+            Assert.Contains("--exit-on-error", aclDriftCalls, StringComparison.Ordinal);
+            Assert.DoesNotContain("POSTGRES_RESTORE_VERIFIED", aclDriftOut, StringComparison.Ordinal);
 
             // 5. Mismatched post-restore evidence cannot emit success marker.
             var (badEvExit, badEvOut, _) = RunEndToEnd(badEvidence: true);
@@ -774,9 +828,25 @@ public sealed class BackupRestoreVerificationTests
             var (okExit, okOut, okCalls) = RunEndToEnd();
             Assert.True(okExit == 0, $"Expected mocked end-to-end orchestration to succeed: {okOut}");
             Assert.Contains($"POSTGRES_RESTORE_VERIFIED: db=finvia_ag01_verify_e2e sourceOrigin=PreservedSourcePostHoc restoredOrigin=PostRestoreVerification artifactSha256={trustedSha} aggregateSha256={aggregateSha}", okOut, StringComparison.Ordinal);
-            Assert.Contains("CREATEDB", okCalls, StringComparison.Ordinal);
-            Assert.Contains("-O finvia_test finvia_ag01_verify_e2e", okCalls, StringComparison.Ordinal);
-            Assert.Contains("PGRESTORE", okCalls, StringComparison.Ordinal);
+            var createIdx = okCalls.IndexOf("SQLFILE create-target.sql", StringComparison.Ordinal);
+            var enforceIdx = okCalls.IndexOf("SQLFILE database-acl-enforce.sql", StringComparison.Ordinal);
+            var enableIdx = okCalls.IndexOf("SQLFILE enable-connections.sql", StringComparison.Ordinal);
+            var restoreIdx = okCalls.IndexOf("--exit-on-error", StringComparison.Ordinal);
+            var verifyIdx = okCalls.IndexOf("SQLFILE database-acl-verify.sql", StringComparison.Ordinal);
+            Assert.True(createIdx >= 0, $"The target was not created through CREATE DATABASE: {okCalls}");
+            Assert.True(enforceIdx >= 0, $"The database ACL was never established: {okCalls}");
+            Assert.True(enforceIdx > createIdx, $"The database ACL was established before the target existed: {okCalls}");
+            Assert.True(enableIdx > enforceIdx, $"Connections were enabled before the ACL postconditions: {okCalls}");
+            Assert.True(restoreIdx > enableIdx, $"pg_restore ran before connections were enabled: {okCalls}");
+            Assert.True(verifyIdx > restoreIdx, $"The post-restore ACL verification did not follow pg_restore: {okCalls}");
+            Assert.Contains("allowconn_false", okCalls, StringComparison.Ordinal);
+            Assert.Contains("template0", okCalls, StringComparison.Ordinal);
+            Assert.Contains("session_binding", okCalls, StringComparison.Ordinal);
+            Assert.Contains("revoke_public", okCalls, StringComparison.Ordinal);
+            Assert.Contains("grant_connect", okCalls, StringComparison.Ordinal);
+            Assert.DoesNotContain("database-acl-release.sql", okCalls, StringComparison.Ordinal);
+            Assert.DoesNotContain("BINDING VIOLATION", okCalls, StringComparison.Ordinal);
+            Assert.DoesNotContain("INTERPOLATION VIOLATION", okCalls, StringComparison.Ordinal);
 
             // 7. PostRestoreVerification evidence is rejected as source evidence.
             var badSrcPs1 = Path.Combine(tempDir, "run-badsrc.ps1");
@@ -883,7 +953,7 @@ public sealed class BackupRestoreVerificationTests
             var manifestSha = Convert.ToHexString(SHA256.HashData(manifestBytesBefore)).ToLowerInvariant();
 
             // Build a restored evidence JSON with NULL/default aclState on __EFMigrationsHistory and canonical aclTuples
-            var (rstBaseJson, _) = BuildValidPostgresEvidenceJson("finvia_ag01_verify_m1_snapshot", "finvia_owner", CurrentFiveMigrations, evidenceOrigin: "PostRestoreVerification");
+            var (rstBaseJson, _) = BuildValidPostgresEvidenceJson("finvia_ag01_verify_m1_acl", "finvia_owner", CurrentFiveMigrations, evidenceOrigin: "PostRestoreVerification");
             var rstJsonFile = Path.Combine(tempDir, "rst-ev.txt");
             File.WriteAllText(rstJsonFile, JsonSerializer.Serialize(JsonDocument.Parse(rstBaseJson).RootElement), Encoding.UTF8);
 
@@ -900,13 +970,35 @@ public sealed class BackupRestoreVerificationTests
                 "$AllArgs = $args\r\n" +
                 "$joined = $AllArgs -join ' '\r\n" +
                 $"Add-Content -LiteralPath '{callLogPath.Replace("'", "''", StringComparison.Ordinal)}' -Value ('PSQL ' + $joined)\r\n" +
+                "$sql = Get-Content -LiteralPath $AllArgs[([Array]::IndexOf($AllArgs, '-f') + 1)] -Raw\r\n" +
+                "if ($sql -notmatch 'BEGIN TRANSACTION [^;]*READ ONLY;' -or $sql -match 'EXECUTE format\\(') { Write-Error 'Expected only read-only SQL'; exit 1 }\r\n" +
                 "if ($joined -match 'preflight\\.sql') {\r\n" +
-                "  if ($env:FINVIA_MOCK_MISSING_DB -eq '1') { Write-Output 'postgres|postgres|127.0.0.1|5432|0|1'; exit 0 }\r\n" +
-                "  Write-Output 'postgres|postgres|127.0.0.1|5432|1|1'; exit 0\r\n" +
+                "  if ($env:FINVIA_MOCK_MISSING_DB -eq '1') { Write-Output 'postgres|postgres|127.0.0.1|5432|0|1|true'; exit 0 }\r\n" +
+                "  Write-Output 'postgres|postgres|127.0.0.1|5432|1|1|true'; exit 0\r\n" +
                 "}\r\n" +
-                $"Get-Content -LiteralPath '{rstJsonFile.Replace("'", "''", StringComparison.Ordinal)}' -Raw | Write-Output\r\n" +
+                "if ($joined -match 'database-acl-verify\\.sql') { exit 0 }\r\n" +
+                "$database = $AllArgs[([Array]::IndexOf($AllArgs, '-d') + 1)]\r\n" +
+                $"(Get-Content -LiteralPath '{rstJsonFile.Replace("'", "''", StringComparison.Ordinal)}' -Raw).Replace('finvia_ag01_verify_m1_acl', $database) | Write-Output\r\n" +
                 "exit 0\r\n", Encoding.UTF8);
             File.WriteAllText(mockPsql, $"@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0psql-verify-mock.ps1\" %*\r\nexit /b %ERRORLEVEL%\r\n", Encoding.ASCII);
+
+            // Use matching synthetic authorization to exercise the port check before psql is invoked.
+            var aclHarness = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(restoreScript)!, "..",
+                "tests", "Test-FinviaPostgresRestoreDatabaseAcl.ps1"));
+            const string testSystemIdentifier = "123456789";
+            foreach (var port in new[] { "5432", "55431", "55433", "65535" })
+            {
+                var (portExit, portOutput) = RunScript(aclHarness,
+                [
+                    "-PostgresPort", port,
+                    "-ExpectedSystemIdentifier", testSystemIdentifier,
+                    "-ConfirmIsolatedPostgresAclTests", $"I_APPROVE_POSTGRES_ACL_TESTS_ON_{testSystemIdentifier}",
+                    "-PsqlPath", mockPsql
+                ]);
+                Assert.NotEqual(0, portExit);
+                Assert.Contains("requires -PostgresPort 55432", portOutput, StringComparison.Ordinal);
+                Assert.False(File.Exists(callLogPath), $"Invalid port {port} reached the psql stub.");
+            }
 
             // 2a. VerifyExistingOnly succeeds without invoking createdb or pg_restore (other than --list), writes external evidence, and leaves source artifacts untouched.
             var extOutPath = Path.Combine(tempDir, "ext-out", "verified-post-restore.json");
@@ -915,7 +1007,7 @@ public sealed class BackupRestoreVerificationTests
             File.WriteAllText(voPs1, string.Join(Environment.NewLine,
                 "$ErrorActionPreference = 'Stop'",
                 "$pw = ConvertTo-SecureString 'mock-admin-secret' -AsPlainText -Force",
-                $"& '{restoreScript.Replace("'", "''", StringComparison.Ordinal)}' -BackupPath '{backupPath.Replace("'", "''", StringComparison.Ordinal)}' -ManifestPath '{manifestPath.Replace("'", "''", StringComparison.Ordinal)}' -SourceEvidencePath '{srcPath.Replace("'", "''", StringComparison.Ordinal)}' -ExpectedSourceDatabase 'finvia_test' -ExpectedSourceEvidenceSha256 '{srcSha}' -ExpectedArtifactSha256 '{trustedSha}' -ExpectedManifestSha256 '{manifestSha}' -TargetDatabase 'finvia_ag01_verify_m1_snapshot' -VerifyExistingOnly -ConfirmExistingVerify 'I_APPROVE_EXISTING_VERIFY_ON_finvia_ag01_verify_m1_snapshot' -PostRestoreEvidenceOutputPath '{extOutPath.Replace("'", "''", StringComparison.Ordinal)}' -AdminPassword $pw -PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}' -PgRestorePath '{mockPgRestore.Replace("'", "''", StringComparison.Ordinal)}' -CreateDbPath '{mockCreateDb.Replace("'", "''", StringComparison.Ordinal)}'"), Encoding.UTF8);
+                $"& '{restoreScript.Replace("'", "''", StringComparison.Ordinal)}' -BackupPath '{backupPath.Replace("'", "''", StringComparison.Ordinal)}' -ManifestPath '{manifestPath.Replace("'", "''", StringComparison.Ordinal)}' -SourceEvidencePath '{srcPath.Replace("'", "''", StringComparison.Ordinal)}' -ExpectedSourceDatabase 'finvia_test' -ExpectedSourceEvidenceSha256 '{srcSha}' -ExpectedArtifactSha256 '{trustedSha}' -ExpectedManifestSha256 '{manifestSha}' -TargetDatabase 'finvia_ag01_verify_m1_acl' -VerifyExistingOnly -ConfirmExistingVerify 'I_APPROVE_EXISTING_VERIFY_ON_finvia_ag01_verify_m1_acl' -PostRestoreEvidenceOutputPath '{extOutPath.Replace("'", "''", StringComparison.Ordinal)}' -AdminPassword $pw -PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}' -PgRestorePath '{mockPgRestore.Replace("'", "''", StringComparison.Ordinal)}' -CreateDbPath '{mockCreateDb.Replace("'", "''", StringComparison.Ordinal)}'"), Encoding.UTF8);
             var (voExit, voOut) = RunScript(voPs1, Array.Empty<string>());
             Assert.True(voExit == 0, $"VerifyExistingOnly failed: {voOut}");
             Assert.Contains("POSTGRES_EXISTING_RESTORE_VERIFIED:", voOut, StringComparison.Ordinal);
@@ -923,11 +1015,14 @@ public sealed class BackupRestoreVerificationTests
             var calls = File.ReadAllText(callLogPath, Encoding.UTF8);
             Assert.DoesNotContain("CREATEDB", calls, StringComparison.Ordinal);
             Assert.DoesNotContain("DROP DATABASE", calls, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("--exit-on-error", calls, StringComparison.Ordinal);
+            Assert.DoesNotContain("enable-connections.sql", calls, StringComparison.Ordinal);
+            Assert.DoesNotContain("database-acl-release.sql", calls, StringComparison.Ordinal);
             Assert.Equal(backupBytes, File.ReadAllBytes(backupPath));
             Assert.Equal(srcBytes, File.ReadAllBytes(srcPath));
             Assert.Equal(manifestBytesBefore, File.ReadAllBytes(manifestPath));
 
-            // 2b. VerifyExistingOnly refuses missing/wrong database and protected database.
+            // 2b. VerifyExistingOnly requires an existing database with a verification name.
             var voMissPs1 = Path.Combine(tempDir, "run-vo-miss.ps1");
             File.WriteAllText(voMissPs1, "$env:FINVIA_MOCK_MISSING_DB = '1'\r\n" + File.ReadAllText(voPs1, Encoding.UTF8), Encoding.UTF8);
             var (vmExit, vmOut) = RunScript(voMissPs1, Array.Empty<string>());
@@ -941,7 +1036,56 @@ public sealed class BackupRestoreVerificationTests
                 $"& '{restoreScript.Replace("'", "''", StringComparison.Ordinal)}' -BackupPath '{backupPath.Replace("'", "''", StringComparison.Ordinal)}' -ManifestPath '{manifestPath.Replace("'", "''", StringComparison.Ordinal)}' -SourceEvidencePath '{srcPath.Replace("'", "''", StringComparison.Ordinal)}' -ExpectedSourceDatabase 'finvia_test' -ExpectedSourceEvidenceSha256 '{srcSha}' -ExpectedArtifactSha256 '{trustedSha}' -TargetDatabase 'finvia_test' -VerifyExistingOnly -ConfirmExistingVerify 'I_APPROVE_EXISTING_VERIFY_ON_finvia_test' -AdminPassword $pw -PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}' -PgRestorePath '{mockPgRestore.Replace("'", "''", StringComparison.Ordinal)}'"), Encoding.UTF8);
             var (vpExit, vpOut) = RunScript(voProtPs1, Array.Empty<string>());
             Assert.NotEqual(0, vpExit);
-            Assert.Contains("Refusing protected", vpOut, StringComparison.Ordinal);
+            Assert.Contains("must match '^finvia_ag01_verify", vpOut, StringComparison.Ordinal);
+
+            // 2c. Every protected database name is refused for mutation before any external utility runs.
+            File.Delete(callLogPath);
+            foreach (var protectedDb in new[]
+                     {
+                         "finvia_test", "finvia_restore_check", "finvia_disposable_m1",
+                         "finvia_ag01_verify_20261202", "finvia_ag01_verify_m1_snapshot",
+                         "postgres", "template0", "template1"
+                     })
+            {
+                var guardPs1 = Path.Combine(tempDir, $"run-prot-{Guid.NewGuid():N}.ps1");
+                File.WriteAllText(guardPs1, string.Join(Environment.NewLine,
+                    "$ErrorActionPreference = 'Stop'",
+                    "$pw = ConvertTo-SecureString 'mock-admin-secret' -AsPlainText -Force",
+                    $"& '{restoreScript.Replace("'", "''", StringComparison.Ordinal)}' -BackupPath '{backupPath.Replace("'", "''", StringComparison.Ordinal)}' -ManifestPath '{manifestPath.Replace("'", "''", StringComparison.Ordinal)}' -SourceEvidencePath '{srcPath.Replace("'", "''", StringComparison.Ordinal)}' -ExpectedSourceDatabase 'finvia_test' -ExpectedSourceEvidenceSha256 '{srcSha}' -ExpectedArtifactSha256 '{trustedSha}' -TargetDatabase '{protectedDb}' -ConfirmDisposableRestore 'I_APPROVE_DISPOSABLE_RESTORE_ON_{protectedDb}' -AdminPassword $pw -PsqlPath '{mockPsql.Replace("'", "''", StringComparison.Ordinal)}' -PgRestorePath '{mockPgRestore.Replace("'", "''", StringComparison.Ordinal)}'"),
+                    Encoding.UTF8);
+                var (guardExit, guardOut) = RunScript(guardPs1, Array.Empty<string>());
+                Assert.NotEqual(0, guardExit);
+                Assert.Contains("Refusing protected", guardOut, StringComparison.Ordinal);
+            }
+
+            Assert.False(File.Exists(callLogPath));
+
+            // 2d. The two protected verification databases require exact read-only authorization.
+            foreach (var database in new[] { "finvia_ag01_verify_20261202", "finvia_ag01_verify_m1_snapshot" })
+            {
+                var verifyCommand = File.ReadAllText(voPs1, Encoding.UTF8)
+                    .Replace("finvia_ag01_verify_m1_acl", database, StringComparison.Ordinal)
+                    .Replace("verified-post-restore.json", $"{database}.verified.json", StringComparison.Ordinal);
+                var verifyScript = Path.Combine(tempDir, $"verify-{database}.ps1");
+                var token = $"I_APPROVE_EXISTING_VERIFY_ON_{database}";
+                File.WriteAllText(verifyScript, verifyCommand.Replace(token, token.ToLowerInvariant(), StringComparison.Ordinal), Encoding.UTF8);
+                File.Delete(callLogPath);
+                var (refusalExit, refusalOutput) = RunScript(verifyScript, Array.Empty<string>());
+                Assert.NotEqual(0, refusalExit);
+                Assert.Contains("without exact authorization token", refusalOutput, StringComparison.Ordinal);
+                Assert.False(File.Exists(callLogPath));
+
+                File.WriteAllText(verifyScript, verifyCommand, Encoding.UTF8);
+                var (verifyExit, verifyOutput) = RunScript(verifyScript, Array.Empty<string>());
+                Assert.True(verifyExit == 0, verifyOutput);
+                Assert.Contains($"POSTGRES_EXISTING_RESTORE_VERIFIED: db={database}", verifyOutput, StringComparison.Ordinal);
+                var verifyCalls = File.ReadAllText(callLogPath, Encoding.UTF8);
+                Assert.DoesNotContain("CREATEDB", verifyCalls, StringComparison.Ordinal);
+                Assert.DoesNotContain("--exit-on-error", verifyCalls, StringComparison.Ordinal);
+                Assert.DoesNotContain("enable-connections.sql", verifyCalls, StringComparison.Ordinal);
+                Assert.DoesNotContain("database-acl-enforce.sql", verifyCalls, StringComparison.Ordinal);
+                Assert.DoesNotContain("database-acl-release.sql", verifyCalls, StringComparison.Ordinal);
+            }
 
             // 3. Comprehensive ACL canonicalization & security invariant tests (cases 1..15)
             var aclPs1 = Path.Combine(tempDir, "test-acl-matrix.ps1");
@@ -2124,6 +2268,8 @@ public sealed class BackupRestoreVerificationTests
                     aclTuples = new[]
                     {
                         AclTuple(databaseOwnerOverride ?? owner, "role", owner, "CONNECT", false),
+                        AclTuple(databaseOwnerOverride ?? owner, "role", owner, "CREATE", false),
+                        AclTuple(databaseOwnerOverride ?? owner, "role", owner, "TEMPORARY", false),
                         AclTuple(databaseOwnerOverride ?? owner, "role", "finvia_app", "CONNECT", false),
                     },
                 },

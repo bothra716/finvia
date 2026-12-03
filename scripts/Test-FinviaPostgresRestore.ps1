@@ -5,8 +5,18 @@
 
 .DESCRIPTION
     BR-01..BR-05 & BR-11 compliant:
-    - Refuses protected databases and requires finvia_ag01_verify naming convention + exact authorization token.
+    - Protects eight databases from mutation and requires a finvia_ag01_verify name and the exact
+      mode-specific authorization token. Existing verification targets may be checked read-only.
     - Requires 127.0.0.1:5432 and verifies actual connected server address and port.
+    - Requires a superuser administrator for restore mode and creates the disposable target with
+      CREATE DATABASE ... ALLOW_CONNECTIONS false, so no session can use the default PUBLIC
+      CONNECT/TEMPORARY posture while the database ACL is being established.
+    - Checks the exact owner-only database ACL in the transaction that enables connections. Runtime
+      CONNECT is granted and checked only after pg_restore and read-only evidence verification succeed.
+      The restore establishes database privileges separately from the contents restored by pg_restore.
+    - Refuses target database-scoped settings, security labels, template status and non-default connection
+      limits. Database comments, encoding, collation, locale provider and tablespace are outside the
+      equivalence check.
     - Requires independently trusted -ExpectedArtifactSha256, verifies source archive and manifest,
       stages a temporary copy and verifies staging SHA-256 immediately before pg_restore (source untouched).
     - Requires independently trusted -ExpectedManifestSha256 for -VerifyExistingOnly and for BackupSnapshot
@@ -70,6 +80,8 @@ param(
 
     [string]$PgRestorePath = 'C:\Program Files\PostgreSQL\18\bin\pg_restore.exe',
 
+    # Accepted for operator-script compatibility but no longer invoked: the target is created with
+    # CREATE DATABASE ... ALLOW_CONNECTIONS false so the ACL is established before any connection.
     [string]$CreateDbPath = 'C:\Program Files\PostgreSQL\18\bin\createdb.exe',
 
     [string]$SqliteAssemblyPath = ''
@@ -95,8 +107,23 @@ function Assert-DisposableRestoreTarget {
         [bool]$IsVerifyExistingOnly = $false
     )
 
-    $protected = @('finvia_test', 'finvia_restore_check', 'finvia_disposable_m1', 'finvia_ag01_verify_20261202', 'postgres', 'template0', 'template1')
-    if ([string]::IsNullOrWhiteSpace($DatabaseName) -or ($protected -contains $DatabaseName.ToLowerInvariant())) {
+    $protected = @(
+        'finvia_test',
+        'finvia_restore_check',
+        'finvia_disposable_m1',
+        'finvia_ag01_verify_20261202',
+        'finvia_ag01_verify_m1_snapshot',
+        'postgres',
+        'template0',
+        'template1'
+    )
+    if ([string]::IsNullOrWhiteSpace($DatabaseName)) {
+        throw "Refusing protected or empty target database '$DatabaseName'."
+    }
+
+    # Protect these databases from mutation. The naming and exact-token checks below still apply
+    # to read-only verification, including the two protected verification databases.
+    if (-not $IsVerifyExistingOnly -and ($protected -contains $DatabaseName.ToLowerInvariant())) {
         throw "Refusing protected or empty target database '$DatabaseName'."
     }
 
@@ -116,6 +143,218 @@ function Assert-DisposableRestoreTarget {
             throw "Refusing restore without exact authorization token '$expectedAuth'."
         }
     }
+}
+
+function New-FinviaRestoreSqlFile {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Content
+    )
+
+    # A single normalised form keeps the generated SQL byte-identical on every host.
+    [Finvia.BackupNative.FsGuard]::WriteCreateOnlyUtf8File($Path, ($Content -replace "`r`n", "`n"))
+}
+
+function Invoke-FinviaPsqlScript {
+    param(
+        [Parameter(Mandatory)][string]$SqlPath,
+        [Parameter(Mandatory)][string]$DatabaseName,
+        [Parameter(Mandatory)][string]$Phase,
+        [hashtable]$Variables = @{}
+    )
+
+    # Nearest, dbname and role names travel to psql as -v variables; the SQL itself never concatenates them.
+    $psqlArgs = @('-X', '-q', '-t', '-A', '-w', '-h', $PostgresHost, '-p', [string]$PostgresPort, '-U', $AdminUser, '-d', $DatabaseName, '-v', 'ON_ERROR_STOP=1')
+    foreach ($variableName in @($Variables.Keys | Sort-Object)) {
+        $psqlArgs += @('-v', ('{0}={1}' -f $variableName, [string]$Variables[$variableName]))
+    }
+    $psqlArgs += @('-f', $SqlPath)
+
+    $prevErr = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $PsqlPath @psqlArgs 2>&1
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevErr
+    }
+
+    if ($exitCode -ne 0) {
+        throw "$Phase failed (exit $exitCode): $($output -join ' ')"
+    }
+    return @($output)
+}
+
+function Get-FinviaCreateTargetSql {
+    # CREATE DATABASE cannot run inside a transaction block. Bind identifiers through psql, then
+    # record the OID of the new target for the subsequent guarded transactions.
+    return @'
+SELECT pg_catalog.format('CREATE DATABASE %I WITH TEMPLATE template0 OWNER %I ALLOW_CONNECTIONS false', :'target_db', :'owner_role') \gexec
+SELECT oid FROM pg_catalog.pg_database WHERE datname = :'target_db' AND NOT datallowconn;
+'@
+}
+
+function Get-FinviaDatabaseAclSql {
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('Establish', 'Enable', 'VerifyStaged', 'ReleaseRuntime', 'VerifyExisting', IgnoreCase = $false)]
+        [string]$Phase
+    )
+
+    $transaction = 'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;'
+    $lock = ''
+    $establish = ''
+    $afterCheck = '    EXIT;'
+    $enable = ''
+    if ($Phase -in @('Establish', 'Enable', 'ReleaseRuntime')) {
+        # Take the catalog lock in a separate statement before reading the ACL. It serializes changes
+        # to pg_database (including GRANT and ALTER DATABASE) through the committed transition.
+        $transaction = 'BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE;'
+        $lock = 'LOCK TABLE pg_catalog.pg_database IN SHARE ROW EXCLUSIVE MODE;'
+    }
+
+    switch ($Phase) {
+        'Establish' {
+            $establish = @'
+    IF v_target.datacl IS NOT NULL THEN
+        RAISE EXCEPTION 'assertion failed: expected the new target to have the default ACL before initial establishment';
+    END IF;
+    EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC', v_db);
+    EXECUTE format('GRANT CONNECT, CREATE, TEMPORARY ON DATABASE %I TO %I', v_db, v_owner);
+'@
+        }
+        'Enable' {
+            $enable = "    EXECUTE format('ALTER DATABASE %I ALLOW_CONNECTIONS true', v_db);"
+        }
+        'ReleaseRuntime' {
+            $afterCheck = @'
+        EXIT WHEN v_runtime_connect;
+        -- The staged ACL passed. Grant the planned runtime access, then check the final ACL before commit.
+        EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', v_db, v_runtime);
+        v_runtime_connect := true;
+'@
+        }
+    }
+
+    # psql does not substitute variables in dollar-quoted blocks. Bind inputs as transaction-local
+    # settings and quote dynamic identifiers with format('%I'). Read-only phases contain no mutation SQL.
+    $template = @'
+__TRANSACTION__
+SET LOCAL search_path = pg_catalog;
+__LOCK__
+SELECT set_config('finvia.target_db', :'target_db', true),
+       set_config('finvia.target_oid', :'target_oid', true),
+       set_config('finvia.owner_role', :'owner_role', true),
+       set_config('finvia.runtime_role', :'runtime_role', true);
+DO $finvia_db_acl$
+DECLARE
+    v_phase text := '__PHASE__';
+    v_db text := current_setting('finvia.target_db');
+    v_target_oid oid := NULLIF(current_setting('finvia.target_oid'), '')::oid;
+    v_owner text := current_setting('finvia.owner_role');
+    v_runtime text := current_setting('finvia.runtime_role');
+    v_expect_connections boolean := v_phase NOT IN ('Establish', 'Enable');
+    v_runtime_connect boolean := v_phase = 'VerifyExisting' AND v_runtime <> '';
+    v_target pg_database%ROWTYPE;
+    v_owner_oid oid;
+    v_runtime_oid oid;
+    v_acl aclitem[];
+    v_acl_differs boolean;
+BEGIN
+    IF current_database() <> 'postgres' THEN
+        RAISE EXCEPTION 'assertion failed: database ACL checks must run from the maintenance database';
+    END IF;
+    IF v_db !~ '^finvia_ag01_verify(_[a-z0-9_]+)?$' OR length(v_db) > 63 THEN
+        RAISE EXCEPTION 'assertion failed: target is not an authorized disposable database name';
+    END IF;
+    IF v_phase <> 'VerifyExisting' AND
+       v_db IN ('finvia_test', 'finvia_restore_check', 'finvia_disposable_m1',
+                'finvia_ag01_verify_20261202', 'finvia_ag01_verify_m1_snapshot',
+                'postgres', 'template0', 'template1') THEN
+        RAISE EXCEPTION 'assertion failed: % is a protected database', v_db;
+    END IF;
+
+    SELECT d.* INTO v_target FROM pg_database d WHERE d.datname = v_db;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'assertion failed: target database % does not exist', v_db;
+    END IF;
+    IF v_phase <> 'VerifyExisting' AND v_target.oid IS DISTINCT FROM v_target_oid THEN
+        RAISE EXCEPTION 'assertion failed: target database OID does not match the database created by this run';
+    END IF;
+    IF v_target.datallowconn IS DISTINCT FROM v_expect_connections THEN
+        RAISE EXCEPTION 'assertion failed: target database connection state does not match the required phase';
+    END IF;
+    IF v_target.datistemplate OR v_target.datconnlimit <> -1 THEN
+        RAISE EXCEPTION 'assertion failed: target must be a non-template database with the default connection limit';
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_db_role_setting s WHERE s.setdatabase = v_target.oid AND cardinality(s.setconfig) > 0) THEN
+        RAISE EXCEPTION 'assertion failed: unsupported database-scoped settings on the target';
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_shseclabel l WHERE l.classoid = 'pg_database'::regclass AND l.objoid = v_target.oid) THEN
+        RAISE EXCEPTION 'assertion failed: unsupported database security labels on the target';
+    END IF;
+
+    SELECT r.oid INTO v_owner_oid FROM pg_roles r WHERE r.rolname = v_owner;
+    IF v_owner_oid IS NULL OR v_target.datdba <> v_owner_oid THEN
+        RAISE EXCEPTION 'assertion failed: unexpected database owner, expected %', v_owner;
+    END IF;
+    IF v_runtime <> '' THEN
+        SELECT r.oid INTO v_runtime_oid FROM pg_roles r WHERE r.rolname = v_runtime;
+        IF v_runtime_oid IS NULL OR v_runtime_oid = v_owner_oid THEN
+            RAISE EXCEPTION 'assertion failed: runtime role must exist and differ from the owner';
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_auth_members m
+                   WHERE m.member IN (v_owner_oid, v_runtime_oid) OR m.roleid IN (v_owner_oid, v_runtime_oid)) THEN
+            RAISE EXCEPTION 'assertion failed: role membership involving the owner or runtime role';
+        END IF;
+    ELSIF v_phase = 'ReleaseRuntime' THEN
+        RAISE EXCEPTION 'assertion failed: a runtime role is required for release';
+    END IF;
+
+__ESTABLISH__
+    LOOP
+        SELECT d.datacl INTO v_acl FROM pg_database d WHERE d.oid = v_target.oid;
+        WITH expected_acl(grantor, grantee, privilege_type, is_grantable) AS (
+            SELECT v_owner_oid, v_owner_oid, p.privilege_type, false
+            FROM unnest(ARRAY['CONNECT', 'CREATE', 'TEMPORARY']) AS p(privilege_type)
+            UNION ALL
+            SELECT v_owner_oid, v_runtime_oid, 'CONNECT', false WHERE v_runtime_connect
+        ), actual_acl AS (
+            SELECT a.grantor, a.grantee, a.privilege_type, a.is_grantable FROM aclexplode(v_acl) a
+        ), differences AS (
+            (SELECT * FROM actual_acl EXCEPT ALL SELECT * FROM expected_acl)
+            UNION ALL
+            (SELECT * FROM expected_acl EXCEPT ALL SELECT * FROM actual_acl)
+        )
+        SELECT EXISTS (SELECT 1 FROM differences) INTO v_acl_differs;
+
+        IF v_acl IS NULL OR v_acl_differs THEN
+            RAISE EXCEPTION 'assertion failed: target does not match the exact database ACL contract (%)', v_phase;
+        END IF;
+        IF NOT has_database_privilege(v_owner_oid, v_target.oid, 'CONNECT')
+           OR NOT has_database_privilege(v_owner_oid, v_target.oid, 'CREATE')
+           OR NOT has_database_privilege(v_owner_oid, v_target.oid, 'TEMPORARY') THEN
+            RAISE EXCEPTION 'assertion failed: owner lacks an effective database privilege';
+        END IF;
+        IF v_runtime_oid IS NOT NULL AND (
+           has_database_privilege(v_runtime_oid, v_target.oid, 'CONNECT') IS DISTINCT FROM v_runtime_connect
+           OR has_database_privilege(v_runtime_oid, v_target.oid, 'CREATE')
+           OR has_database_privilege(v_runtime_oid, v_target.oid, 'TEMPORARY')
+           OR has_database_privilege(v_runtime_oid, v_target.oid, 'CONNECT WITH GRANT OPTION')) THEN
+            RAISE EXCEPTION 'assertion failed: unexpected effective runtime database privileges';
+        END IF;
+
+__AFTER_CHECK__
+    END LOOP;
+__ENABLE__
+END;
+$finvia_db_acl$;
+COMMIT;
+'@
+    $sql = $template.Replace('__TRANSACTION__', $transaction).Replace('__LOCK__', $lock)
+    $sql = $sql.Replace('__PHASE__', $Phase).Replace('__ESTABLISH__', $establish)
+    return $sql.Replace('__AFTER_CHECK__', $afterCheck).Replace('__ENABLE__', $enable)
 }
 
 function Assert-RestrictedStagingDirectoryAcl {
@@ -590,7 +829,8 @@ function Test-DatabaseAndRoleSecurityInvariants {
         [Parameter(Mandatory)]$RestoredSec,
         [Parameter(Mandatory)][string]$ExpectedOwnerRole,
         [Parameter(Mandatory)][string]$ExpectedRuntimeRole,
-        [Parameter(Mandatory)][string]$EvidenceOrigin
+        [Parameter(Mandatory)][string]$EvidenceOrigin,
+        [bool]$RuntimeAccessWithheld = $false
     )
 
     # The separated-role contract is authoritative for evidence captured from the separated finvia_test
@@ -636,6 +876,9 @@ function Test-DatabaseAndRoleSecurityInvariants {
         if ($requireContract -and $dbAclState -ceq 'default') {
             throw "Database ACL invariant failed: database ACL is still the default, so PUBLIC retains CONNECT/TEMPORARY."
         }
+        if ($requireContract -and $dbAclState -cne 'explicit') {
+            throw "Database ACL invariant failed: an explicit database ACL is required."
+        }
         $dbTuples = @(if ($null -ne $dbSec.PSObject.Properties['aclTuples'] -and $null -ne $dbSec.aclTuples) { $dbSec.aclTuples })
         if (@($dbTuples | Where-Object { $_.granteeKind -ceq 'public' }).Count -gt 0) {
             throw "Database ACL invariant failed: PUBLIC holds privileges on target database."
@@ -647,12 +890,36 @@ function Test-DatabaseAndRoleSecurityInvariants {
             throw "Database ACL invariant failed: runtime role '$ExpectedRuntimeRole' holds CREATE or TEMPORARY privilege on database."
         }
         if ($requireContract) {
-            foreach ($connectRole in @($ExpectedOwnerRole, $ExpectedRuntimeRole)) {
-                if (@($dbTuples | Where-Object {
-                            $_.granteeKind -ceq 'role' -and $_.grantee -ceq $connectRole -and $_.privilegeType -ceq 'CONNECT'
-                        }).Count -eq 0) {
-                    throw "Database ACL invariant failed: role '$connectRole' does not hold CONNECT on the target database."
+            foreach ($tuple in $dbTuples) {
+                Assert-AclGrantableBoolean -Tuple $tuple -ObjectLabel 'database' -Origin 'databaseSecurity'
+            }
+            $grantableDbPrivs = @($dbTuples | Where-Object { [bool]$_.isGrantable })
+            if ($grantableDbPrivs.Count -gt 0) {
+                throw "Database ACL invariant failed: database privilege held WITH GRANT OPTION by '$($grantableDbPrivs[0].grantee)'."
+            }
+            $unexpectedDbGrantees = @($dbTuples | Where-Object {
+                    $_.granteeKind -cne 'role' -or ([string]$_.grantee -cne $ExpectedOwnerRole -and [string]$_.grantee -cne $ExpectedRuntimeRole)
+                })
+            if ($unexpectedDbGrantees.Count -gt 0) {
+                throw "Database ACL invariant failed: unexpected grantee '$($unexpectedDbGrantees[0].grantee)' holds a database privilege."
+            }
+            if (@($dbTuples | Where-Object { $_.grantor -cne $ExpectedOwnerRole }).Count -gt 0) {
+                throw "Database ACL invariant failed: a database privilege has an unexpected grantor."
+            }
+            $ownerDbPrivs = @($dbTuples | Where-Object { $_.grantee -ceq $ExpectedOwnerRole } |
+                    ForEach-Object { [string]$_.privilegeType } | Sort-Object)
+            if (($ownerDbPrivs -join ',') -cne 'CONNECT,CREATE,TEMPORARY') {
+                throw "Database ACL invariant failed: the owner must hold exactly CONNECT, CREATE and TEMPORARY."
+            }
+            $runtimeDbPrivs = @($dbTuples | Where-Object { $_.grantee -ceq $ExpectedRuntimeRole } |
+                    ForEach-Object { [string]$_.privilegeType })
+            if ($RuntimeAccessWithheld) {
+                if ($runtimeDbPrivs.Count -ne 0) {
+                    throw "Database ACL invariant failed: runtime privileges must be withheld during restore verification."
                 }
+            }
+            elseif (($runtimeDbPrivs -join ',') -cne 'CONNECT') {
+                throw "Database ACL invariant failed: role '$ExpectedRuntimeRole' does not hold CONNECT as its sole database privilege."
             }
         }
     }
@@ -705,8 +972,16 @@ function Test-DatabaseAndRoleSecurityInvariants {
                 if ($null -eq $connectRow) {
                     throw "Database privilege invariant failed: no effective database privileges were recorded for role '$rn'."
                 }
-                if (-not [bool]$connectRow.hasConnect) {
+                if ($RuntimeAccessWithheld -and $rn -ceq $ExpectedRuntimeRole) {
+                    if ([bool]$connectRow.hasConnect) {
+                        throw "Database privilege invariant failed: runtime CONNECT must be withheld during restore verification."
+                    }
+                }
+                elseif (-not [bool]$connectRow.hasConnect) {
                     throw "Database privilege invariant failed: role '$rn' cannot connect to the target database."
+                }
+                if ($rn -ceq $ExpectedOwnerRole -and (-not [bool]$connectRow.hasCreate -or -not [bool]$connectRow.hasTemp)) {
+                    throw "Database privilege invariant failed: the owner lacks effective CREATE or TEMPORARY."
                 }
             }
             $appConnectRow = @($connectRows | Where-Object { $_.rolname -ceq $ExpectedRuntimeRole }) | Select-Object -First 1
@@ -921,7 +1196,8 @@ function Test-PostRestoreVerification {
         [Parameter(Mandatory)][string]$ExpectedDatabase,
         [Parameter(Mandatory)][string]$ExpectedRuntimeRole,
         [string]$ExpectedOwnerRole = '',
-        [bool]$IsRemappedMode = $false
+        [bool]$IsRemappedMode = $false,
+        [bool]$RuntimeAccessWithheld = $false
     )
 
     if ([string]$RestoredEvidence.connection.currentDatabase -cne $ExpectedDatabase) {
@@ -1000,7 +1276,8 @@ function Test-PostRestoreVerification {
         -RestoredSec $RestoredEvidence.securityMetadata `
         -ExpectedOwnerRole $ownerForInvariants `
         -ExpectedRuntimeRole $ExpectedRuntimeRole `
-        -EvidenceOrigin ([string]$SourceEvidence.evidenceOrigin)
+        -EvidenceOrigin ([string]$SourceEvidence.evidenceOrigin) `
+        -RuntimeAccessWithheld $RuntimeAccessWithheld
 }
 
 if ($PostgresHost -ne '127.0.0.1' -or $PostgresPort -ne 5432 -or $ExpectedServerAddr -ne '127.0.0.1') {
@@ -1134,6 +1411,16 @@ if ([string]::IsNullOrWhiteSpace($expectedDbOwner) -or $expectedDbOwner -notmatc
     throw "Invalid or missing expected database owner '$expectedDbOwner' in source evidence."
 }
 
+# The database ACL contract grants CONNECT to the runtime role only when the verified source evidence carries
+# the separated-role contract (BackupSnapshot). Historical PreservedSourcePostHoc evidence cannot establish
+# that contract, so it gets the single-role baseline: only the effective owner holds database privileges.
+$runtimeContractRole = if ([string]$sourceEvidence.evidenceOrigin -ceq 'BackupSnapshot') { $ExpectedRuntimeRole } else { '' }
+if ([string]$sourceEvidence.evidenceOrigin -ceq 'BackupSnapshot' -and
+    ([string]::IsNullOrWhiteSpace($runtimeContractRole) -or $runtimeContractRole -ceq $expectedDbOwner)) {
+    throw 'BackupSnapshot verification requires an expected runtime role distinct from the database owner.'
+}
+$runtimeAccessWithheld = -not $VerifyExistingOnly -and $runtimeContractRole -cne ''
+
 if (([string]$manifest.artifactSha256).ToLowerInvariant() -cne $expectedShaNormalized) {
     throw "Manifest artifactSha256 '$($manifest.artifactSha256)' does not match trusted ExpectedArtifactSha256 '$expectedShaNormalized'."
 }
@@ -1170,7 +1457,7 @@ if ($verifyExit -ne 0) {
     throw "Manifest and archive verification failed with exit code $verifyExit."
 }
 
-$requiredTools = if ($VerifyExistingOnly) { @($PsqlPath, $PgRestorePath) } else { @($PsqlPath, $PgRestorePath, $CreateDbPath) }
+$requiredTools = @($PsqlPath, $PgRestorePath)
 foreach ($exe in $requiredTools) {
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw "Required PostgreSQL tool not found at '$exe'."
@@ -1183,6 +1470,11 @@ $restoreStarted = $false
 $stagingDir = Join-Path ([System.IO.Path]::GetTempPath()) ("finvia-stage-" + [Guid]::NewGuid().ToString('N'))
 $stagingBackupPath = Join-Path $stagingDir "restore.dump"
 $preflightSqlPath = Join-Path $stagingDir "preflight.sql"
+$createTargetSqlPath = Join-Path $stagingDir "create-target.sql"
+$aclEnforceSqlPath = Join-Path $stagingDir "database-acl-enforce.sql"
+$aclVerifySqlPath = Join-Path $stagingDir "database-acl-verify.sql"
+$enableConnectionsSqlPath = Join-Path $stagingDir "enable-connections.sql"
+$aclReleaseSqlPath = Join-Path $stagingDir "database-acl-release.sql"
 $restoredEvidencePath = if ([string]::IsNullOrWhiteSpace($PostRestoreEvidenceOutputPath)) {
     if ($VerifyExistingOnly) {
         $evStamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture)
@@ -1212,7 +1504,12 @@ try {
     $env:PGPASSWORD = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
 
     # Parameterized read-only identity, target, and expected-owner role check via create-only -f SQL file.
-    $preflightSql = "SELECT current_database() || '|' || current_user || '|' || COALESCE(host(inet_server_addr()), '') || '|' || COALESCE(inet_server_port()::text, '') || '|' || (SELECT count(*) FROM pg_database WHERE datname = :'target_db') || '|' || (SELECT count(*) FROM pg_roles WHERE rolname = :'expected_owner');"
+    $preflightSql = @'
+BEGIN TRANSACTION READ ONLY;
+SET LOCAL search_path = pg_catalog;
+SELECT current_database() || '|' || current_user || '|' || COALESCE(host(inet_server_addr()), '') || '|' || COALESCE(inet_server_port()::text, '') || '|' || (SELECT count(*) FROM pg_database WHERE datname = :'target_db') || '|' || (SELECT count(*) FROM pg_roles WHERE rolname = :'expected_owner') || '|' || (SELECT r.rolsuper::text FROM pg_roles r WHERE r.rolname = current_user);
+COMMIT;
+'@
     [Finvia.BackupNative.FsGuard]::WriteCreateOnlyUtf8File($preflightSqlPath, $preflightSql)
 
     $prevErr = $ErrorActionPreference
@@ -1229,7 +1526,7 @@ try {
     }
 
     $pfParts = (@($preflightOut | Where-Object { $_ -match '\|' }) | Select-Object -First 1) -split '\|'
-    if ($pfParts.Count -ne 6 -or $pfParts[0] -cne 'postgres' -or $pfParts[1] -cne $AdminUser) {
+    if ($pfParts.Count -ne 7 -or $pfParts[0] -cne 'postgres' -or $pfParts[1] -cne $AdminUser) {
         throw "Unexpected server/admin identity during preflight: '$($pfParts -join '|')'."
     }
     if ($pfParts[2] -cne $ExpectedServerAddr -or [int]$pfParts[3] -ne $PostgresPort) {
@@ -1246,7 +1543,18 @@ try {
     if ([int]$pfParts[5] -ne 1) {
         throw "Expected database owner role '$expectedDbOwner' does not exist in PostgreSQL cluster."
     }
+    # Restore uses a superuser so the administrator can establish the ACL and connect while runtime
+    # access is withheld. The database owner also retains its privileges when connections are enabled.
+    if (-not $VerifyExistingOnly -and $pfParts[6] -notin @('true', 't')) {
+        throw "Administrator '$AdminUser' is not a superuser; establishing the disposable target's database ACL before restore requires one."
+    }
 
+    $dbAclVars = @{
+        target_db    = $TargetDatabase
+        target_oid   = ''
+        owner_role   = $expectedDbOwner
+        runtime_role = $runtimeContractRole
+    }
     if (-not $VerifyExistingOnly) {
         # Copy backup to restricted staging directory and verify hash.
         [System.IO.File]::Copy($BackupPath, $stagingBackupPath, $true)
@@ -1255,18 +1563,25 @@ try {
             throw "Staging archive SHA-256 '$stagingSha' does not match trusted ExpectedArtifactSha256 '$expectedShaNormalized'."
         }
 
-        $prevErr = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            & $CreateDbPath -h $PostgresHost -p $PostgresPort -U $AdminUser -T template0 -O $expectedDbOwner $TargetDatabase 2>&1 | Out-Null
-            $createDbExit = $LASTEXITCODE
+        # Create the disposable target with connections disabled so the default PUBLIC CONNECT/TEMPORARY
+        # posture is never reachable by a session, then establish the database ACL through the maintenance
+        # database and enable connections only after those postconditions pass.
+        New-FinviaRestoreSqlFile -Path $createTargetSqlPath -Content (Get-FinviaCreateTargetSql)
+        $createdOid = @(Invoke-FinviaPsqlScript -SqlPath $createTargetSqlPath -DatabaseName 'postgres' -Phase "Disposable target creation for '$TargetDatabase'" -Variables $dbAclVars)
+
+        # Record incomplete restore state immediately after successful target creation: every later failure,
+        # including one before pg_restore, leaves this disposable database for owner inspection.
+        $restoreStarted = $true
+        if ($createdOid.Count -ne 1 -or [string]$createdOid[0] -cnotmatch '^[1-9][0-9]*$') {
+            throw "Could not identify the newly created database '$TargetDatabase' by OID."
         }
-        finally {
-            $ErrorActionPreference = $prevErr
-        }
-        if ($createDbExit -ne 0) {
-            throw "createdb from template0 failed for '$TargetDatabase' (exit $createDbExit)."
-        }
+        $dbAclVars.target_oid = [string]$createdOid[0]
+
+        New-FinviaRestoreSqlFile -Path $aclEnforceSqlPath -Content (Get-FinviaDatabaseAclSql -Phase Establish)
+        $null = Invoke-FinviaPsqlScript -SqlPath $aclEnforceSqlPath -DatabaseName 'postgres' -Phase "Pre-restore database ACL establishment for '$TargetDatabase'" -Variables $dbAclVars
+
+        New-FinviaRestoreSqlFile -Path $enableConnectionsSqlPath -Content (Get-FinviaDatabaseAclSql -Phase Enable)
+        $null = Invoke-FinviaPsqlScript -SqlPath $enableConnectionsSqlPath -DatabaseName 'postgres' -Phase "Checking the staged ACL and enabling connections on '$TargetDatabase'" -Variables $dbAclVars
 
         $emptyCheckSql = "SELECT current_database() || '|' || current_user || '|' || COALESCE(host(inet_server_addr()), '') || '|' || COALESCE(inet_server_port()::text, '') || '|' || (SELECT count(*) FROM pg_tables WHERE schemaname = 'public');"
         $prevErr = $ErrorActionPreference
@@ -1289,7 +1604,6 @@ try {
             throw "Pre-restore staging archive SHA-256 '$preRestoreStageSha' does not match trusted ExpectedArtifactSha256 '$expectedShaNormalized'."
         }
 
-        $restoreStarted = $true
         $restoreArgs = @('-h', $PostgresHost, '-p', [string]$PostgresPort, '-U', $AdminUser, '--exit-on-error', '--single-transaction', '-d', $TargetDatabase)
         if ($RemappedOwner) {
             $restoreArgs += @('--no-owner', '--no-acl')
@@ -1309,6 +1623,12 @@ try {
             throw "pg_restore failed for '$TargetDatabase' (exit $restoreExit). INCOMPLETE_RESTORE_STATE: manual owner inspection required."
         }
     }
+
+    # Verify the applicable ACL and target preconditions before opening an evidence connection.
+    $verifyAclPhase = if ($VerifyExistingOnly) { 'VerifyExisting' } else { 'VerifyStaged' }
+    $verifyAclLabel = if ($VerifyExistingOnly) { 'Existing database ACL verification' } else { 'Post-restore database ACL verification' }
+    New-FinviaRestoreSqlFile -Path $aclVerifySqlPath -Content (Get-FinviaDatabaseAclSql -Phase $verifyAclPhase)
+    $null = Invoke-FinviaPsqlScript -SqlPath $aclVerifySqlPath -DatabaseName 'postgres' -Phase "$verifyAclLabel for '$TargetDatabase'" -Variables $dbAclVars
 
     $restoredEvidence = Invoke-FinviaPostgresEvidenceCollection `
         -Database $TargetDatabase `
@@ -1330,7 +1650,13 @@ try {
         -ExpectedDatabase $TargetDatabase `
         -ExpectedRuntimeRole $ExpectedRuntimeRole `
         -ExpectedOwnerRole $expectedDbOwner `
-        -IsRemappedMode ([bool]$RemappedOwner)
+        -IsRemappedMode ([bool]$RemappedOwner) `
+        -RuntimeAccessWithheld $runtimeAccessWithheld
+
+    if ($runtimeAccessWithheld) {
+        New-FinviaRestoreSqlFile -Path $aclReleaseSqlPath -Content (Get-FinviaDatabaseAclSql -Phase ReleaseRuntime)
+        $null = Invoke-FinviaPsqlScript -SqlPath $aclReleaseSqlPath -DatabaseName 'postgres' -Phase "Releasing verified target '$TargetDatabase' to the runtime role" -Variables $dbAclVars
+    }
 
     if ($VerifyExistingOnly) {
         Write-Output ("POSTGRES_EXISTING_RESTORE_VERIFIED: db={0} sourceOrigin={1} restoredOrigin={2} artifactSha256={3} aggregateSha256={4} evidencePath={5}" -f $TargetDatabase, $sourceEvidence.evidenceOrigin, $restoredEvidence.evidenceOrigin, $expectedShaNormalized, $restoredEvidence.aggregateSha256, $restoredEvidencePath)
@@ -1349,7 +1675,7 @@ catch {
     throw
 }
 finally {
-    foreach ($ownedFile in @($stagingBackupPath, $preflightSqlPath)) {
+    foreach ($ownedFile in @($stagingBackupPath, $preflightSqlPath, $createTargetSqlPath, $aclEnforceSqlPath, $aclVerifySqlPath, $enableConnectionsSqlPath, $aclReleaseSqlPath)) {
         if ([Finvia.BackupNative.FsGuard]::IsOwnedByCurrentUserRegularFile($ownedFile)) {
             Remove-Item -LiteralPath $ownedFile -Force -ErrorAction SilentlyContinue
         }

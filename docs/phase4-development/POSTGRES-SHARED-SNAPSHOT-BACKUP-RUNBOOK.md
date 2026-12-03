@@ -2,7 +2,7 @@
 
 > **Status**: Authoritative current M1 owner runbook (`Windows PowerShell 5.1`).  
 > **Supersedes**: All legacy manual `pg_dump` / `createdb` / `pg_restore` / `dropdb` operator instructions (including legacy recipes targeting `finvia_restore_check` and any unversioned operator notes).  
-> **Protected databases (never target for restore or drop)**: `finvia_test`, `finvia_restore_check`, `finvia_disposable_m1`, `finvia_ag01_verify_20261202`.
+> The following databases are protected from mutation by this workflow. `finvia_test`, `finvia_restore_check`, `finvia_disposable_m1`, `finvia_ag01_verify_20261202`, `finvia_ag01_verify_m1_snapshot`, `postgres`, `template0`, and `template1`. See Stage 3b for the separately authorised read-only path.
 
 ## Preconditions & Scope Limitations
 
@@ -11,7 +11,6 @@
   - `C:\Program Files\PostgreSQL\18\bin\psql.exe`
   - `C:\Program Files\PostgreSQL\18\bin\pg_dump.exe`
   - `C:\Program Files\PostgreSQL\18\bin\pg_restore.exe`
-  - `C:\Program Files\PostgreSQL\18\bin\createdb.exe`
 - **Endpoint & Roles**: Host `127.0.0.1`, port `5432`, expected server address `127.0.0.1`, administrator `postgres` (with `rolsuper`), expected runtime role `finvia_app`.
 - **Passwords**: Entered interactively via `Read-Host -AsSecureString`; never hardcoded or logged.
 - **Limitation notes**:
@@ -41,13 +40,19 @@ $createOut = .\scripts\New-FinviaPostgresConsistentBackup.ps1 `
 $createOut | ForEach-Object { Write-Output $_ }
 ```
 
-Record the **exact** values from the `POSTGRES_CONSISTENT_BACKUP_CREATED:` output line into explicit variables (do **not** select newest files from disk):
+Record the exact paths and three SHA-256 values from the owner-observed `POSTGRES_CONSISTENT_BACKUP_CREATED:`
+success output in an authenticated operator record outside the published backup directory. Use that record to
+identify the files and supply the expected hashes for Stages 2 and 3. A fresh hash of a candidate file or a
+checksum in its manifest cannot establish trust in that file.
 
 ```powershell
 $publishedDir = '<exact publishedDir from POSTGRES_CONSISTENT_BACKUP_CREATED>'
 $dumpPath     = '<exact backupPath from POSTGRES_CONSISTENT_BACKUP_CREATED>'
 $evPath       = '<exact evidencePath from POSTGRES_CONSISTENT_BACKUP_CREATED>'
 $manPath      = '<exact manifestPath from POSTGRES_CONSISTENT_BACKUP_CREATED>'
+$trustedArtifactSha = '<backupSha256 from the independently retained record>'
+$trustedEvidenceSha = '<evidenceSha256 from the independently retained record>'
+$trustedManifestSha = '<manifestSha256 from the independently retained record>'
 ```
 
 ---
@@ -55,14 +60,20 @@ $manPath      = '<exact manifestPath from POSTGRES_CONSISTENT_BACKUP_CREATED>'
 ## Stage 2 — Independent Archive, Evidence, Manifest, Migration, and Snapshot Verification
 
 ```powershell
+$ErrorActionPreference = 'Stop'
 $artifactSha = (Get-FileHash -LiteralPath $dumpPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $evidenceSha = (Get-FileHash -LiteralPath $evPath   -Algorithm SHA256).Hash.ToLowerInvariant()
 $manifestSha = (Get-FileHash -LiteralPath $manPath  -Algorithm SHA256).Hash.ToLowerInvariant()
+
+if ($artifactSha -cne $trustedArtifactSha) { throw "Archive hash drift: $artifactSha" }
+if ($evidenceSha -cne $trustedEvidenceSha) { throw "Source evidence hash drift: $evidenceSha" }
+if ($manifestSha -cne $trustedManifestSha) { throw "Manifest hash drift: $manifestSha" }
 
 .\scripts\Test-FinviaBackupManifest.ps1 `
   -BackupPath $dumpPath `
   -ManifestPath $manPath `
   -PgRestorePath 'C:\Program Files\PostgreSQL\18\bin\pg_restore.exe'
+if ($LASTEXITCODE -ne 0) { throw 'Stage 2 manifest and archive verification failed.' }
 
 $srcEv  = Get-Content -LiteralPath $evPath  -Raw | ConvertFrom-Json
 $srcMan = Get-Content -LiteralPath $manPath -Raw | ConvertFrom-Json
@@ -105,27 +116,34 @@ Write-Output ("STAGE2_VERIFIED: snapshotId={0} artifactSha256={1} evidenceSha256
 
 ---
 
-## Stage 3 — Separately Authorized Guarded Disposable Restore (`finvia_ag01_verify_m1_snapshot`)
+## Stage 3 — Separately Authorized Guarded Disposable Restore (`finvia_ag01_verify_m1_acl`)
 
-- Restored evidence output **must** be placed outside `$publishedDir` (enforced by `Test-FinviaPostgresRestore.ps1`).
-- No automatic `DROP DATABASE` is performed; `finvia_ag01_verify_m1_snapshot` is retained for owner inspection.
+- Use a new, previously nonexistent target with its own exact restore approval token.
+- **Operator requirement.** Reserve the target and keep database-owner sessions quiescent. Concurrent
+  administrative changes to the target, its owner or runtime roles, or their role memberships are
+  prohibited from preflight through final verification and runtime release, where applicable.
+- Place the create-only evidence output outside the source artefact directories.
+- A failure after creation leaves the disposable target for owner inspection. Use a fresh authorised name for a retry.
 
 ```powershell
+$ErrorActionPreference = 'Stop'
+$targetDatabase = 'finvia_ag01_verify_m1_acl'
 $restoredEvidenceDir = 'C:\Users\mukes\Finvia-Secure-Backups\restore-verifications'
 if (-not (Test-Path -LiteralPath $restoredEvidenceDir)) {
     New-Item -ItemType Directory -Path $restoredEvidenceDir -Force | Out-Null
 }
-$restoredEvidencePath = Join-Path $restoredEvidenceDir 'finvia_ag01_verify_m1_snapshot.restored.evidence.json'
+$restoredEvidencePath = Join-Path $restoredEvidenceDir "${targetDatabase}.restored-$([Guid]::NewGuid().ToString('N')).evidence.json"
 
-.\scripts\Test-FinviaPostgresRestore.ps1 `
+$restoreOut = .\scripts\Test-FinviaPostgresRestore.ps1 `
   -BackupPath $dumpPath `
   -ManifestPath $manPath `
   -SourceEvidencePath $evPath `
   -ExpectedSourceDatabase finvia_test `
-  -ExpectedSourceEvidenceSha256 $evidenceSha `
-  -ExpectedArtifactSha256 $artifactSha `
-  -TargetDatabase 'finvia_ag01_verify_m1_snapshot' `
-  -ConfirmDisposableRestore 'I_APPROVE_DISPOSABLE_RESTORE_ON_finvia_ag01_verify_m1_snapshot' `
+  -ExpectedSourceEvidenceSha256 $trustedEvidenceSha `
+  -ExpectedArtifactSha256 $trustedArtifactSha `
+  -ExpectedManifestSha256 $trustedManifestSha `
+  -TargetDatabase $targetDatabase `
+  -ConfirmDisposableRestore "I_APPROVE_DISPOSABLE_RESTORE_ON_$targetDatabase" `
   -PostgresHost 127.0.0.1 `
   -PostgresPort 5432 `
   -AdminUser postgres `
@@ -133,9 +151,12 @@ $restoredEvidencePath = Join-Path $restoredEvidenceDir 'finvia_ag01_verify_m1_sn
   -ExpectedRuntimeRole finvia_app `
   -PostRestoreEvidenceOutputPath $restoredEvidencePath `
   -PsqlPath 'C:\Program Files\PostgreSQL\18\bin\psql.exe' `
-  -PgRestorePath 'C:\Program Files\PostgreSQL\18\bin\pg_restore.exe' `
-  -CreateDbPath 'C:\Program Files\PostgreSQL\18\bin\createdb.exe'
+  -PgRestorePath 'C:\Program Files\PostgreSQL\18\bin\pg_restore.exe'
 
+$restoreOut | Write-Output
+if (-not ($restoreOut | Where-Object { $_ -clike 'POSTGRES_RESTORE_VERIFIED:*' })) {
+    throw 'Stage 3 restore did not report verified success.'
+}
 $rstEv = Get-Content -LiteralPath $restoredEvidencePath -Raw | ConvertFrom-Json
 if ($rstEv.evidenceOrigin -cne 'PostRestoreVerification') {
     throw "Expected PostRestoreVerification provenance, got '$($rstEv.evidenceOrigin)'."
@@ -143,8 +164,39 @@ if ($rstEv.evidenceOrigin -cne 'PostRestoreVerification') {
 if ($rstEv.aggregateSha256.ToLowerInvariant() -cne $srcEv.aggregateSha256.ToLowerInvariant()) {
     throw 'Aggregate SHA-256 mismatch between source and restored evidence.'
 }
-Write-Output ("STAGE3_RESTORE_VERIFIED: db=finvia_ag01_verify_m1_snapshot aggregateSha256={0}" -f $rstEv.aggregateSha256.ToLowerInvariant())
+Write-Output ("STAGE3_RESTORE_VERIFIED: db={0} aggregateSha256={1}" -f $targetDatabase, $rstEv.aggregateSha256.ToLowerInvariant())
 ```
+
+### Enforced database ACL lifecycle
+
+The script creates the target from `template0` and invokes `pg_restore --single-transaction` without
+`--create`. Database creation, database ACLs and database properties from the archive are outside that
+restore path.
+
+1. The script creates the new database with the expected owner and `ALLOW_CONNECTIONS false`. It records
+   the database OID and checks that OID and owner at every subsequent ACL phase.
+2. While connections are disabled, the script revokes all database privileges from `PUBLIC` and requires
+   an explicit ACL granting the owner exactly `CONNECT`, `CREATE` and `TEMPORARY`. The staged ACL has no
+   runtime grant, other grantees or explicit grant options.
+3. The connection-enable transaction locks the database catalogue, checks the full staged ACL and
+   effective database privileges, then enables connections. An ACL failure aborts enablement.
+   The owner and administrator can now connect. The runtime role still cannot connect.
+4. After restore, the script checks the staged ACL read-only and collects and verifies the data,
+   migrations and security evidence with runtime access withheld. An ACL difference fails verification.
+5. For `BackupSnapshot`, a final transaction checks the staged ACL again, grants runtime `CONNECT` and
+   checks the exact final ACL before committing. The final ACL adds only that grant to the staged
+   contract. The Stage 3 success marker follows this commit. With `PreservedSourcePostHoc`, the
+   target remains owner-only and the workflow verifies the supported historical evidence.
+
+The catalogue lock covers changes to `pg_database` during the transition transaction. Role and
+role-membership changes can occur independently of that lock.
+
+Stage 3 evidence records the read-only snapshot collected before runtime activation. Use Stage 3b to
+capture the final ACL from a separate read-only run. A failed run can leave a create-only evidence file
+and an incomplete target. Preserve both for inspection and rely on the success marker for completed verification.
+
+Restore requires a superuser administrator on the maintenance database. The script uses `CREATE DATABASE`
+directly and accepts `-CreateDbPath` for compatibility with older operator commands.
 
 ## Evidence Schema Compatibility & Canonical ACLs
 
@@ -153,22 +205,31 @@ Write-Output ("STAGE3_RESTORE_VERIFIED: db=finvia_ag01_verify_m1_snapshot aggreg
 
 ## Stage 3b — Guarded Verification-Only Mode (Existing Restored Database)
 
-Stage 3b verifies an already-restored disposable database strictly read-only: no `createdb`, no `pg_restore`,
-no `DROP DATABASE`, no DDL, no DML. It re-verifies the immutable archive against the trusted hashes,
-re-collects current read-only evidence from the target, and then compares full data digests and the complete
-separated-role security contract.
+Stage 3b uses read-only transactions for identity, database ACL and evidence queries. Local archive
+inspection uses `pg_restore --list`. The only persistent output is the create-only evidence file.
+The script checks the currently applicable ACL and target preconditions before connecting to collect
+data and security evidence. A detected difference fails verification.
+
+The Stage 3 prohibition on concurrent administrative changes also applies throughout a separate
+Stage 3b verification, including when it is used to capture the final ACL.
+
+The eight mutation protections at the start of this runbook remain in force. The existing
+`finvia_ag01_verify_20261202` and `finvia_ag01_verify_m1_snapshot` databases qualify by name for
+read-only verification when the owner separately approves that exact target and the trusted artefacts.
 
 Invariants enforced by `Test-FinviaPostgresRestore.ps1 -VerifyExistingOnly`:
 
 - `-RemappedOwner` is refused: existing-database verification requires the original owner and ACL evidence.
 - `-ExpectedManifestSha256` is mandatory, and the manifest bytes hashed are the same bytes parsed.
 - `-ExpectedSourceEvidenceSha256` and `-ExpectedArtifactSha256` are mandatory and independently trusted.
-- The target must match `^finvia_ag01_verify(_[a-z0-9_]+)?$`, must not be one of the protected databases,
-  and requires the exact `-ConfirmExistingVerify` token for that database name.
+- The target must already exist, match `^finvia_ag01_verify(_[a-z0-9_]+)?$`, and be at most 63 characters.
+  Supply `-ConfirmExistingVerify` with exactly `I_APPROVE_EXISTING_VERIFY_ON_<database>` for that name.
 - The endpoint must be `127.0.0.1:5432` and the connected server address and port are asserted after connecting.
 - The evidence output file is written create-only and must sit outside the source backup directory.
 
 ### Immutable artefacts and trusted hashes
+
+Confirm these SHA-256 values against the owner’s independently retained record for this backup.
 
 | Artefact | SHA-256 |
 | --- | --- |
@@ -178,7 +239,7 @@ Invariants enforced by `Test-FinviaPostgresRestore.ps1 -VerifyExistingOnly`:
 
 ### Owner-executable verification-only command
 
-Target `finvia_ag01_verify_m1_snapshot`, expected runtime role `finvia_app`, administrator `postgres`,
+Target `finvia_ag01_verify_m1_acl`, expected runtime role `finvia_app`, administrator `postgres`,
 loopback endpoint, explicit PostgreSQL 18 executable paths, and a unique create-only evidence output outside
 the source backup directory:
 
@@ -191,33 +252,38 @@ $verifyEvidenceDir = 'C:\Users\mukes\Finvia-Secure-Backups\restore-verifications
 if (-not (Test-Path -LiteralPath $verifyEvidenceDir)) {
     New-Item -ItemType Directory -Path $verifyEvidenceDir -Force | Out-Null
 }
-$verifyEvidencePath = Join-Path $verifyEvidenceDir "finvia_ag01_verify_m1_snapshot.verified-$stamp-$([Guid]::NewGuid().ToString('N').Substring(0,8)).json"
+$verifyEvidencePath = Join-Path $verifyEvidenceDir "finvia_ag01_verify_m1_acl.verified-$stamp-$([Guid]::NewGuid().ToString('N').Substring(0,8)).json"
 
 $artifactBase = Split-Path -Leaf $publishedDir
 $dumpPath     = Join-Path $publishedDir "$artifactBase.dump"
 $evPath       = Join-Path $publishedDir "$artifactBase.evidence.json"
 $manPath      = Join-Path $publishedDir "$artifactBase.manifest.json"
 
+$ErrorActionPreference = 'Stop'
+$trustedArtifactSha = 'bc8044276a990fbce811c652b472b58c29ecc0ec5856a66c5a749544c11e892c'
+$trustedEvidenceSha = '7be758e55bf30c936f98e691dfe4a8bc9350260526226fbdc67400f9adf30656'
+$trustedManifestSha = '2648e9eaeac135e580af09c6fc1806fc8c58a1798f3516c5dae2319bed67ddf5'
+
 # Recompute the three hashes first and stop unless they match the trusted values above.
 $artifactSha = (Get-FileHash -LiteralPath $dumpPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $evidenceSha = (Get-FileHash -LiteralPath $evPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $manifestSha = (Get-FileHash -LiteralPath $manPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
-if ($artifactSha -cne 'bc8044276a990fbce811c652b472b58c29ecc0ec5856a66c5a749544c11e892c') { throw "Archive hash drift: $artifactSha" }
-if ($evidenceSha -cne '7be758e55bf30c936f98e691dfe4a8bc9350260526226fbdc67400f9adf30656') { throw "Source evidence hash drift: $evidenceSha" }
-if ($manifestSha -cne '2648e9eaeac135e580af09c6fc1806fc8c58a1798f3516c5dae2319bed67ddf5') { throw "Manifest hash drift: $manifestSha" }
+if ($artifactSha -cne $trustedArtifactSha) { throw "Archive hash drift: $artifactSha" }
+if ($evidenceSha -cne $trustedEvidenceSha) { throw "Source evidence hash drift: $evidenceSha" }
+if ($manifestSha -cne $trustedManifestSha) { throw "Manifest hash drift: $manifestSha" }
 
 .\scripts\Test-FinviaPostgresRestore.ps1 `
     -BackupPath $dumpPath `
     -ManifestPath $manPath `
     -SourceEvidencePath $evPath `
     -ExpectedSourceDatabase 'finvia_test' `
-    -ExpectedSourceEvidenceSha256 $evidenceSha `
-    -ExpectedArtifactSha256 $artifactSha `
-    -ExpectedManifestSha256 $manifestSha `
-    -TargetDatabase 'finvia_ag01_verify_m1_snapshot' `
+    -ExpectedSourceEvidenceSha256 $trustedEvidenceSha `
+    -ExpectedArtifactSha256 $trustedArtifactSha `
+    -ExpectedManifestSha256 $trustedManifestSha `
+    -TargetDatabase 'finvia_ag01_verify_m1_acl' `
     -VerifyExistingOnly `
-    -ConfirmExistingVerify 'I_APPROVE_EXISTING_VERIFY_ON_finvia_ag01_verify_m1_snapshot' `
+    -ConfirmExistingVerify 'I_APPROVE_EXISTING_VERIFY_ON_finvia_ag01_verify_m1_acl' `
     -PostgresHost '127.0.0.1' `
     -PostgresPort 5432 `
     -AdminUser 'postgres' `
@@ -234,7 +300,7 @@ $rstEv = Get-Content -LiteralPath $verifyEvidencePath -Raw | ConvertFrom-Json
 if ($rstEv.evidenceOrigin -cne 'PostRestoreVerification') {
     throw "Expected PostRestoreVerification provenance, got '$($rstEv.evidenceOrigin)'."
 }
-Write-Output ("STAGE3B_VERIFIED: db=finvia_ag01_verify_m1_snapshot aggregateSha256={0} evidence={1}" -f `
+Write-Output ("STAGE3B_VERIFIED: db=finvia_ag01_verify_m1_acl aggregateSha256={0} evidence={1}" -f `
     $rstEv.aggregateSha256.ToLowerInvariant(), $verifyEvidencePath)
 ```
 
@@ -243,11 +309,12 @@ untouched for owner inspection.
 
 ### A genuine security difference must fail verification — never be repaired
 
-Stage 3b is evidence, not remediation. If any of the following differ from the source evidence, the run fails
-and nothing is changed:
+Stage 3b compares the supported source evidence and checks the current security contract. Verification fails
+on differences in any of the following checks.
 
 - the database owner, schema owner, table/column/function owners, or any runtime ownership;
-- the database, schema, table, column, function or default-privilege ACL and the effective privilege matrix;
+- the database ACL against the applicable contract, plus schema, table, column, function and
+  default-privilege ACL comparisons and the effective privilege matrix;
 - role attributes (`LOGIN`, `NOINHERIT`, `NOREPLICATION`, no elevated attribute) and direct or transitive
   role memberships;
 - grant options, explicit column ACLs, or unexpected relations in schema `public`;
@@ -256,9 +323,8 @@ and nothing is changed:
 - the migration profile.
 
 **Do not** `GRANT`, `REVOKE`, `ALTER TABLE … OWNER TO`, `ALTER ROLE`, run `repair-postgres-grants.sql`, or
-re-run `pg_restore` to make a failing verification pass. A database-level difference between the archive and
-the restored target is a genuine finding: preserve the evidence file, record the failure in
-`DEVELOPMENT-CHECKPOINT.md`, and escalate to the owner.
+re-run `pg_restore` to make a failing verification pass. Preserve any evidence and the target,
+record the failure in the current operator record and escalate to the owner.
 
 ### Scope that is not claimed
 
@@ -267,6 +333,40 @@ enumerate indexes, TOAST relations, composite types, domains, extensions, event 
 `pg_hba.conf` or cluster GUCs, so verification makes **no claim** about those classes. Cluster-wide metadata
 (`pg_roles` definitions, memberships, `pg_hba.conf`) is not carried by `pg_dump` and is provisioned at the
 cluster level.
+
+The guard requires a non-template target with the default connection limit (`-1`). It rejects database
+security labels and database-specific session settings, including `ALTER DATABASE … SET` and
+`ALTER ROLE … IN DATABASE … SET`. It checks these preconditions during ACL transitions and before
+verification connects to the target.
+
+Database comments, encoding, collation, locale provider and tablespace are outside the equivalence
+check. A new target uses `template0` defaults for encoding, locale and tablespace. The operator must
+confirm the destination defaults are suitable and that the supported restore does not depend on
+source database settings, labels or other database properties. The recorded evidence is limited to the
+in-database comparisons and the current target security contract described above.
+
+## Separately authorised PostgreSQL ACL regression tests
+
+Run the live ACL harness in a dedicated disposable PostgreSQL 18 environment on `127.0.0.1:55432`.
+The harness rejects other ports before invoking `psql`.
+Use a fresh cluster containing only `postgres`, `template0` and `template1`. Configure local login for
+the test administrator (`postgres`) and dynamically created test roles. Loopback-only trust
+authentication is suitable inside an isolated throwaway VM. Use English server messages for the
+connection rejection assertions (`lc_messages = 'C'`). Obtain the system identifier from the separately
+authorised cluster’s provisioning record or its `pg_controldata` output.
+
+```powershell
+$testClusterId = Read-Host 'System identifier of the separately authorised disposable cluster'
+.\tests\Test-FinviaPostgresRestoreDatabaseAcl.ps1 `
+  -PostgresPort 55432 `
+  -ExpectedSystemIdentifier $testClusterId `
+  -ConfirmIsolatedPostgresAclTests "I_APPROVE_POSTGRES_ACL_TESTS_ON_$testClusterId"
+```
+
+The harness checks the cluster identity and empty database inventory before creating one new target
+and three test roles. It exercises the production SQL and real role connections. The cluster is
+retained for inspection and the owner disposes of the test environment separately. Use a fresh
+cluster for each run.
 
 ## Conformance execution: two credential-isolated phases
 
