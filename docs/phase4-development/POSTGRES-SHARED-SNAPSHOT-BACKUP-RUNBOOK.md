@@ -580,3 +580,83 @@ Remaining limitation: a connection string still travels through the process envi
 runner starts, so a process running as the same account could read it while a phase is in progress. Phase B
 removes the owner and runtime strings for its lifetime, and every variable is restored or cleared in
 `finally`, but same-account exposure during a phase cannot be removed without an external secret store.
+
+## Isolated M1 clean recovery acceptance
+
+This test covers the current five-migration PostgreSQL profile for `NFR-DAT-05`. It starts a new
+PostgreSQL 18 cluster bound to `127.0.0.1:55433`, derives the expected system identifier from its
+own control file, and uses separate generated SCRAM credentials for the administrator, migration
+owner, and application role. The fixture seeds two companies through the application, with two
+command-bus audit entries and a checkpoint per company. This route uses dedicated source and
+restore names and refuses the protected cluster identifiers. The ordinary workflow above is pinned
+to its separately authorized endpoint.
+
+After initializing the cluster, the harness generates a private TLS authority named for that
+system identifier. Only the new data directory gets the server key. The authority signing key
+is held briefly in memory, and the harness holds the CA file open against replacement throughout
+the run. PostgreSQL accepts SCRAM login over TLS from loopback only. Each native connection,
+including `pg_dump` and `pg_restore`, independently verifies the loopback name against that CA.
+GSS encryption is disabled to require the TLS handshake. Administrative SQL checks the actual
+system identifier in the session that runs the operation.
+
+Migrations, fixture seeding, and audit verification use the existing application paths with a
+connection-open guard. Every new application session verifies TLS, the expected database and role,
+and the startup-only cluster name derived from the verified control-file identifier. Pooling and
+multiplexing are disabled. The runtime role retains its existing privileges. The boundary assumes
+a trusted Windows runner account, trusted PostgreSQL binaries, and the private run directory.
+
+After explicit owner approval, use a disposable Windows host or VM with **non-elevated**
+Windows PowerShell 5.1,
+the pinned .NET SDK, a trusted PostgreSQL 18 binary directory, and port `55433` free. Run from the
+reviewed checkout. Use a fresh directory under an existing, local parent without reparse points.
+
+```powershell
+$project = 'tests/Fixtures/Finvia.PostgresM1RecoveryFixture/Finvia.PostgresM1RecoveryFixture.csproj'
+dotnet restore $project --locked-mode
+if ($LASTEXITCODE -ne 0) { throw 'Locked fixture restore failed.' }
+dotnet build $project -c Release --no-restore
+if ($LASTEXITCODE -ne 0) { throw 'Fixture build failed.' }
+
+$runDirectory = Join-Path ([IO.Path]::GetTempPath()) ("finvia-m1-recovery-" + [Guid]::NewGuid().ToString('N'))
+$options = @{
+    ConfirmIsolatedM1Recovery = 'I_APPROVE_M1_RECOVERY_ON_NEW_55433_CLUSTER'
+    PostgresBinDirectory = 'C:\Program Files\PostgreSQL\18\bin'
+    RunDirectory = $runDirectory
+}
+.\tests\Test-FinviaPostgresM1Recovery.ps1 @options
+```
+
+The harness gets all three trusted file hashes from the shared-snapshot publisher. It requires
+manifest-hash rejection with the target still absent, then runs the existing guarded restore
+against a new target. It verifies the exact restored company and checkpoint inventory and runs
+the strict audit command in read-only mode for both companies. Success requires
+`POSTGRES_M1_RECOVERY_PASSED` with `ValidChains=2/2` and zero invalid chains, execution errors, and
+skips. The same-run source and restored evidence, manifest, and audit summary are under
+`<runDirectory>\evidence`. The summary records the system identifier and CA hash. At exit the
+harness rechecks the control file and terminates only the retained Windows job for its own
+postmaster and descendants. This is forced shutdown of a disposable cluster. Keep its private
+run directory for inspection and use the retained archive and evidence for acceptance.
+
+CI exposes **M1 PostgreSQL clean recovery** as an owner-approved manual dispatch. Configure the
+`m1-postgres-recovery` environment with the required owner approval and supply an ephemeral Windows
+x64 runner labeled `finvia-pg18-disposable`. The runner needs PostgreSQL 18 binaries at the path
+above or at its configured `FINVIA_M1_PG18_BIN` Actions variable. Dispatch with the exact token
+above. CI checks process and evidence results and uploads the four JSON evidence files. Retain
+the existing conformance, ACL lifecycle, and guarded-restore evidence for their own scopes.
+
+The workflow pins the upstream commits for checkout v4.2.2, setup-dotnet v4.3.1, and
+upload-artifact v4.6.2. Offline checks enforce the exact pins.
+[Checkout commit](https://github.com/actions/checkout/commit/11bd71901bbe5b1630ceea73d27597364c9af683)
+[Setup-dotnet commit](https://github.com/actions/setup-dotnet/commit/67a3573c9a986a3f9c594539f4ab511d57bb3ce9)
+[Upload-artifact commit](https://github.com/actions/upload-artifact/commit/ea165f8d65b6e75b540449e92b4886f43607fa02)
+
+### Owner-executed local result
+
+On 4 December 2026 (IST), the owner completed the isolated run for the current five-migration
+PostgreSQL profile with `POSTGRES_M1_RECOVERY_PASSED`. Both synthetic companies passed strict
+read-only audit verification with zero invalid chains, errors, or skips. Offline inspection
+confirmed snapshot and manifest binding, all 16 table digests, the aggregate checksum, and
+captured restore security. The four create-only evidence copies matched their originals by
+SHA-256. The GitHub Actions run on the configured disposable Windows runner is pending.
+[Preserved recovery summary](../../artifacts/postgres/20261203T200543Z-m1-recovery-828dfca969db4042b8c729c7e16e739a/recovery-summary.json)
+[Checkpoint and evidence hashes](../../DEVELOPMENT-CHECKPOINT.md#owner-executed-isolated-m1-recovery-evidence)

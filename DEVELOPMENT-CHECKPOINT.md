@@ -1,7 +1,10 @@
 # Development checkpoint
 
-Updated 1 December 2026. Read this first: it states what is done, what the build proves, what is
-unexecuted, and exactly how to resume.
+Updated 4 December 2026 (IST). The owner verified the live PostgreSQL shared-snapshot backup,
+guarded restore, final read-only verification, and separate isolated clean recovery. Formal M1
+acceptance remains open. See the [3 December owner evidence](#owner-executed-m1-acceptance-evidence-on-3-december-2026),
+[isolated clean recovery](#owner-executed-isolated-m1-recovery-evidence), and
+[remaining acceptance checklist](#remaining-m1-acceptance-checklist).
 
 ## Commits
 
@@ -14,7 +17,8 @@ unexecuted, and exactly how to resume.
 | `566727b` | M1 — checkpoint and resume steps | Complete |
 | `1b66ec3` | M1 finalisation — licence gate, financial range checks, skipped-not-passed, `03` amendments, PostgreSQL provisioning | Complete |
 | `cf6b3c1` | M1 — PostgreSQL runtime conformance verified; `SET LOCAL` parameterisation, replay ordering and denial-audit commit fixed | Complete |
-| _this commit_ | M1 — role separation: privileged tests on the owner connection, nine separation tests, dual-role CI, prepared revert | Complete, provisioning **not executed** |
+| 1 December checkpoint | M1 role-separation preparation | Provisioning pending at that checkpoint |
+| `6d3c7831a4c9b8813750e99cc7d26aa7f39d182b` | Complete fail-closed PostgreSQL restore evidence validation | Owner verified conformance and live restore on 3 December |
 
 No remote is configured; nothing has been pushed.
 
@@ -27,7 +31,7 @@ key, trigger and RLS level; effective-dated statutory parameters with the activa
 `Money4`/`Qty4`/`Rate6`/`FxRate8` over scaled integers; fiscal periods with locking; two providers over
 one model.
 
-## Verification — actual results
+## Verification on 1 December 2026
 
 Run on 1 December 2026 with `dotnet test Finvia.slnx -c Release --no-build` (`FINVIA_POSTGRES` unset, so
 the PostgreSQL tests report as skipped rather than passing):
@@ -120,7 +124,7 @@ idempotency lookup ran before the transaction that carries the company scope, so
 record and a retry re-applied the command instead of replaying it; and a denial audit was written outside
 any transaction, so on PostgreSQL it was lost.
 
-## PostgreSQL on this machine
+## PostgreSQL before role provisioning on 1 December 2026
 
 | Fact | Value |
 |:--|:--|
@@ -131,11 +135,11 @@ any transaction, so on PostgreSQL it was lost.
 | Authentication | `pg_hba.conf` requires **scram-sha-256** on every local and host line, so a password is required; no password is stored in the repository and none was guessed or reset |
 | Current role | `finvia_test` — non-superuser, owns schema `public` in database `finvia_test` |
 
-### Role separation — tests written, provisioning **not executed**
+### Role-separation preparation
 
-`08-ARCHITECTURE-DECISIONS-ADDENDUM` §2.3 requires the schema owner and the application runtime role to
-be different. `scripts/provision-postgres-roles.sql` implements that and has **not been run**: it is
-awaiting owner approval. Nothing in the current green result depends on it.
+`08-ARCHITECTURE-DECISIONS-ADDENDUM` §2.3 requires separate schema owner and application runtime roles.
+Provisioning awaited owner approval at this checkpoint. The commands below record the original
+preparation. The later conformance sections record execution under the separated roles.
 
 When it is approved, in this order:
 
@@ -244,7 +248,7 @@ ownership back to `finvia_test`, restores its `CONNECT` and its schema rights, r
 roles held, drops them, and asserts the result. It is one transaction with the same guards as the forward
 script. It has not been executed either.
 
-## Not executed, and why
+## Open items at the pre-provisioning checkpoint
 
 1. **Role separation.** Script and revert complete, deliberately unrun: provisioning changes privileges on
    a shared local server and needs the owner's approval first.
@@ -274,7 +278,7 @@ script. It has not been executed either.
 - **Live migration test**: **PASSED** (`artifacts/postgres-disposable/20261201T174332Z/DisposableRollback.trx`: `outcome="Completed"`, `total=1`, `executed=1`, `passed=1`, `failed=0`, `notExecuted=0`, `StdOut` recorded `LIVE_DISPOSABLE_ROLLBACK_EVIDENCE: db=finvia_disposable_m1, initial=5, rollback_to_0_app_tables=0, rollback_to_0_migrations=0, rollback_to_0_fn=0, rollback_to_0_triggers=0, reapplied=5`). Independent admin read-only SQL confirmed 16 public tables and all 5 expected migration IDs.
 - **Wrapper failure (fixed in `4ecb15a`)**: The PowerShell wrapper [test-disposable-rollback.ps1](scripts/test-disposable-rollback.ps1) failed after the test completed when calling `.TrimEnd()` on a `$null` `Get-Content -Raw` result for the 0-byte redirected stderr file (leaving no `console.log`). Fixed to guard empty stdout/stderr files, use namespace-aware TRX XPath parsing, report line numbers/stack traces on failure, and support `-ValidateOnlyEvidenceDir` for non-destructive post-hoc validation.
 
-### Latest owner-executed conformance (`7731e74`), Historical Recovery Acceptance & Current M1 Shared-Snapshot Backup (`SNAP-01`..`SNAP-06`)
+### 2 December conformance, historical recovery and shared-snapshot implementation (`SNAP-01`..`SNAP-06`)
 - **Conformance evidence (`7731e74`)**: `artifacts/postgres/20261202T060502Z-1aa7e900/` — **220 passed, 0 failed, 0 skipped**.
 - **Historical recovery acceptance (`PASSED` — `PreservedSourcePostHoc`)**:
   - Owner-executed guarded restore of the `97,631`-byte `finvia_restore_check` recovery archive into disposable database `finvia_ag01_verify_20261202` **PASSED**:
@@ -286,16 +290,9 @@ script. It has not been executed either.
   - [New-FinviaPostgresConsistentBackup.ps1](scripts/New-FinviaPostgresConsistentBackup.ps1): Uses a single monotonic `Stopwatch` overall deadline across exporter startup, `pg_dump`, evidence collection, exporter commit, manifest generation, manifest verification, and publication. Streams binary `pg_dump --snapshot=<id>` stdout directly into a `FileMode.CreateNew` `FileStream` inside an exclusive full-GUID restricted staging directory (`.finvia-stage-<guid>`), runs [Get-FinviaPostgresBackupEvidence.ps1](scripts/Get-FinviaPostgresBackupEvidence.ps1) with `-EvidenceOrigin BackupSnapshot -SnapshotId <id>`, generates + verifies the v2 manifest inside staging, and publishes the complete verified directory via same-volume `Directory.Move` (atomic directory publication semantics, not power-loss durability). Incomplete `.finvia-stage-<guid>` directories are preserved on failure for owner inspection.
   - [Get-FinviaPostgresBackupEvidence.ps1](scripts/Get-FinviaPostgresBackupEvidence.ps1), [New-FinviaBackupManifest.ps1](scripts/New-FinviaBackupManifest.ps1), [Test-FinviaBackupManifest.ps1](scripts/Test-FinviaBackupManifest.ps1), and [Test-FinviaPostgresRestore.ps1](scripts/Test-FinviaPostgresRestore.ps1): Distinct provenance values (`BackupSnapshot` requiring valid imported `-SnapshotId` bound into both evidence and manifest, `PreservedSourcePostHoc` compatible with historical artifacts, and `PostRestoreVerification` for restored databases, rejected as source evidence). Temporary SQL files are created exclusively inside restricted invocation-owned directories and verified for current-user file ownership before cleanup. Restored evidence output must reside outside the source backup directory.
   - **Authoritative Owner Runbook**: [POSTGRES-SHARED-SNAPSHOT-BACKUP-RUNBOOK.md](docs/phase4-development/POSTGRES-SHARED-SNAPSHOT-BACKUP-RUNBOOK.md) (supersedes all legacy manual backup/restore instructions).
-  - Mocked end-to-end orchestration and failure paths (snapshot export failure, insufficient privileges, `pg_dump` failure, wrong migration profile, and deterministic post-publication deadline expiry with exact 3-artifact, dump byte/SHA-256, evidence JSON/SHA-256, and canonical v2 manifest verification) are covered in [BackupRestoreVerificationTests.cs](tests/Finvia.IntegrationTests/BackupRestoreVerificationTests.cs); native Win32 job cleanup paths (`AssignProcessToJobObject` failure + unassigned `TerminateProcess` `AggregateException` preservation, `ResumeThread` failure, `StartInternal` `finally`, `TerminateAndVerify`, and `Dispose`) share `TerminateJobAndVerify` with bounded fallback `TerminateProcess` + job-wide `QueryInformationJobObject` verification when `TerminateJobObject` fails, observable cleanup errors, preserved `AggregateException` on dual failure, and pre-emergency-cleanup PID termination verification; **live PostgreSQL `BackupSnapshot` creation and restore into a new `finvia_ag01_verify_*` database remain pending owner execution**.
-  - **Latest non-credential Release verification (`2026-12-02T14:47:46.528Z` to `2026-12-02T14:53:12.559Z`, tested against committed source/test revision `e85d1f49d516fc88d0c1778c3a3689e350f420ce`, tree `4227bdd5068e675d4f933cf1028ba5d7083baf58`, tracked worktree clean before/after; this checkpoint update is a subsequent documentation-only commit)**: PowerShell syntax (`scripts/*.ps1`) + native `FinviaBackupNative.cs` compilation, `dotnet format --no-restore --verify-no-changes`, Release solution build (`0` warnings, `0` errors), focused `BackupRestoreVerificationTests` (`17/17` passed), and full non-credential Release suite (`222` total, `189` passed, `33` PostgreSQL-gated skipped, `0` failed; `Finvia.UnitTests` `49/49`, `Finvia.ArchitectureTests` `30/30`, `Finvia.AcceptanceTests` `14/14`, `Finvia.IntegrationTests` `96` passed / `33` skipped / `129` total) retained in `artifacts/non-credential/20261202T144746Z-537a6015/` with `verification-metadata.json`. Execution modes reconciled against `scripts/run-conformance.ps1`: credential-free `189 passed / 33 skipped`, single-role `209 passed / 13 skipped`, separated-role `222 passed / 0 skipped`. Live credentialed PostgreSQL conformance and `-VerifyExistingOnly` on `finvia_ag01_verify_m1_snapshot` remain owner-executed.
-- **Outstanding AG-01 / NFR-DAT-03 / NFR-DAT-05 Acceptance Checklist (M1 NOT yet closed)**:
-  1. [x] SQLite consistent-point (`VACUUM INTO` + uncheckpointed WAL + uncommitted exclusion) round-trip (`BackupRestoreVerificationTests`, automated).
-  2. [x] Historical recovery archive restore verification (`finvia_ag01_verify_20261202`, `PreservedSourcePostHoc`, owner-executed).
-  3. [ ] **Current M1 live consistent-point backup & shared-snapshot evidence** (`New-FinviaPostgresConsistentBackup.ps1` against `finvia_test`, `BackupSnapshot`, owner-executed).
-  4. [ ] **Current M1 live guarded disposable restore** (`Test-FinviaPostgresRestore.ps1` into a new `finvia_ag01_verify_*` database, owner-executed).
-  5. [ ] **Backup encryption at rest & key-identifier metadata/envelope enforcement** (operational hardening beyond M1 local verification).
-  6. [ ] **M3 financial posting fault injection (`Σ debits ≡ Σ credits`)** (deferred to M3 when posted voucher debit/credit tables are introduced; `NFR-INT-05` single-tx command/audit rollback is verified in M1).
-  7. [ ] **Formal architecture owner sign-off** for AG-01 / M1 closure.
+  - Mocked end-to-end orchestration and failure paths (snapshot export failure, insufficient privileges, `pg_dump` failure, wrong migration profile, and deterministic post-publication deadline expiry with exact 3-artifact, dump byte/SHA-256, evidence JSON/SHA-256, and canonical v2 manifest verification) are covered in [BackupRestoreVerificationTests.cs](tests/Finvia.IntegrationTests/BackupRestoreVerificationTests.cs); native Win32 job cleanup paths (`AssignProcessToJobObject` failure + unassigned `TerminateProcess` `AggregateException` preservation, `ResumeThread` failure, `StartInternal` `finally`, `TerminateAndVerify`, and `Dispose`) share `TerminateJobAndVerify` with bounded fallback `TerminateProcess` + job-wide `QueryInformationJobObject` verification when `TerminateJobObject` fails, observable cleanup errors, preserved `AggregateException` on dual failure, and pre-emergency-cleanup PID termination verification.
+  - **2 December non-credential Release verification (`2026-12-02T14:47:46.528Z` to `2026-12-02T14:53:12.559Z`, tested against committed source/test revision `e85d1f49d516fc88d0c1778c3a3689e350f420ce`, tree `4227bdd5068e675d4f933cf1028ba5d7083baf58`, tracked worktree clean before/after)**: PowerShell syntax (`scripts/*.ps1`) + native `FinviaBackupNative.cs` compilation, `dotnet format --no-restore --verify-no-changes`, Release solution build (`0` warnings, `0` errors), focused `BackupRestoreVerificationTests` (`17/17` passed), and full non-credential Release suite (`222` total, `189` passed, `33` PostgreSQL-gated skipped, `0` failed; `Finvia.UnitTests` `49/49`, `Finvia.ArchitectureTests` `30/30`, `Finvia.AcceptanceTests` `14/14`, `Finvia.IntegrationTests` `96` passed / `33` skipped / `129` total) retained in `artifacts/non-credential/20261202T144746Z-537a6015/` with `verification-metadata.json`. Execution modes reconciled against `scripts/run-conformance.ps1`: credential-free `189 passed / 33 skipped`, single-role `209 passed / 13 skipped`, separated-role `222 passed / 0 skipped`.
+  - The automated SQLite consistent-point round trip covered `VACUUM INTO` with uncheckpointed WAL and excluded uncommitted writes.
 - **Backup corruption incident & recovery**:
   - *Incident*: During Cline's backup assignment, the original PostgreSQL backup artifact was altered and reduced to 437 bytes (`pg_restore` rejects it as an invalid archive). The exact modifying process has not been established. Cline's backup implementation is unaccepted and not merged.
   - *Verified recovery*: Owner verified `finvia_restore_check` read-only (`112` companies, `47` audit events, `5` audit checkpoints, `99` users, `20` sessions) and generated a `97,631`-byte recovery backup stored read-only outside the workspace (`SHA-256`: `AB17E60C42E236667D4603B861DAF6F0F31F8C6323BFB33314BA1A96BF5CA7BE`; `pg_restore --list`: `116` archive entries, `16` tables, `14` RLS policies, `4` audit protection triggers).
@@ -305,15 +302,11 @@ script. It has not been executed either.
   - [Test-FinviaPostgresRestore.ps1](scripts/Test-FinviaPostgresRestore.ps1): Uses `-f` preflight SQL file with `-v` variable binding (`FIX-01`), requires `127.0.0.1:5432`, `^finvia_ag01_verify(_[a-z0-9_]+)?$` + exact authorization token, independently trusted `-ExpectedArtifactSha256`, `-ExpectedSourceDatabase`, and `-ExpectedSourceEvidenceSha256` (parsing the exact verified evidence bytes), enforces exact agreement of `databaseIdentity`, `evidenceOrigin`, supported migration profiles (3-migration historical or 5-migration current M1), and `databaseOwner` (`createdb -T template0 -O <expected_owner>` accounting for `pg_database_owner` semantics), revalidates the staged archive SHA-256 in a unique restricted staging directory immediately before `pg_restore`, retains failed disposable databases without automatic `DROP`, and compares full 16-table digests + security metadata.
   - *Metadata scope note*: Custom `pg_dump` preserves in-database schema, table, column, function, default-privilege, RLS/FORCE RLS, policy, trigger, and ACL metadata; `pg_database_owner` resolves to the disposable database's `datdba` set via `createdb -O`; cluster-wide metadata (`pg_roles`, role memberships, `ALTER DATABASE` GUCs, `pg_hba.conf`) is NOT preserved by `pg_dump`.
   - [BackupRestoreVerificationTests.cs](tests/Finvia.IntegrationTests/BackupRestoreVerificationTests.cs): Genuine SQLite WAL (`wal_autocheckpoint=0`, read-snapshot `PRAGMA wal_checkpoint(PASSIVE)` uncheckpointed-frame proof, uncommitted exclusion), full 16-table canonical logical digest, damaged-page & fake-header rejection even with matching checksums, full 16-table & security-metadata mismatch tests, fail-closed RLS privilege tests, and end-to-end mocked `.cmd` orchestration tests rejecting `-c :'target_db'` variable substitution.
-- **Explicit AG-01 acceptance scope & remaining architecture obligations**:
-  - *Historical recovery archive acceptance*: Verifies the preserved 3-migration `finvia_restore_check` snapshot (`20261130122056_InitialCreate`, `20261130130343_AddAuditCheckpoint`, `20261130134050_AddStatutoryParameterRangeChecks`; `finvia_test`-owned objects; `EvidenceOrigin = PreservedSourcePostHoc`). This is a post-hoc preserved-source comparison, NOT original backup-time evidence, and does NOT close AG-01 or M1.
-  - *Current M1 schema acceptance*: Verifies the current 5-migration M1 baseline (the 3 historical migrations plus `20261201131502_AddSessionFamilyId` and `20261201134444_AddCommandIdempotencyRequestHash`; `finvia_owner`-owned objects) via live disposable restore into `finvia_ag01_verify*` (pending owner execution).
-  - *Consistent-point backup creation*: Live PostgreSQL snapshot backup creation + manifest generation (`BackupSnapshot`) remains an owner-executed gate.
-  - *Supported schema-version restore coverage*: Restricted to the 3-migration historical profile and 5-migration current M1 profile; other profiles are rejected fail-closed.
-  - *Validation-before-promotion and no partial replacement*: Enforced by `createdb -T template0` + `pg_restore --exit-on-error --single-transaction` + post-restore verification before emitting `POSTGRES_RESTORE_VERIFIED` (failed disposable DBs are retained, never promoted or auto-dropped).
-  - *Backup encryption and key identifier requirements*: Encryption-at-rest and key-identifier metadata/envelope enforcement for production backup artifacts remain open for operational hardening beyond M1 local verification.
-  - *M3 financial posting fault injection and audit atomicity*: `Σ debits ≡ Σ credits` financial fault injection is deferred to M3 when posted voucher debit/credit tables are introduced (`NFR-INT-05` command/audit single-tx rollback is verified in M1).
-  - *Formal architecture owner approval*: **Pending** owner-executed live PostgreSQL restore verification and formal sign-off.
+- **Supported restore profiles** are the preserved 3-migration post-hoc profile and the current
+  5-migration M1 profile. The guarded restore creates a separate target with connections disabled,
+  checks its database ACL through the connection-enable boundary and restores in one transaction.
+  The success marker follows verification and runtime activation. Failed targets are retained for
+  owner inspection. [Runbook, Stage 3](docs/phase4-development/POSTGRES-SHARED-SNAPSHOT-BACKUP-RUNBOOK.md)
 - **Accidental `finvia_test` reset incident**:
   - *User-reported facts*: `finvia_test` was accidentally reset prior to the later separated-role restoration/conformance runs, while the pre-reset snapshot was preserved in `finvia_restore_check` (`artifacts/backup/finvia_test-20261201T073657Z.dump`).
   - *Verified database state*: `finvia_restore_check` (3 migrations, 112 companies, 47 audit entries) was verified read-only (`75` strict-valid, `29` historical-compatible, `8` invalid, `47/47` reconciled; orphan company `01M8R1M740A1P7BHSJ5SWMFNZS` has `0` entries, `HeadSeq=1`, `Checkpoints=0` with **unresolved historical provenance**), and post-reset `finvia_test` passed all `201/201` separated-role conformance checks.
@@ -321,29 +314,284 @@ script. It has not been executed either.
 - **Copilot `4ecb15a` review remediation**:
   - `PostgresRuntimeTests.A_forged_audit_entry_breaks_the_chain_on_postgresql` now inserts the forged `AuditEvent` and runs broken-chain verification inside a rollback-only transaction, then independently verifies the persisted chain remains valid after rollback (`IsValid = true`, `Entries = 1`, `FirstBrokenSeq = null`).
   - `scripts/run-conformance.ps1` now creates unique `<UTC>-<8-char-GUID>` evidence directories, refuses directory reuse, reconciles TRX `<Counters>` against `<UnitTestResult>` rows (rejecting missing, incomplete, duplicate, or contradictory evidence), and enforces exact per-mode expected test counts (`242` in Phase A `-FullSuite` plus `2` in Phase B, `244` unique).
-- **Remaining M1 closure gates**:
-  - Cline's backup/restore verification work (`m1/cline-backup` in `C:\Users\mukes\finvia-cline`).
-  - Owner-executed separated-role PostgreSQL conformance rerun after this remediation commit.
-  - Formal owner M1 closure sign-off.
 - **M2.0 preparation status**: Draft contracts refined in `scratch/m2-preparation/` (schema, API/permissions, UI, traceability matrix, acceptance criteria, and 3+1 parallel execution plan). **M2 implementation remains blocked and is not authorized.**
 
-## Carried forward (not started)
+## Owner-executed M1 acceptance evidence on 3 December 2026
 
-1. npm-side licence gate (the NuGet side is automated by `LicenseAllowlistTests`).
-2. `CHECK` bounds for posted voucher amounts — no table carries an amount until M3.
-3. Extending `03-DATABASE-DESIGN.md` §22 as later modules create their tables.
+Verified implementation revision `6d3c7831a4c9b8813750e99cc7d26aa7f39d182b`.
 
-**M2 has not been started.** No M2 code, schema or document change exists.
+- **Phase A full conformance** passed **242/242**, with zero failures and zero skips. Evidence
+  `artifacts/postgres/20261203T132556Z-676c16d5`.
+- **Phase B administrator-backed read-only evidence tests** passed **2/2**, with zero failures and
+  zero skips. Evidence `artifacts/postgres/20261203T133459Z-ba35152f`. Combined total **244/244**.
+- **Isolated PostgreSQL ACL lifecycle** passed on cluster `7715034975659633288` with target
+  `finvia_ag01_verify_acl_test_5ef4a2030e34`, reported by `POSTGRES_RESTORE_DATABASE_ACL_TESTS_PASSED`.
+  This harness exercised the ACL lifecycle in the disposable cluster. The shared-snapshot backup
+  and restore below are separate owner-executed operations against the M1 source and guarded target.
+
+The fresh backup of `finvia_test` used exported snapshot `00000027-00000002-1` for both the dump
+and `BackupSnapshot` evidence. The owner reported this published bundle.
+
+`C:\Users\mukes\Finvia-Secure-Backups\finvia_test-20261203T141259Z-70e23ff3d29b49d794000c88e1a2f36b`
+
+- **Archive SHA-256** `8b295e3c3bf0b82e291130c5ae649548165240db77ee6d5e3faf3d52ccf23042`
+- **Source evidence SHA-256** `efc2630fa67bce70422f8cc8d1f111e1b11d075ba7bedf86a8efc873fe223c20`
+- **Manifest file SHA-256** `13a727fac3645aea9ace23087e95938182f3dc004668992c39d930c5977f0370`
+- **Aggregate logical SHA-256** `672e4bd1654b5695c9f23e7477f6c1378ebde140462516b952c82840e24bf144`
+
+The guarded restore into `finvia_ag01_verify_m1_final_20261203` passed with
+`POSTGRES_RESTORE_VERIFIED`. The subsequent read-only run on that target passed with
+`POSTGRES_EXISTING_RESTORE_VERIFIED`. Both reported the exact trusted archive and aggregate
+SHA-256 values above, with source origin `BackupSnapshot` and restored origin
+`PostRestoreVerification`. The owner retained the final read-only evidence at
+`C:\Users\mukes\Finvia-Secure-Backups\finvia_ag01_verify_m1_final_20261203.final-readonly.evidence.json`.
+The bundle and its trusted hashes document this guarded restore. The December 2 example in the
+runbook refers to the earlier capture.
+[Runbook, Stages 3 and 3b](docs/phase4-development/POSTGRES-SHARED-SNAPSHOT-BACKUP-RUNBOOK.md)
+
+### Restored audit-chain continuity
+
+The owner ran strict read-only audit verification on `finvia_ag01_verify_m1_final_20261203`.
+It reported `TotalCompanies=630`, `ValidChains=627`, `InvalidChains=3`, `ExecutionErrors=0`,
+and `SkippedCompanies=0`. The December 3 restore checks had already matched the source and
+restored digests for `plt_audit_event`, `plt_audit_chain`, and `plt_audit_checkpoint`.
+Those checks established audit data fidelity at restore verification time.
+[Backup evidence collector](scripts/Get-FinviaPostgresBackupEvidence.ps1)
+
+Each invalid company ID has an embedded UTC timestamp within a separate passing December 1 run
+of `A_forged_audit_entry_breaks_the_chain_on_postgresql`:
+
+- `01M8S1Q89XHK8905YA821KSRMS` at `14:56:41.277Z`, 24 ms after test start.
+  [TRX](artifacts/postgres/20261201T145542Z/Finvia.IntegrationTests/Finvia.IntegrationTests.trx)
+- `01M8S20QX7FGBR4A2PGXJGHK2P` at `15:01:52.167Z`, 31 ms after test start.
+  [TRX](artifacts/postgres/20261201T150054Z/Finvia.IntegrationTests/Finvia.IntegrationTests.trx)
+- `01M8SC3G6EZRKNEQ9E2FAWNSTS` at `17:58:08.334Z`, 37 ms after test start.
+  [TRX](artifacts/postgres/20261201T175702Z/Finvia.IntegrationTests/Finvia.IntegrationTests.trx)
+
+The pre-`138b6c0` test committed a forged event at sequence `99` on its test company. The
+current test rolls back the forgery and verifies that the persisted chain is intact.
+[Test implementation](tests/Finvia.IntegrationTests/PostgresRuntimeTests.cs)
+
+The owner completed the targeted read-only diagnostic on `finvia_test` and
+`finvia_ag01_verify_m1_final_20261203`. For each of the three companies, the results were
+identical on both databases. `AUDIT_ROWS_MATCH=True`. Each company had two audit entries, the
+exact historical forged-entry signature at sequence `99`, and a chain head at sequence `1`.
+Both `STRICT` and `HISTORICAL_COMPAT` reported `IsValid=False` and `FirstBrokenSeq=99`.
+`LegacySubMicrosecondMatches=0`.
+[Targeted diagnostic](scripts/Diagnose-M1InvalidAuditChains.ps1)
+
+The identical rows and failures show that the restore preserved the source failures. The exact
+forged-entry signature, TRX timing, and pre-fix test implementation strongly support attribution
+to historical intentional test contamination. The TRX records omit fixture IDs, so attribution
+relies on the combined evidence.
+
+**Recommended owner disposition.** Preserve all three companies, audit records, and original
+hashes in place as historical negative-test evidence. Retain the original strict sweep result
+of **627/630** and apply the unmodified strict verifier to every company in the clean fixture.
+
+### December 2 evidence incompatibility
+
+The independently trusted December 2 evidence hash matched. That capture was a genuine
+`BackupSnapshot` with the older `finvia-postgres-evidence-v1` shape. It contains raw object ACL
+text and lacks `aclState` and `aclTuples` on the schema, table and function records. It also
+lacks `databaseSecurity`, `roleSecurity`, `objectInventory`, `effectiveTablePrivileges` and
+`effectiveColumnPrivileges`. The strict validator stopped on the absent schema `aclTuples`
+before calling any PostgreSQL utility or creating a database. The older-format allowance is for
+`PreservedSourcePostHoc` evidence. [Restore source preflight](scripts/Test-FinviaPostgresRestore.ps1)
+
+Nonempty ACL text can support canonical grant comparison through native parsing. It cannot attest
+to the omitted backup-time role, inventory or effective-privilege evidence. The original exporter
+transaction had closed, so collecting those fields later would describe a different snapshot.
+The owner took a fresh shared-snapshot bundle with the current collector under strict validation.
+Preserve the original evidence and its trusted hashes. [Shared-snapshot exporter](scripts/New-FinviaPostgresConsistentBackup.ps1)
+
+### Minimum clean PostgreSQL recovery verification
+
+1. Obtain owner approval for the isolated harness. It initializes a new Windows PostgreSQL 18
+   cluster on `127.0.0.1:55433` and pins the system identifier from the new control file. Provision a
+   fresh source with the current five-migration M1 profile and separated owner and runtime roles.
+   Seed two synthetic companies through the application, each with a nonempty audit chain and
+   a checkpoint. Record the expected company IDs and per-company audit entry and checkpoint counts.
+2. Keep fixture writers quiescent and observe the runbook's administrative freeze. Take one
+   Stage 1 shared-snapshot backup and complete Stage 2 using the independently retained archive,
+   source-evidence, and manifest SHA-256 values. Run the separately authorized Stage 3 restore
+   once, preserving the source owner and using a previously nonexistent, approved
+   `finvia_ag01_verify_<unique>` target with its exact approval token. Save the create-only
+   `PostRestoreVerification` evidence outside the source bundle with
+   `-PostRestoreEvidenceOutputPath`. Retain `POSTGRES_RESTORE_VERIFIED` and confirm aggregate
+   checksum equality.
+   [Runbook, Stages 1–3](docs/phase4-development/POSTGRES-SHARED-SNAPSHOT-BACKUP-RUNBOOK.md)
+3. Read the restored company IDs and per-company checkpoint counts in one read-only transaction
+   and match the seed inventory.
+   Run `--verify-audit --company <id>` once per restored company as `finvia_app`, using secure
+   prompts and sanitized children. Verify the target, role, and read-only mode. Require strict
+   success for each company with the expected nonzero entry count, `FirstBrokenSeq=none`, zero
+   invalid chains, zero execution errors, and zero skips. Retain the strict output alongside the
+   restore evidence.
+   [Audit verifier](src/Finvia.Api/Startup/AuditVerificationCommand.cs)
+4. Submit the isolated fixture evidence for owner acceptance. Reuse the retained Stage 3
+   comparison, **244/244** conformance results, and isolated ACL lifecycle result. Reserve
+   Stage 3b for a separately requested released-ACL capture or later revalidation.
+   [02 §10.5](docs/phase3-architecture/02-SYSTEM-ARCHITECTURE.md#105-restore)
+   [06 §8.3](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md#83-restore)
+
+The isolated harness binds each client connection to the new cluster's per-run TLS identity.
+The application also checks the cluster identity on each opened connection, and cleanup uses
+the original Windows job. The manual CI job pins all three upstream action releases.
+[Isolated M1 operator procedure](docs/phase4-development/POSTGRES-SHARED-SNAPSHOT-BACKUP-RUNBOOK.md#isolated-m1-clean-recovery-acceptance)
+
+### Owner-executed isolated M1 recovery evidence
+
+On 4 December 2026 (IST), the owner reported a successful 12.6-second build and a passing
+live run for the current five-migration PostgreSQL profile under `NFR-DAT-05`. The harness
+captured the result at `2026-12-03T20:05:43.8164845Z` on PostgreSQL 18.6, system identifier
+`7715171355667152608`, at `127.0.0.1:55433`.
+
+`POSTGRES_M1_RECOVERY_PASSED: ValidChains=2/2 InvalidChains=0 ExecutionErrors=0 SkippedCompanies=0`
+
+The shared snapshot `0000000F-00000002-1` bound the archive to `BackupSnapshot` evidence for
+`finvia_m1_acceptance_source`. The harness rejected the wrong manifest hash before target creation
+and verified `finvia_ag01_verify_m1_acceptance` with `PostRestoreVerification` provenance. Offline
+inspection confirmed the canonical manifest, matching system identity, five migrations, all 16
+table digests, aggregate checksum, and captured security invariants. The restore evidence
+records the target with runtime access withheld. Both strict audit results record a subsequent
+read-only `finvia_app` connection, two entries, one checkpoint and `FirstBrokenSeq=none`.
+[Restore invariants](scripts/Test-FinviaPostgresRestore.ps1)
+
+The four retained files were copied create-only into `artifacts/postgres/20261203T200543Z-m1-recovery-828dfca969db4042b8c729c7e16e739a`.
+All copied SHA-256 values matched the originals.
+
+```text
+backup.manifest.json    7a487e6b1434a3c421f0a7bb8b098403012edb2ad900a1904d112863e46b97fd
+recovery-summary.json   33450fadaa2404bd0985a9d29ee8a291317f034a3ba747da84ec3eb596e152dc
+restored.evidence.json  ae6643e468d69e97d13667ba7b340b6832169b0f21ccdfcaccb4ab4e7df620cb
+source.evidence.json    ffe6139f255b85ac3fd948c0637ea5b9b03d2595381c90c938cef35d29e05e12
+```
+
+The archive SHA-256 attested by the manifest and guarded restore is
+`a5b7aef1af5c91d6d061bae0b856d73fa0aa58e6cf4e7ced217bb7e7958c023a`. The independently
+recomputed aggregate logical SHA-256 is
+`4c2834e98163492c3b7a94c6260fe8ba0377bc7b75aca9fa36f7b7a24383e444`.
+[Preserved recovery summary](artifacts/postgres/20261203T200543Z-m1-recovery-828dfca969db4042b8c729c7e16e739a/recovery-summary.json)
+[01 §6.2 NFR-DAT-05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
+
+This establishes local clean recovery and strict audit continuity for the isolated fixture.
+The pinned GitHub Actions workflow still needs a run on its configured disposable Windows
+runner. Per-supported-profile CI assurance and formal M1 acceptance remain open.
+[Manual recovery workflow](.github/workflows/postgres-m1-recovery.yml)
+
+## Remaining M1 acceptance checklist
+
+The successful round trip establishes the current PostgreSQL checksum and guarded-restore result
+for the checkpoint. The frozen baseline governs requirements, the addendum governs gate
+definitions and the roadmap governs milestone sequencing. Formal M1 acceptance and full
+`AG-01` remain open. [01 §4.6, §6.1–6.2, §8.4](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
+[08 §0.1, §5.2](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
+[07 §0.4, §2 M1, §12–13](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
+
+### Implementation required
+
+- Enforce the per-supported-profile backup/restore checksum check in CI from increment 4.1.
+  Run the pinned current-profile PostgreSQL job and retain its outputs. Complete the remaining
+  supported-profile coverage, including SQLite.
+  [01 §6.2 NFR-DAT-05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
+  [03 §19.3](docs/phase3-architecture/03-DATABASE-DESIGN.md)
+  [Manual recovery workflow](.github/workflows/postgres-m1-recovery.yml)
+- Finish the dependency licence and notice gate for the web and mobile dependencies. The resolved
+  NuGet graph has `LicenseAllowlistTests`. The broader gate checks the SBOM licence allowlist,
+  transitive denials and notice freshness. [08 §6.1–6.4, AD-20](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md#64-enforcement)
+  [Project handover §7.4](PROJECT-HANDOVER.md)
+- Encrypted production backup acceptance requires the company-DEK envelope, key-identifier
+  metadata and signed manifest verification. The checkpoint workflow streams a custom-format dump
+  and produces a checksum manifest, which establishes integrity for the trusted local test bundle.
+  The architecture calls for an encrypted artefact and a manifest carrying the key identifier,
+  with signature verification before admission. Disk encryption or restrictive ACLs alone cannot
+  establish that product contract. [02 §10.1, §10.4–10.5](docs/phase3-architecture/02-SYSTEM-ARCHITECTURE.md)
+  [06 §8.1–8.3](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md)
+  [03 §19.2](docs/phase3-architecture/03-DATABASE-DESIGN.md)
+
+### Verification required
+
+- Attach the named tests to the M1 exit and definition of done. Use existing build and TRX evidence
+  to map the `PingCommand` replay, valid audit chain, audited denial, two-company filter and
+  direct-SQL isolation, effective-date resolution and equivalent SQLite/PostgreSQL behaviour.
+  Record M1 requirement IDs, applicable coverage floors and the owner-runnable demo. The aggregate
+  count alone leaves the per-requirement mapping open. [07 §0.4, §2 M1, §4, §7.3, §12](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
+  [08 §2.4–2.5, §5.2 AG-04](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
+- Verify kernel audit atomicity on both providers. The PostgreSQL failed-command test exercises a
+  period refusal and verifies rollback of the audit, outbox and idempotency effects. Attach evidence
+  for a forced audit-write failure on the M1 command path, adding the case if it is missing.
+  Assert that the mutation and mandatory records roll back together. The posted-voucher and
+  process-kill durability matrices retain their later delivery scope. [01 §5.1 REQ-PLT-013, §6.1 NFR-INT-03/05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
+  [02 §7.1–7.2, §10.6](docs/phase3-architecture/02-SYSTEM-ARCHITECTURE.md)
+  [Existing PostgreSQL rollback test](tests/Finvia.IntegrationTests/PostgresRuntimeTests.cs)
+- Record populated prior-version migration and restore-path evidence for the supported versions.
+  The older post-hoc recovery and the disposable rollback to an empty model remain separate
+  results. Reuse passing evidence where it covers the seeded upgrade, corruption refusal and
+  failed or interrupted restore containment criteria. [01 §5.13 REQ-DMG-001/002, §6.2 NFR-DAT-03/04/05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
+  [03 §19.1–19.3](docs/phase3-architecture/03-DATABASE-DESIGN.md)
+  [06 §8.3, §8.5, §8.7 AC-SEC-13/16/17](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md)
+- For protected production backups, verify refusal without the required credential, signature
+  rejection and successful restore under the selected key recovery policy.
+  [01 §6.3 NFR-SEC-01](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
+  [02 §10.1–10.2](docs/phase3-architecture/02-SYSTEM-ARCHITECTURE.md)
+  [06 §8.2–8.3](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md)
+
+### Owner approval required
+
+- Confirm the recommended preservation of the three December 3 negative-test fixtures and
+  approve the scope of the separate clean recovery evidence.
+  [Restored audit-chain continuity](#restored-audit-chain-continuity)
+- Resolve the separate historical audit disposition for `finvia_restore_check`. Its report
+  reconciled 47/47 entries and rejected eight chains. Seven failures came from deliberate tests
+  and the orphaned head remains unexplained. Retain the protected snapshot as historical test evidence with failed
+  integrity verification. Record its exclusion from clean acceptance and decide whether the
+  orphan's origin needs further investigation.
+  [Existing historical reconciliation](#historical-audit-reconciliation-ca9f63d)
+  [01 §6.1 NFR-INT-02](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
+  [06 §5.3–5.7, §8.6](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md)
+- Confirm `DG-05` / `D-07` before the first company encryption. The recorded default is a
+  password-derived KEK with no vendor recovery. The owner can select the documented customer-managed
+  escrow option and record custody and recovery policy. This gate is conditionally closed and the
+  approval trigger is first encryption. [08 §5.2, §14.3](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
+  [02 §10.1–10.2, §13.3](docs/phase3-architecture/02-SYSTEM-ARCHITECTURE.md)
+- Approve formal M1 closure against the milestone criteria and the dated evidence. Phase 3
+  architecture approval was recorded on 30 November. M1 sign-off still needs the closed M1 checks
+  and a recorded scope decision for any overlap between the 4.1 backup obligations and M13 product
+  hardening. A gate relaxation requires an ADR stating the deferred assurance and its replacement.
+  A changed requirement requires an owner-approved baseline amendment. [Project handover §7](PROJECT-HANDOVER.md)
+  [08 §14.4–14.5](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
+  [07 §0.4, §1.1, §12–13](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
+
+### Explicitly deferred by authoritative architecture
+
+- The roadmap places the real voucher posting engine and database balance enforcement in **M3**.
+  Run the financial fault-injection and concurrency matrix when those paths exist, including
+  unbalanced-posting rejection, zero partial writes and forced audit-write failure on both
+  providers. Any earlier financial path must enforce the same invariants from its first use.
+  Keep full `AG-01` open until those results and the backup proof are present. Its canonical
+  definition is in the addendum, which supersedes the older roadmap gate labels. [01 §6.1 NFR-INT-01/03/05, §8.4 AG-01](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
+  [08 §5.2, §14.1 row 19](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
+  [07 §2 M1 and M3, §12](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
+  [04 §14.1](docs/phase3-architecture/04-CORE-ENGINE-DESIGN.md)
+  [Testing Strategy §5.3, DI-ACC-001/002/005](docs/phase3-architecture/TESTING-STRATEGY.md#53-double-entry-accounting-invariants)
+- **M13** schedules production encryption and key management, signed audit export, and operational
+  durability such as WAL recovery and the measured RPO. Production backup acceptance also retains
+  the 100k-voucher concurrent-posting fixture and balanced restored trial balances. The roadmap
+  sequence supplies the later delivery scope. Core recoverability and its per-version CI assurance
+  are required in 4.1. Any proposed exception to the protected-backup contract for formal M1
+  requires the scope decision above. [07 §2 M13, §12](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
+  [01 §4.6, §5.13 REQ-DMG-001, §6.2 NFR-DAT-05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
+  [02 §10.4–10.7](docs/phase3-architecture/02-SYSTEM-ARCHITECTURE.md)
+  [06 §5.7 AC-SEC-11, §8.4, §8.7 AC-SEC-14–15](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md)
 
 ## Resume
 
-```bash
-cd ~/OneDrive/Desktop/finvia
-git log --oneline -3
-dotnet build Finvia.slnx -c Release
-dotnet test Finvia.slnx -c Release      # expect 122 passed, 0 failed, 29 skipped
-bash scripts/check-secrets.sh --all
-```
-
-Then, for the PostgreSQL result, run `scripts/run-conformance.ps1` and enter the password at the prompt.
-Do not begin M2 without owner approval.
+Use the 3 and 4 December evidence for the passed PostgreSQL gates. Next, run the pinned
+GitHub Actions job on the disposable Windows runner and retain the current-profile CI evidence.
+Map the retained results to the named M1 criteria and fill the remaining CI coverage, audit
+atomicity, migration and licence evidence. Record the owner
+decisions, then obtain formal M1 sign-off and separate M2 authorisation. If the closure scope
+includes production backup acceptance, implement and verify the protected artefact requirements
+as part of that scope. The runbook governs any later authorised backup or verification.
+[PostgreSQL shared-snapshot runbook](docs/phase4-development/POSTGRES-SHARED-SNAPSHOT-BACKUP-RUNBOOK.md)

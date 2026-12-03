@@ -30,5 +30,6 @@
   <Folder Name="/tests/Fixtures/">
     <Project Path="tests/Fixtures/Finvia.Modules.FixtureAlpha/Finvia.Modules.FixtureAlpha.csproj" />
     <Project Path="tests/Fixtures/Finvia.Modules.FixtureBeta/Finvia.Modules.FixtureBeta.csproj" />
+    <Project Path="tests/Fixtures/Finvia.PostgresM1RecoveryFixture/Finvia.PostgresM1RecoveryFixture.csproj" />
   </Folder>
 </Solution>

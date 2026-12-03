@@ -3,7 +3,7 @@
     Collects read-only PostgreSQL source or restored database evidence for AG-01 backup/restore verification.
 
 .DESCRIPTION
-    Connects to a local PostgreSQL instance over 127.0.0.1:5432, opens a single
+    Connects to a local PostgreSQL instance, ordinarily over 127.0.0.1:5432, and opens a single
     REPEATABLE READ READ ONLY transaction with pinned UTC/UTF8/ISO serialization,
     validates server/database/user identity, and captures:
     - Exact EF Core migration identifiers
@@ -64,6 +64,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+. (Join-Path $PSScriptRoot 'FinviaPostgresM1Isolation.ps1')
 $nativeCsPath = Join-Path $PSScriptRoot 'FinviaBackupNative.cs'
 if (-not (Test-Path -LiteralPath $nativeCsPath -PathType Leaf)) {
     throw "Missing native helper at '$nativeCsPath'."
@@ -171,7 +172,9 @@ function Invoke-FinviaPostgresEvidenceCollection {
         [string]$ExpectedUser,
         [string[]]$ExpectedMigrations,
         [string]$SnapshotId = '',
-        [int]$TimeoutSeconds = 120
+        [int]$TimeoutSeconds = 120,
+        [string]$ExpectedIsolatedSystemIdentifier = '',
+        [IO.FileStream]$IsolatedTrustAnchor
     )
 
     if ($TimeoutSeconds -le 0) {
@@ -196,12 +199,6 @@ function Invoke-FinviaPostgresEvidenceCollection {
         throw "Invalid PostgreSQL snapshot identifier '$SnapshotId'."
     }
 
-    if ($PgHost -ne '127.0.0.1' -or $PgPort -ne 5432) {
-        throw "PostgreSQL host and port must be pinned to 127.0.0.1:5432 (got ${PgHost}:${PgPort})."
-    }
-    if ($ExpectedServerAddr -ne '127.0.0.1' -or $ExpectedServerPort -ne 5432) {
-        throw "Expected server address and port must be 127.0.0.1:5432 (got ${ExpectedServerAddr}:${ExpectedServerPort})."
-    }
     if ($Database -notmatch '^[a-zA-Z0-9_]+$') {
         throw "Invalid PostgreSQL database identifier '$Database'."
     }
@@ -211,6 +208,17 @@ function Invoke-FinviaPostgresEvidenceCollection {
 
     $targetExpectedDb = if ([string]::IsNullOrWhiteSpace($ExpectedDatabase)) { $Database } else { $ExpectedDatabase }
     $targetExpectedUser = if ([string]::IsNullOrWhiteSpace($ExpectedUser)) { $PgUser } else { $ExpectedUser }
+    $purpose = if ($EvidenceOrigin -ceq 'PostRestoreVerification') { 'Target' } else { 'Source' }
+    Assert-FinviaPostgresM1Endpoint $PgHost $PgPort $ExpectedIsolatedSystemIdentifier $purpose $Database
+    Assert-FinviaPostgresM1Endpoint $ExpectedServerAddr $ExpectedServerPort $ExpectedIsolatedSystemIdentifier $purpose $targetExpectedDb
+    if ($ExpectedIsolatedSystemIdentifier -cne '') {
+        Assert-FinviaM1LibpqEnvironment
+        if ($EvidenceOrigin -ceq 'PreservedSourcePostHoc' -or $PgUser -cne 'postgres' -or $targetExpectedUser -cne $PgUser) {
+            throw 'Isolated M1 recovery requires current evidence collected as postgres.'
+        }
+    }
+    $databaseArgument = Get-FinviaM1LibpqDatabase $Database $ExpectedIsolatedSystemIdentifier $IsolatedTrustAnchor
+    if ($ExpectedIsolatedSystemIdentifier -cne '') { $databaseArgument = '"' + $databaseArgument + '"' }
 
     $normalizedMigrations = @()
     if ($ExpectedMigrations) {
@@ -226,6 +234,12 @@ function Invoke-FinviaPostgresEvidenceCollection {
 
     $snapshotDirective = if ([string]::IsNullOrWhiteSpace($SnapshotId)) { '' } else { "SET TRANSACTION SNAPSHOT '$SnapshotId';" }
     $snapshotJsonExpr = if ([string]::IsNullOrWhiteSpace($SnapshotId)) { "''" } else { "'$SnapshotId'" }
+    $isolationSql = ''
+    $isolationJson = ''
+    if ($ExpectedIsolatedSystemIdentifier -cne '') {
+        $isolationSql = Get-FinviaM1IdentitySql -SystemIdentifier $ExpectedIsolatedSystemIdentifier -Database $Database
+        $isolationJson = "'systemIdentifier', (SELECT system_identifier::text FROM pg_catalog.pg_control_system()),"
+    }
 
     $sql = @"
 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
@@ -236,9 +250,11 @@ SET LOCAL DateStyle = 'ISO, YMD';
 SET LOCAL bytea_output = 'hex';
 SET LOCAL default_transaction_read_only = on;
 SET LOCAL row_security = off;
+$isolationSql
 
 SELECT json_build_object(
     'connection', json_build_object(
+        $isolationJson
         'currentDatabase', current_database(),
         'databaseOwner', (SELECT pg_get_userbyid(d.datdba) FROM pg_database d WHERE d.datname = current_database()),
         'currentUser', current_user,
@@ -555,7 +571,7 @@ COMMIT;
         [Finvia.BackupNative.FsGuard]::WriteCreateOnlyUtf8File($tempSql, $sql)
         $tempSqlCreated = $true
 
-        $psqlArgs = "-h $PgHost -p $PgPort -U $PgUser -d $Database -X -v ON_ERROR_STOP=1 -q -t -A -f `"$tempSql`""
+        $psqlArgs = "-h $PgHost -p $PgPort -U $PgUser -d $databaseArgument -X -v ON_ERROR_STOP=1 -q -t -A -f `"$tempSql`""
         $proc = [Finvia.BackupNative.JobContainedProcess]::Start($PsqlPath, $psqlArgs)
         $stdoutText = ''
         $stderrText = ''
@@ -585,6 +601,11 @@ COMMIT;
         }
         if ([int]$payload.connection.serverPort -ne $ExpectedServerPort) {
             throw "Connected server port '$($payload.connection.serverPort)' does not match expected '$ExpectedServerPort'."
+        }
+        if ($ExpectedIsolatedSystemIdentifier -cne '' -and
+            ($null -eq $payload.connection.PSObject.Properties['systemIdentifier'] -or
+                $payload.connection.systemIdentifier -cne $ExpectedIsolatedSystemIdentifier)) {
+            throw 'Collected evidence did not attest the isolated M1 system identifier.'
         }
         if ([string]::IsNullOrWhiteSpace($payload.connection.databaseOwner)) {
             throw "Evidence collection did not return databaseOwner."

@@ -1112,15 +1112,7 @@ public sealed class BackupRestoreVerificationTests
 
             // 3. Comprehensive ACL canonicalization & security invariant tests (cases 1..15)
             var aclPs1 = Path.Combine(tempDir, "test-acl-matrix.ps1");
-            var restoreText = File.ReadAllText(restoreScript, Encoding.UTF8);
-            // Extract helper functions by dot-sourcing via script wrapper with a dummy valid param call? Better: extract function definitions up to 'if ($PostgresHost -ne'
-            var cutIdx = restoreText.IndexOf("if ($PostgresHost -ne", StringComparison.Ordinal);
-            Assert.True(cutIdx > 0);
-            var helpersOnlyPath = Path.Combine(tempDir, "restore-helpers.ps1");
-            var helpersBody = restoreText.Substring(0, cutIdx);
-            var paramEnd = helpersBody.IndexOf("Set-StrictMode", StringComparison.Ordinal);
-            Assert.True(paramEnd > 0);
-            File.WriteAllText(helpersOnlyPath, helpersBody.Substring(paramEnd).Replace("$PSScriptRoot", $"'{Path.GetDirectoryName(restoreScript)!.Replace("'", "''", StringComparison.Ordinal)}'", StringComparison.Ordinal), Encoding.UTF8);
+            var helpersOnlyPath = PostgresBackupSecurityInvariantsTests.EmitRestoreHelpers(tempDir);
 
             File.WriteAllText(aclPs1, string.Join(Environment.NewLine,
                 "$ErrorActionPreference = 'Stop'",

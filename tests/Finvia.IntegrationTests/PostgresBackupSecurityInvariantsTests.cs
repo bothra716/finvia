@@ -1030,11 +1030,11 @@ public sealed class PostgresBackupSecurityInvariantsTests
     /// Emits the function-only prefix of the restore script (everything above the top-level parameter
     /// validation) so a harness can exercise the real helper functions instead of copies.
     /// </summary>
-    private static string EmitRestoreHelpers(string directory)
+    internal static string EmitRestoreHelpers(string directory)
     {
         var restoreScript = FindScript("Test-FinviaPostgresRestore.ps1");
         var text = File.ReadAllText(restoreScript, Encoding.UTF8);
-        var cutIndex = text.IndexOf("if ($PostgresHost -ne", StringComparison.Ordinal);
+        var cutIndex = text.IndexOf("\n# Validate the invocation before reading evidence or contacting PostgreSQL.", StringComparison.Ordinal);
         Assert.True(cutIndex > 0, "Expected the restore script's top-level validation block.");
         var prefix = text[..cutIndex];
         var bodyStart = prefix.IndexOf("Set-StrictMode", StringComparison.Ordinal);

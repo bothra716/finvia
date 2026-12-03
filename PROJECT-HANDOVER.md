@@ -173,7 +173,7 @@ When development is authorized by the user, the recommended implementation phase
 
 No accounting logic, no physical schema or migrations, no command bus, no valuation and no synchronisation. Those belong to M1 and later, and the schema depends on the `03` amendments listed in `08` §14.2.
 
-### 7.4 Outstanding items before M1
+### 7.4 Items recorded at the M0 handoff on 30 November 2026
 
 1. **CI has not run on a hosted runner.** No remote is configured and pushing is not authorised; every pipeline step was executed locally instead.
 2. **Licence allowlist tooling is not wired.** The dependency gate currently enforces exact pinning, lock files and vulnerability advisories. A licence scanner over the SBOM is required by `08` §6.4 and is scheduled with M1.
@@ -188,7 +188,10 @@ Tally was not opened or operated; no REA observation was executed; no research e
 
 ## 8. Phase 4 M1 Implementation Status
 
-### 8.1 M1 — Platform Kernel: COMPLETE (30 November 2026)
+### 8.1 M1 platform kernel status
+
+The owner verified live PostgreSQL backup and restore on 3 December 2026 and isolated clean
+recovery on 4 December 2026 (IST). Formal M1 acceptance remains open.
 
 | Component | State |
 |:--|:--|
@@ -205,20 +208,106 @@ Tally was not opened or operated; no REA observation was executed; no research e
 
 ### 8.2 Verification
 
+**Owner execution on 3 December 2026** against revision `6d3c7831a4c9b8813750e99cc7d26aa7f39d182b`.
+
+- Phase A passed **242/242** in `artifacts/postgres/20261203T132556Z-676c16d5`. Phase B passed
+  **2/2** in `artifacts/postgres/20261203T133459Z-ba35152f`. Combined **244/244**, with zero
+  failures and zero skips. Phase B was the administrator-backed read-only evidence phase.
+- The isolated ACL lifecycle harness passed on cluster `7715034975659633288` and disposable
+  target `finvia_ag01_verify_acl_test_5ef4a2030e34`.
+- The owner took a fresh `BackupSnapshot` backup of `finvia_test` using snapshot
+  `00000027-00000002-1`. The actual guarded restore to `finvia_ag01_verify_m1_final_20261203`
+  reported `POSTGRES_RESTORE_VERIFIED`. A separate read-only verification of that target reported
+  `POSTGRES_EXISTING_RESTORE_VERIFIED`. Both reported `PostRestoreVerification` as restored
+  origin, with the exact trusted archive and aggregate SHA-256 values.
+  [Bundle path, trusted hashes and final read-only evidence](DEVELOPMENT-CHECKPOINT.md#owner-executed-m1-acceptance-evidence-on-3-december-2026)
+- The original strict audit sweep on `finvia_ag01_verify_m1_final_20261203` found **627/630**
+  valid chains, **3 invalid**, zero execution errors, and zero skips. The owner's targeted
+  diagnostic confirmed `AUDIT_ROWS_MATCH=True` for all three across `finvia_test` and the
+  restored target. Each had two entries, the historical forged-entry signature at sequence
+  `99`, and a head at sequence `1`. Both `STRICT` and `HISTORICAL_COMPAT` reported
+  `IsValid=False` and `FirstBrokenSeq=99`, with `LegacySubMicrosecondMatches=0`.
+  The restore preserved the source failures. The exact signature, TRX timing, and old test
+  implementation strongly support historical intentional test contamination. TRX records
+  omit fixture IDs. [Company IDs and attribution evidence](DEVELOPMENT-CHECKPOINT.md#restored-audit-chain-continuity)
+
+The December 2 `BackupSnapshot` passed its trusted file hash check and failed the current
+schema preflight because it lacked canonical ACL fields and the newer security sections.
+The fresh backup bound the dump and complete source evidence to one exported snapshot.
+The strict validator and original evidence were retained.
+[December 2 compatibility finding](DEVELOPMENT-CHECKPOINT.md#december-2-evidence-incompatibility)
+
+**30 November 2026 implementation baseline**
+
 | Check | Result |
 |:--|:--|
 | `dotnet build -c Release` | succeeded, zero warnings |
 | `dotnet test` | 114 passed, 0 failed (41 unit, 38 integration, 26 architecture, 9 acceptance) |
 | Locked restore, vulnerability report, secret scan | clean |
-| PostgreSQL | migrations generated and reviewed; **not executed** — no instance available, the conformance test reports its skip explicitly |
+| PostgreSQL | Migrations generated and reviewed. Runtime conformance was skipped at that checkpoint. |
+
+**Owner execution on 4 December 2026 (IST).** The current five-migration PostgreSQL profile passed
+the isolated `NFR-DAT-05` recovery harness with **2/2** strict read-only audit passes, zero invalid
+chains, zero errors, and zero skips. The evidence confirms matching checksums and security
+invariants and wrong-manifest rejection before target creation. All four retained copies matched
+their source SHA-256. GitHub Actions execution remains pending.
+[Preserved summary](artifacts/postgres/20261203T200543Z-m1-recovery-828dfca969db4042b8c729c7e16e739a/recovery-summary.json)
+[Checkpoint and evidence hashes](DEVELOPMENT-CHECKPOINT.md#owner-executed-isolated-m1-recovery-evidence)
 
 ### 8.3 M1 exit criteria
 
-Idempotent replay, a valid audit chain, permission denial, cross-company rejection at both the filter and the database, and parameter resolution by date are each proved by a named test. Provider-identical behaviour is proved at the model level — same tables, columns, keys and foreign keys, scaled values stored only as integer or numeric, no floating-point column, every company-owned entity filtered — but only SQLite is executed; PostgreSQL SQL execution is the single criterion carried forward.
+The owner results establish live PostgreSQL checksum and security equivalence and conformance
+for the tested revision. Formal M1 closure requires the remaining evidence and decisions below.
 
-### 8.4 Carried into M2
+- **Implementation required** for the supported-profile backup/restore CI gate and outstanding
+  web/mobile licence and notice enforcement. The production backup contract also requires the
+  company-DEK envelope, key identifier and signed manifest. Resolve the scope of that contract
+  against the 4.1 backup obligations and M13 hardening schedule. [01 §4.6, §6.2 NFR-DAT-05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
+  [08 §6.4](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
+  [02 §10.1, §10.4–10.5](docs/phase3-architecture/02-SYSTEM-ARCHITECTURE.md)
+  [06 §8.1–8.3](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md)
+- **Verification required** for the named, dual-provider M1 exit, remaining kernel audit failure
+  cases, and supported-version migration and recovery evidence.
+  [07 §0.4, §2 M1, §12](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
+  [01 §6.1–6.2](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
+  [06 §5.4, §8.3, §8.7](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md)
+- **Owner approval required** for the clean fixture scope and the recommended disposition of
+  the three December 3 companies. Preserve the companies, audit records, and original hashes
+  in place as historical negative-test evidence and apply the strict verifier to every company
+  in the acceptance fixture. The separate disposition for the eight invalid chains in
+  `finvia_restore_check` remains open. Seven came from deliberate tests and one is an
+  unexplained orphaned head.
+  `DG-05` policy approval before first company encryption and formal M1 sign-off remain open.
+  Phase 3 architecture approval is recorded in §7.
+  [Historical reconciliation](DEVELOPMENT-CHECKPOINT.md#historical-audit-reconciliation-ca9f63d)
+  [08 §5.2, §14.3–14.5](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
+  [07 §13](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
+- **Explicitly deferred by authoritative architecture** in the milestone sequence are the
+  M3 posted-voucher engine and its financial fault-injection proof, and M13 production
+  durability and security hardening. Full `AG-01` remains open. Its balance and atomic-audit
+  assertions still apply to every financial path. [07 §2 M3 and M13](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
+  [01 §6.1, §8.4](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
+  [08 §5.2](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
 
-1. PostgreSQL execution of the conformance suite.
-2. An automated licence allowlist scan over the SBOM.
-3. A database-level money range check on the first table that carries posted amounts.
-4. Writing the applied schema decisions back into `03-DATABASE-DESIGN.md`.
+### 8.4 Minimum work before formal M1 closure
+
+Use the successful isolated local recovery, **244/244** conformance, ACL lifecycle, and original
+round-trip evidence. Next, run the pinned recovery workflow through GitHub Actions on the
+configured disposable Windows runner and retain its current-profile CI evidence.
+[Owner-executed isolated M1 recovery evidence](DEVELOPMENT-CHECKPOINT.md#owner-executed-isolated-m1-recovery-evidence)
+
+**Current five-migration PostgreSQL profile.** The isolated clean-recovery workflow is available
+as a manual CI job with verified action commit pins. Each recovery connection uses the
+disposable cluster's per-run TLS identity. The job retains the checksum comparison and strict
+chain results from one run on a non-elevated Windows PostgreSQL 18 runner.
+[Isolated M1 operator procedure](docs/phase4-development/POSTGRES-SHARED-SNAPSHOT-BACKUP-RUNBOOK.md#isolated-m1-clean-recovery-acceptance)
+[01 §6.2 NFR-DAT-05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
+
+Close the remaining M1-specific gaps, then record both audit dispositions, the encryption-policy
+decision or its first-encryption trigger, and the owner's formal acceptance of the documented
+scope. Any gate relaxation follows the ADR process.
+The posted-amount database range checks and later schema updates follow their owning milestones.
+M2 entry requires the M1 exit and separate owner authorisation.
+[Detailed checklist and evidence](DEVELOPMENT-CHECKPOINT.md#remaining-m1-acceptance-checklist)
+[07 §1.1, §13](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
+[03 §22.1–22.2](docs/phase3-architecture/03-DATABASE-DESIGN.md)

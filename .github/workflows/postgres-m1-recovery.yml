@@ -1,0 +1,81 @@
+name: M1 PostgreSQL clean recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: Owner approval token for a new PostgreSQL 18 cluster on port 55433
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-m1-recovery:
+    runs-on: [self-hosted, Windows, X64, finvia-pg18-disposable]
+    environment: m1-postgres-recovery
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: powershell
+    env:
+      FINVIA_M1_APPROVAL: ${{ inputs.confirmation }}
+      FINVIA_M1_PG18_BIN: ${{ vars.FINVIA_M1_PG18_BIN }}
+    steps:
+      - name: Verify dispatch approval
+        run: |
+          if ($env:FINVIA_M1_APPROVAL -cne 'I_APPROVE_M1_RECOVERY_ON_NEW_55433_CLUSTER') {
+            throw 'Owner approval for a new isolated M1 PostgreSQL cluster is required.'
+          }
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          global-json-file: global.json
+
+      - name: Build the recovery fixture and application
+        run: |
+          $project = 'tests/Fixtures/Finvia.PostgresM1RecoveryFixture/Finvia.PostgresM1RecoveryFixture.csproj'
+          dotnet restore $project --locked-mode
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build $project -c Release --no-restore
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run offline isolation and failure checks
+        run: ./tests/Test-FinviaPostgresM1RecoveryOffline.ps1
+
+      - name: Require a complete clean PostgreSQL recovery
+        env:
+          FINVIA_M1_RUN_DIRECTORY: ${{ runner.temp }}\finvia-m1-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          $pgBin = $env:FINVIA_M1_PG18_BIN
+          if ([string]::IsNullOrWhiteSpace($pgBin)) { $pgBin = 'C:\Program Files\PostgreSQL\18\bin' }
+          $inputs = @{
+            ConfirmIsolatedM1Recovery = $env:FINVIA_M1_APPROVAL
+            PostgresBinDirectory = $pgBin
+            RunDirectory = $env:FINVIA_M1_RUN_DIRECTORY
+          }
+          ./tests/Test-FinviaPostgresM1Recovery.ps1 @inputs
+          $evidence = Join-Path $env:FINVIA_M1_RUN_DIRECTORY 'evidence'
+          foreach ($file in @('recovery-summary.json', 'backup.manifest.json', 'source.evidence.json', 'restored.evidence.json')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $evidence $file) -PathType Leaf)) {
+              throw "Required same-run recovery evidence '$file' is missing."
+            }
+          }
+          $summary = Get-Content -LiteralPath (Join-Path $evidence 'recovery-summary.json') -Raw | ConvertFrom-Json
+          if ($summary.requirement -cne 'NFR-DAT-05' -or $summary.serverPort -ne 55433 -or
+              $summary.totalCompanies -ne 2 -or $summary.validChains -ne 2 -or $summary.invalidChains -ne 0 -or
+              $summary.executionErrors -ne 0 -or $summary.skippedCompanies -ne 0 -or @($summary.audits).Count -ne 2) {
+            throw 'Recovery evidence does not prove two strict passes with zero failures, errors or skips.'
+          }
+
+      - name: Retain same-run checksum and audit evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: postgres-m1-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/finvia-m1-recovery-${{ github.run_id }}-${{ github.run_attempt }}/evidence/*.json
+          if-no-files-found: error

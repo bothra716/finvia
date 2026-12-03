@@ -7,7 +7,8 @@
     BR-01..BR-05 & BR-11 compliant:
     - Protects eight databases from mutation and requires a finvia_ag01_verify name and the exact
       mode-specific authorization token. Existing verification targets may be checked read-only.
-    - Requires 127.0.0.1:5432 and verifies actual connected server address and port.
+    - Verifies the actual address and port. The ordinary workflow uses 127.0.0.1:5432.
+    - The isolated M1 acceptance fixture uses 127.0.0.1:55433 with a pinned system identifier.
     - Requires a superuser administrator for restore mode and creates the disposable target with
       CREATE DATABASE ... ALLOW_CONNECTIONS false, so no session can use the default PUBLIC
       CONNECT/TEMPORARY posture while the database ACL is being established.
@@ -64,6 +65,8 @@ param(
 
     [int]$PostgresPort = 5432,
 
+    [string]$ExpectedIsolatedSystemIdentifier = '',
+
     [string]$AdminUser = 'postgres',
 
     [string]$ExpectedServerAddr = '127.0.0.1',
@@ -84,7 +87,9 @@ param(
     # CREATE DATABASE ... ALLOW_CONNECTIONS false so the ACL is established before any connection.
     [string]$CreateDbPath = 'C:\Program Files\PostgreSQL\18\bin\createdb.exe',
 
-    [string]$SqliteAssemblyPath = ''
+    [string]$SqliteAssemblyPath = '',
+
+    [IO.FileStream]$IsolatedTrustAnchor
 )
 
 Set-StrictMode -Version Latest
@@ -151,6 +156,10 @@ function New-FinviaRestoreSqlFile {
         [Parameter(Mandatory)][string]$Content
     )
 
+    if ($ExpectedIsolatedSystemIdentifier -cne '') {
+        $guard = Get-FinviaM1IdentitySql -SystemIdentifier $ExpectedIsolatedSystemIdentifier -Database 'postgres'
+        $Content = "$guard`n$Content"
+    }
     # A single normalised form keeps the generated SQL byte-identical on every host.
     [Finvia.BackupNative.FsGuard]::WriteCreateOnlyUtf8File($Path, ($Content -replace "`r`n", "`n"))
 }
@@ -164,7 +173,8 @@ function Invoke-FinviaPsqlScript {
     )
 
     # Nearest, dbname and role names travel to psql as -v variables; the SQL itself never concatenates them.
-    $psqlArgs = @('-X', '-q', '-t', '-A', '-w', '-h', $PostgresHost, '-p', [string]$PostgresPort, '-U', $AdminUser, '-d', $DatabaseName, '-v', 'ON_ERROR_STOP=1')
+    $databaseArgument = Get-FinviaM1LibpqDatabase $DatabaseName $ExpectedIsolatedSystemIdentifier $IsolatedTrustAnchor
+    $psqlArgs = @('-X', '-q', '-t', '-A', '-w', '-h', $PostgresHost, '-p', [string]$PostgresPort, '-U', $AdminUser, '-d', $databaseArgument, '-v', 'ON_ERROR_STOP=1')
     foreach ($variableName in @($Variables.Keys | Sort-Object)) {
         $psqlArgs += @('-v', ('{0}={1}' -f $variableName, [string]$Variables[$variableName]))
     }
@@ -693,7 +703,10 @@ function Assert-SeparatedEvidenceCoverage {
 }
 
 function Assert-PostgresRestoreEvidence {
-    param($Evidence, [string]$Path, [switch]$SeparatedRoles)
+    param(
+        $Evidence, [string]$Path, [switch]$SeparatedRoles,
+        [int]$ExpectedServerPort = 5432, [string]$ExpectedIsolatedSystemIdentifier = ''
+    )
 
     # The live collector returns the envelope as an ordered dictionary. Its nested records are parsed JSON objects.
     if ($Evidence -is [System.Collections.IDictionary]) { $Evidence = [pscustomobject]$Evidence }
@@ -727,8 +740,14 @@ function Assert-PostgresRestoreEvidence {
         }
     }
     $connection = $Evidence.connection
-    if ($null -ne $connection.PSObject.Properties['serverPort'] -and $connection.serverPort -ne 5432) {
-        throw "$Path.connection.serverPort must be 5432."
+    if ($null -ne $connection.PSObject.Properties['serverPort'] -and $connection.serverPort -ne $ExpectedServerPort) {
+        throw "$Path.connection.serverPort must be $ExpectedServerPort."
+    }
+    if ($ExpectedIsolatedSystemIdentifier -cne '') {
+        Assert-EvidenceFields $connection "$Path.connection" @{ systemIdentifier = 'string' }
+        if ($connection.systemIdentifier -cne $ExpectedIsolatedSystemIdentifier) {
+            throw "$Path.connection.systemIdentifier does not attest the isolated M1 cluster."
+        }
     }
     if ($null -ne $connection.PSObject.Properties['rolsuper'] -and $null -ne $connection.PSObject.Properties['rolbypassrls'] -and
         -not ($connection.rolsuper -or $connection.rolbypassrls)) {
@@ -894,6 +913,9 @@ function Resolve-ObjectAclTuples {
         return [pscustomobject]@{ AclState = 'explicit_empty'; Tuples = @() }
     }
 
+    if ($PostgresPort -eq 55433) {
+        throw 'Isolated M1 recovery requires collected ACL tuples and cannot connect through the legacy ACL parser.'
+    }
     $aclText = if ($null -ne $Entry.PSObject.Properties['acl']) { $Entry.acl } else { '' }
     if ([string]::IsNullOrWhiteSpace($aclText)) {
         throw "Ambiguous legacy empty ACL on '$ObjectLabel': cannot distinguish NULL/default from explicitly empty '{}' without aclState/aclTuples."
@@ -1543,12 +1565,15 @@ function Test-PostRestoreVerification {
         [Parameter(Mandatory)][string]$ExpectedRuntimeRole,
         [string]$ExpectedOwnerRole = '',
         [bool]$IsRemappedMode = $false,
-        [bool]$RuntimeAccessWithheld = $false
+        [bool]$RuntimeAccessWithheld = $false,
+        [int]$ExpectedServerPort = 5432,
+        [string]$ExpectedIsolatedSystemIdentifier = ''
     )
 
-    Assert-PostgresRestoreEvidence $SourceEvidence 'SourceEvidence'
+    $identity = @{ ExpectedServerPort = $ExpectedServerPort; ExpectedIsolatedSystemIdentifier = $ExpectedIsolatedSystemIdentifier }
+    Assert-PostgresRestoreEvidence $SourceEvidence 'SourceEvidence' @identity
     $separated = $SourceEvidence.evidenceOrigin -ceq 'BackupSnapshot'
-    Assert-PostgresRestoreEvidence $RestoredEvidence 'RestoredEvidence' -SeparatedRoles:$separated
+    Assert-PostgresRestoreEvidence $RestoredEvidence 'RestoredEvidence' -SeparatedRoles:$separated @identity
 
     if ([string]$RestoredEvidence.connection.currentDatabase -cne $ExpectedDatabase) {
         throw "Post-restore database identity mismatch: expected '$ExpectedDatabase', actual '$($RestoredEvidence.connection.currentDatabase)'."
@@ -1628,9 +1653,17 @@ function Test-PostRestoreVerification {
         -RuntimeAccessWithheld $RuntimeAccessWithheld
 }
 
-if ($PostgresHost -ne '127.0.0.1' -or $PostgresPort -ne 5432 -or $ExpectedServerAddr -ne '127.0.0.1') {
-    throw "PostgreSQL host, port, and expected server address must be pinned to 127.0.0.1:5432."
+# Validate the invocation before reading evidence or contacting PostgreSQL.
+Assert-FinviaPostgresM1Endpoint $PostgresHost $PostgresPort $ExpectedIsolatedSystemIdentifier 'Target' $TargetDatabase
+Assert-FinviaPostgresM1Endpoint $ExpectedServerAddr $PostgresPort $ExpectedIsolatedSystemIdentifier 'Source' $ExpectedSourceDatabase
+if ($ExpectedIsolatedSystemIdentifier -cne '') {
+    if ($VerifyExistingOnly -or $RemappedOwner -or $AdminUser -cne 'postgres' -or $ExpectedRuntimeRole -cne 'finvia_app') {
+        throw 'Isolated M1 recovery requires a fresh, ownership-preserving restore with the separated-role contract.'
+    }
+    Assert-FinviaM1LibpqEnvironment
 }
+$maintenanceArgument = Get-FinviaM1LibpqDatabase 'postgres' $ExpectedIsolatedSystemIdentifier $IsolatedTrustAnchor
+$targetArgument = Get-FinviaM1LibpqDatabase $TargetDatabase $ExpectedIsolatedSystemIdentifier $IsolatedTrustAnchor
 if ($AdminUser -notmatch '^[a-zA-Z0-9_]+$') {
     throw "Invalid PostgreSQL admin user '$AdminUser'."
 }
@@ -1688,7 +1721,16 @@ if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) {
     $jsonParameters['DateKind'] = 'String'
 }
 $sourceEvidence = ConvertFrom-Json @jsonParameters
-Assert-PostgresRestoreEvidence $sourceEvidence 'SourceEvidence'
+Assert-PostgresRestoreEvidence $sourceEvidence 'SourceEvidence' -ExpectedServerPort $PostgresPort -ExpectedIsolatedSystemIdentifier $ExpectedIsolatedSystemIdentifier
+if ($ExpectedIsolatedSystemIdentifier -cne '' -and
+    ($sourceEvidence.evidenceOrigin -cne 'BackupSnapshot' -or $sourceEvidence.connection.databaseOwner -cne 'finvia_owner' -or
+        $sourceEvidence.migrations.Count -ne 5)) {
+    throw 'Isolated M1 recovery requires a current five-migration BackupSnapshot owned by finvia_owner.'
+}
+if ($ExpectedIsolatedSystemIdentifier -cne '') {
+    Test-DatabaseAndRoleSecurityInvariants -RestoredSec $sourceEvidence.securityMetadata `
+        -ExpectedOwnerRole 'finvia_owner' -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot'
+}
 
 # Read the manifest bytes once, hash exactly those bytes, and parse those same bytes. The trusted
 # manifest hash is required for -VerifyExistingOnly and for BackupSnapshot verification once the evidence
@@ -1853,18 +1895,22 @@ try {
     $env:PGPASSWORD = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
 
     # Parameterized read-only identity, target, and expected-owner role check via create-only -f SQL file.
-    $preflightSql = @'
+    $preflightIdentity = if ($ExpectedIsolatedSystemIdentifier -cne '') {
+        Get-FinviaM1IdentitySql -SystemIdentifier $ExpectedIsolatedSystemIdentifier -Database 'postgres'
+    } else { '' }
+    $preflightSql = @"
 BEGIN TRANSACTION READ ONLY;
 SET LOCAL search_path = pg_catalog;
+$preflightIdentity
 SELECT current_database() || '|' || current_user || '|' || COALESCE(host(inet_server_addr()), '') || '|' || COALESCE(inet_server_port()::text, '') || '|' || (SELECT count(*) FROM pg_database WHERE datname = :'target_db') || '|' || (SELECT count(*) FROM pg_roles WHERE rolname = :'expected_owner') || '|' || (SELECT r.rolsuper::text FROM pg_roles r WHERE r.rolname = current_user);
 COMMIT;
-'@
+"@
     [Finvia.BackupNative.FsGuard]::WriteCreateOnlyUtf8File($preflightSqlPath, $preflightSql)
 
     $prevErr = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $preflightOut = & $PsqlPath -X -q -t -A -w -h $PostgresHost -p $PostgresPort -U $AdminUser -d postgres -v 'ON_ERROR_STOP=1' -v "target_db=$TargetDatabase" -v "expected_owner=$expectedDbOwner" -f $preflightSqlPath 2>&1
+        $preflightOut = & $PsqlPath -X -q -t -A -w -h $PostgresHost -p $PostgresPort -U $AdminUser -d $maintenanceArgument -v 'ON_ERROR_STOP=1' -v "target_db=$TargetDatabase" -v "expected_owner=$expectedDbOwner" -f $preflightSqlPath 2>&1
         $pfExit = $LASTEXITCODE
     }
     finally {
@@ -1933,10 +1979,13 @@ COMMIT;
         $null = Invoke-FinviaPsqlScript -SqlPath $enableConnectionsSqlPath -DatabaseName 'postgres' -Phase "Checking the staged ACL and enabling connections on '$TargetDatabase'" -Variables $dbAclVars
 
         $emptyCheckSql = "SELECT current_database() || '|' || current_user || '|' || COALESCE(host(inet_server_addr()), '') || '|' || COALESCE(inet_server_port()::text, '') || '|' || (SELECT count(*) FROM pg_tables WHERE schemaname = 'public');"
+        if ($ExpectedIsolatedSystemIdentifier -cne '') {
+            $emptyCheckSql = $emptyCheckSql.TrimEnd(';') + " WHERE (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) = '$ExpectedIsolatedSystemIdentifier';"
+        }
         $prevErr = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            $emptyCheckOut = & $PsqlPath -X -q -t -A -w -h $PostgresHost -p $PostgresPort -U $AdminUser -d $TargetDatabase -v 'ON_ERROR_STOP=1' -c $emptyCheckSql 2>&1
+            $emptyCheckOut = & $PsqlPath -X -q -t -A -w -h $PostgresHost -p $PostgresPort -U $AdminUser -d $targetArgument -v 'ON_ERROR_STOP=1' -c $emptyCheckSql 2>&1
             $emptyExit = $LASTEXITCODE
         }
         finally {
@@ -1953,7 +2002,7 @@ COMMIT;
             throw "Pre-restore staging archive SHA-256 '$preRestoreStageSha' does not match trusted ExpectedArtifactSha256 '$expectedShaNormalized'."
         }
 
-        $restoreArgs = @('-h', $PostgresHost, '-p', [string]$PostgresPort, '-U', $AdminUser, '--exit-on-error', '--single-transaction', '-d', $TargetDatabase)
+        $restoreArgs = @('-h', $PostgresHost, '-p', [string]$PostgresPort, '-U', $AdminUser, '--exit-on-error', '--single-transaction', '-d', $targetArgument)
         if ($RemappedOwner) {
             $restoreArgs += @('--no-owner', '--no-acl')
         }
@@ -1990,6 +2039,8 @@ COMMIT;
         -ExpectedDatabase $TargetDatabase `
         -ExpectedServerAddr $ExpectedServerAddr `
         -ExpectedServerPort $PostgresPort `
+        -ExpectedIsolatedSystemIdentifier $ExpectedIsolatedSystemIdentifier `
+        -IsolatedTrustAnchor $IsolatedTrustAnchor `
         -ExpectedUser $AdminUser
 
     Test-PostRestoreVerification `
@@ -2000,7 +2051,9 @@ COMMIT;
         -ExpectedRuntimeRole $ExpectedRuntimeRole `
         -ExpectedOwnerRole $expectedDbOwner `
         -IsRemappedMode ([bool]$RemappedOwner) `
-        -RuntimeAccessWithheld $runtimeAccessWithheld
+        -RuntimeAccessWithheld $runtimeAccessWithheld `
+        -ExpectedServerPort $PostgresPort `
+        -ExpectedIsolatedSystemIdentifier $ExpectedIsolatedSystemIdentifier
 
     if ($runtimeAccessWithheld) {
         New-FinviaRestoreSqlFile -Path $aclReleaseSqlPath -Content (Get-FinviaDatabaseAclSql -Phase ReleaseRuntime)

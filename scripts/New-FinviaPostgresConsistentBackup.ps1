@@ -51,7 +51,10 @@ param(
 
     [int]$OverallTimeoutSeconds = 300,
 
-    [int]$PostPublishDelayMs = 0
+    [int]$PostPublishDelayMs = 0,
+
+    [string]$ExpectedIsolatedSystemIdentifier = '',
+    [IO.FileStream]$IsolatedTrustAnchor
 )
 
 Set-StrictMode -Version Latest
@@ -84,9 +87,13 @@ $PgPort = $savedPgPort
 $PgUser = $savedPgUser
 $PsqlPath = $savedPsqlPath
 
-if ($PgHost -ne '127.0.0.1' -or $PgPort -ne 5432) {
-    throw "PostgreSQL host and port must be pinned to 127.0.0.1:5432 (got ${PgHost}:${PgPort})."
+Assert-FinviaPostgresM1Endpoint $PgHost $PgPort $ExpectedIsolatedSystemIdentifier 'Source' $Database
+if ($ExpectedIsolatedSystemIdentifier -cne '') {
+    Assert-FinviaM1LibpqEnvironment
+    if ($PgUser -cne 'postgres') { throw 'Isolated M1 snapshot export requires the postgres administrator.' }
 }
+$databaseArgument = Get-FinviaM1LibpqDatabase $Database $ExpectedIsolatedSystemIdentifier $IsolatedTrustAnchor
+if ($ExpectedIsolatedSystemIdentifier -cne '') { $databaseArgument = '"' + $databaseArgument + '"' }
 if ($Database -notmatch '^[a-zA-Z0-9_]+$') {
     throw "Invalid PostgreSQL database identifier '$Database'."
 }
@@ -185,18 +192,21 @@ try {
     $env:PGPASSWORD = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
 
     # Start Job-Object-contained persistent psql snapshot-exporting transaction.
-    $psqlExporterArgs = "-X -q -t -A -w -h $PgHost -p $PgPort -U $PgUser -d $Database -v ON_ERROR_STOP=1"
+    $psqlExporterArgs = "-X -q -t -A -w -h $PgHost -p $PgPort -U $PgUser -d $databaseArgument -v ON_ERROR_STOP=1"
     $snapshotProc = [Finvia.BackupNative.JobContainedProcess]::Start($PsqlPath, $psqlExporterArgs)
 
     $exportCommands = @(
         "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;",
         "SET LOCAL TimeZone = 'UTC';",
         "SET LOCAL client_encoding = 'UTF8';",
-        "SET LOCAL default_transaction_read_only = on;",
-        "SELECT current_database() || '|' || current_user || '|' || COALESCE(host(inet_server_addr()), '') || '|' || COALESCE(inet_server_port()::text, '') || '|' || (SELECT r.rolsuper::text FROM pg_roles r WHERE r.rolname = current_user) || '|' || (SELECT r.rolbypassrls::text FROM pg_roles r WHERE r.rolname = current_user) || '|' || pg_export_snapshot();"
-    ) -join "`n"
+        "SET LOCAL default_transaction_read_only = on;"
+    )
+    if ($ExpectedIsolatedSystemIdentifier -cne '') {
+        $exportCommands += Get-FinviaM1IdentitySql -SystemIdentifier $ExpectedIsolatedSystemIdentifier -Database $Database
+    }
+    $exportCommands += "SELECT current_database() || '|' || current_user || '|' || COALESCE(host(inet_server_addr()), '') || '|' || COALESCE(inet_server_port()::text, '') || '|' || (SELECT r.rolsuper::text FROM pg_roles r WHERE r.rolname = current_user) || '|' || (SELECT r.rolbypassrls::text FROM pg_roles r WHERE r.rolname = current_user) || '|' || pg_export_snapshot();"
 
-    $snapshotProc.WriteStdinLine($exportCommands)
+    $snapshotProc.WriteStdinLine(($exportCommands -join "`n"))
 
     $exportBudgetMs = Get-RemainingBudgetMs -Stopwatch $overallSw -OverallTimeoutMs $overallTimeoutMs -PhaseMaxSeconds $SnapshotExportTimeoutSeconds
     $exportLine = $null
@@ -231,8 +241,8 @@ try {
     if ($parts[0] -cne $Database -or $parts[1] -cne $PgUser) {
         throw "Snapshot session identity mismatch: expected '${Database}/${PgUser}', got '$($parts[0])/$($parts[1])'."
     }
-    if ($parts[2] -cne '127.0.0.1' -or [int]$parts[3] -ne 5432) {
-        throw "Snapshot session endpoint mismatch: '$($parts[2]):$($parts[3])' (expected 127.0.0.1:5432)."
+    if ($parts[2] -cne $PgHost -or [int]$parts[3] -ne $PgPort) {
+        throw "Snapshot session endpoint mismatch: '$($parts[2]):$($parts[3])' (expected ${PgHost}:${PgPort})."
     }
     if ($parts[4] -cne 'true' -and $parts[4] -cne 't' -and $parts[5] -cne 'true' -and $parts[5] -cne 't') {
         throw "Snapshot session role '$PgUser' lacks rolsuper and rolbypassrls."
@@ -252,7 +262,7 @@ try {
     $backupCreatedAtUtc = [DateTimeOffset]::UtcNow.ToString('yyyyMMdd\THHmmss.ffffff\Z')
     $backupCreatedAtUtc = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ')
 
-    $dumpProc = [Finvia.BackupNative.JobContainedProcess]::Start($PgDumpPath, "-h $PgHost -p $PgPort -U $PgUser -d $Database -Fc --snapshot=$snapshotId")
+    $dumpProc = [Finvia.BackupNative.JobContainedProcess]::Start($PgDumpPath, "-h $PgHost -p $PgPort -U $PgUser -d $databaseArgument -Fc --snapshot=$snapshotId")
     try {
         $fs = [System.IO.File]::Open($stagedBackupPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
         try {
@@ -302,7 +312,9 @@ try {
         -EvidenceOrigin 'BackupSnapshot' `
         -ExpectedDatabase $Database `
         -ExpectedServerAddr '127.0.0.1' `
-        -ExpectedServerPort 5432 `
+        -ExpectedServerPort $PgPort `
+        -ExpectedIsolatedSystemIdentifier $ExpectedIsolatedSystemIdentifier `
+        -IsolatedTrustAnchor $IsolatedTrustAnchor `
         -ExpectedUser $PgUser `
         -ExpectedMigrations $expectedCurrentM1Migrations `
         -SnapshotId $snapshotId `
