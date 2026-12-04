@@ -10,6 +10,16 @@ function Confirm-FinviaM1RecoveryApproval {
     return $approval
 }
 
+function Confirm-FinviaM1KernelApproval {
+    param([string]$Confirmation)
+
+    $approval = 'I_APPROVE_M1_KERNEL_ON_NEW_55434_CLUSTER'
+    if ($Confirmation -cne $approval) {
+        throw "Isolated M1 PostgreSQL kernel verification requires explicit approval '$approval'."
+    }
+    return $approval
+}
+
 function Assert-FinviaPostgresM1Endpoint {
     param(
         [string]$Address,
@@ -72,29 +82,48 @@ function Get-FinviaM1TrustAnchorPath {
     return $path
 }
 
-function Get-FinviaM1LibpqDatabase {
-    param([string]$Database, [string]$SystemIdentifier, [IO.FileStream]$TrustAnchor)
+function Get-FinviaM1ProvisioningPort {
+    param([string]$Database, [string]$KernelRunId)
 
-    if ($SystemIdentifier -ceq '') {
-        if ($null -ne $TrustAnchor) { throw 'A trust anchor requires isolated M1 recovery mode.' }
-        return $Database
+    if ($KernelRunId -cne '') {
+        if ($KernelRunId -cnotmatch '\A[0-9a-f]{32}\z' -or $KernelRunId -ceq ('0' * 32) -or
+            $Database -cnotin @('postgres', "finvia_m1_kernel_$KernelRunId", "finvia_m1_kernel_reference_$KernelRunId")) {
+            throw 'Kernel provisioning requires its exact disposable run ID and database.'
+        }
+        return 55434
     }
     if ($Database -cnotin @('postgres', 'finvia_m1_acceptance_source', 'finvia_ag01_verify_m1_acceptance')) {
         throw 'The isolated trust anchor may only be used for the reserved M1 databases.'
     }
+    return 55433
+}
+
+function Get-FinviaM1LibpqDatabase {
+    param([string]$Database, [string]$SystemIdentifier, [IO.FileStream]$TrustAnchor, [string]$KernelRunId = '')
+
+    if ($SystemIdentifier -ceq '') {
+        if ($null -ne $TrustAnchor -or $KernelRunId -cne '') { throw 'A trust anchor requires an isolated M1 system identifier.' }
+        return $Database
+    }
+    $port = Get-FinviaM1ProvisioningPort $Database $KernelRunId
     $rootPath = (Get-FinviaM1TrustAnchorPath $SystemIdentifier $TrustAnchor).Replace('\', '/').Replace("'", "\'")
     # Explicit libpq options bind each independent client before it sends any SQL.
     # GSS encryption can otherwise take precedence over certificate verification.
-    return "host=127.0.0.1 hostaddr=127.0.0.1 port=55433 user=postgres dbname=$Database sslmode=verify-full gssencmode=disable sslrootcert='$rootPath'"
+    return "host=127.0.0.1 hostaddr=127.0.0.1 port=$port user=postgres dbname=$Database sslmode=verify-full gssencmode=disable sslrootcert='$rootPath'"
 }
 
 function Get-FinviaM1IdentitySql {
     param(
         [ValidatePattern('\A[1-9][0-9]{0,19}\z')][string]$SystemIdentifier,
-        [ValidateSet('postgres', 'finvia_m1_acceptance_source', 'finvia_ag01_verify_m1_acceptance')]
-        [string]$Database
+        [string]$Database,
+        [string]$KernelRunId = ''
     )
 
+    if ($SystemIdentifier -cnotmatch '\A[1-9][0-9]{0,19}\z' -or
+        $SystemIdentifier -cin @('7674901020418522016', '7715034975659633288')) {
+        throw 'Isolated M1 provisioning requires a non-protected PostgreSQL system identifier.'
+    }
+    $port = Get-FinviaM1ProvisioningPort $Database $KernelRunId
     # ON_ERROR_STOP makes false, NULL or a failed control query abort before the following SQL.
     # gset keeps the guard out of the evidence/marker output stream.
     @"
@@ -103,7 +132,7 @@ SELECT 1 / COALESCE((
     AND current_setting('cluster_name') = 'finvia-m1-$SystemIdentifier'
     AND current_database() = '$Database'
     AND current_user = 'postgres' AND session_user = current_user
-    AND host(inet_server_addr()) = '127.0.0.1' AND inet_server_port() = 55433
+    AND host(inet_server_addr()) = '127.0.0.1' AND inet_server_port() = $port
     AND current_setting('server_version_num')::integer BETWEEN 180000 AND 189999
     AND EXISTS (SELECT 1 FROM pg_catalog.pg_stat_ssl WHERE pid = pg_backend_pid() AND ssl)
 )::integer, 0) AS isolated_identity_verified

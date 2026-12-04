@@ -120,7 +120,7 @@ internal static class M1ClusterBinding
     }
 }
 
-internal sealed class M1ClusterConnectionGuard(string clusterName, string database, string role, bool readOnly)
+internal sealed class M1ClusterConnectionGuard(string clusterName, string database, string role, bool readOnly, int port = 55433)
     : DbConnectionInterceptor
 {
     public override void ConnectionOpened(DbConnection connection, ConnectionEndEventData eventData)
@@ -170,7 +170,7 @@ internal sealed class M1ClusterConnectionGuard(string clusterName, string databa
         var command = postgres.CreateCommand();
         command.CommandText = """
             SELECT CASE WHEN current_database() = @database AND current_user = @role AND session_user = current_user
-                AND host(inet_server_addr()) = '127.0.0.1' AND inet_server_port() = 55433
+                AND host(inet_server_addr()) = '127.0.0.1' AND inet_server_port() = @port
                 AND current_setting('server_version_num')::integer BETWEEN 180000 AND 189999
                 AND current_setting('transaction_read_only') = @read_only
                 AND EXISTS (SELECT 1 FROM pg_catalog.pg_stat_ssl WHERE pid = pg_backend_pid() AND ssl)
@@ -179,6 +179,7 @@ internal sealed class M1ClusterConnectionGuard(string clusterName, string databa
             """;
         command.Parameters.AddWithValue("database", database);
         command.Parameters.AddWithValue("role", role);
+        command.Parameters.AddWithValue("port", port);
         command.Parameters.AddWithValue("read_only", readOnly ? "on" : "off");
         return command;
     }

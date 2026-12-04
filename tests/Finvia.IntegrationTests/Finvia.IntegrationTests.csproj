@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <Compile Include="..\Fixtures\Finvia.PostgresM1RecoveryFixture\M1ClusterBinding.cs" Link="M1ClusterBinding.cs" />
   </ItemGroup>
 
   <ItemGroup>

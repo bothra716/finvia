@@ -49,12 +49,89 @@ function Read-FinviaM1BackupMarker {
 }
 
 function Assert-FinviaM1PostmasterPid {
-    param([string[]]$Lines, [string]$DataDirectory, [int]$ExpectedProcessId)
+    param([string[]]$Lines, [string]$DataDirectory, [int]$ExpectedProcessId, [ValidateSet('55433', '55434')][int]$ExpectedPort = 55433)
 
     if ($Lines.Count -lt 4 -or $Lines[0] -cnotmatch '\A[1-9][0-9]{0,8}\z' -or
         [IO.Path]::GetFullPath($Lines[1]) -ine $DataDirectory -or
-        $Lines[2] -cnotmatch '\A[1-9][0-9]*\z' -or $Lines[3] -cne '55433' -or
+        $Lines[2] -cnotmatch '\A[1-9][0-9]*\z' -or $Lines[3] -cne [string]$ExpectedPort -or
         [int]$Lines[0] -ne $ExpectedProcessId) {
         throw 'The postmaster PID file does not identify this isolated M1 run.'
     }
+}
+
+function Assert-FinviaM1KernelResults {
+    param([xml]$Trx)
+
+    $root = "/*[local-name()='TestRun']"
+    $counts = $Trx.SelectSingleNode("$root/*[local-name()='ResultSummary']/*[local-name()='Counters']")
+    $results = @($Trx.SelectNodes("$root/*[local-name()='Results']/*[local-name()='UnitTestResult']"))
+    $tests = @(
+        'PostgreSql_denied_mutation_records_one_audit_event_and_no_business_effects',
+        'PostgreSql_application_filter_and_write_guard_isolate_two_existing_companies',
+        'PostgreSql_runtime_sql_cannot_read_update_or_insert_across_existing_companies',
+        'PostgreSql_resolves_active_parameters_by_transaction_date_without_fallback',
+        'PostgreSql_audit_insert_failure_rolls_back_the_entire_mutating_command'
+    )
+    $expected = @($tests | ForEach-Object { "Finvia.IntegrationTests.M1KernelVerificationTests.$_" })
+    $passed = @($results | Where-Object { $_.GetAttribute('outcome') -ceq 'Passed' } |
+        ForEach-Object { $_.GetAttribute('testName') })
+    if ($null -eq $counts -or $counts.GetAttribute('total') -cne '5' -or $counts.GetAttribute('executed') -cne '5' -or
+        $counts.GetAttribute('passed') -cne '5' -or $counts.GetAttribute('failed') -cne '0' -or
+        $counts.GetAttribute('error') -cne '0' -or $counts.GetAttribute('notExecuted') -cne '0' -or
+        $results.Count -ne 5 -or $passed.Count -ne 5 -or @(Compare-Object $expected $passed -CaseSensitive).Count -ne 0) {
+        throw 'The isolated kernel batch must report exactly the five expected PostgreSQL passes with zero failures or skips.'
+    }
+}
+
+function Complete-FinviaM1KernelAdmissionSql {
+    param([string]$AdmissionSql, [string]$CatalogQuery, [string]$ExpectedSchema, [string]$ActualSchema)
+
+    try {
+        $bytes = [Convert]::FromBase64String($ExpectedSchema)
+        $inventory = [Text.UTF8Encoding]::new($false, $true).GetString($bytes) | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch { throw 'Missing or invalid M1 kernel reference schema inventory.' }
+    if ($null -eq $inventory -or [Convert]::ToBase64String($bytes) -cne $ExpectedSchema) {
+        throw 'Missing or invalid M1 kernel reference schema inventory.'
+    }
+    foreach ($category in @('columns', 'constraints', 'indexes')) {
+        $property = $inventory.PSObject.Properties[$category]
+        if ($null -eq $property -or $property.Value -isnot [array] -or $property.Value.Count -lt 1) {
+            throw 'Incomplete M1 kernel reference schema inventory.'
+        }
+    }
+    if (-not [string]::Equals($ExpectedSchema, $ActualSchema, [StringComparison]::Ordinal)) {
+        throw 'M1 kernel schema differs from the five-migration reference.'
+    }
+
+    $guard = '/* M1_KERNEL_SCHEMA_MISMATCH */ TRUE'
+    $position = $AdmissionSql.IndexOf($guard, [StringComparison]::Ordinal)
+    if ([string]::IsNullOrWhiteSpace($CatalogQuery) -or $position -lt 0 -or
+        $position -ne $AdmissionSql.LastIndexOf($guard, [StringComparison]::Ordinal)) {
+        throw 'Expected exactly one M1 kernel schema guard and its catalog query.'
+    }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+    # Use the reference bytes again in the transaction that grants CONNECT.
+    $comparison = "pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to((" +
+        [Environment]::NewLine + $CatalogQuery + [Environment]::NewLine +
+        ")::text, 'UTF8')), 'hex') IS DISTINCT FROM '$hash'"
+    return $AdmissionSql.Replace($guard, $comparison)
+}
+
+function Get-FinviaM1KernelAdmissionDiagnostic {
+    param([string]$StandardError)
+
+    # Relay only a fixed admission code. PostgreSQL details, SQL text and client output stay private.
+    $checks = @('database_name', 'database_owner', 'public_schema_owner', 'namespace_inventory', 'role_attributes',
+        'role_membership', 'database_acl', 'runtime_database_connect', 'runtime_database_create',
+        'runtime_database_temporary', 'runtime_control_system_execute', 'runtime_public_schema_usage',
+        'runtime_public_schema_create', 'runtime_public_schema_grant_option', 'public_schema_acl')
+    $pattern = '(?m)^(?:psql:[^\r\n]*:[ \t]*)?ERROR:[ \t]+M1 kernel admission precondition failed \[(?<check>[a-z_]+)\][ \t]*\r?$'
+    $match = [regex]::Match($StandardError, $pattern)
+    if ($match.Success -and $match.Groups['check'].Value -cin $checks) {
+        return "M1 kernel admission precondition failed [$($match.Groups['check'].Value)]."
+    }
+    return 'See the PostgreSQL server log in the disposable run directory.'
 }

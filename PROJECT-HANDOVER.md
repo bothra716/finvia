@@ -267,6 +267,23 @@ Inspection and attribution of the actual AAB/APK and IPA remain mandatory before
 [Findings and counts](DEVELOPMENT-CHECKPOINT.md#m1-npm-licence-and-notice-verification)
 [Policy and regeneration](THIRD-PARTY-NOTICES.md)
 
+**Owner-executed kernel verification on 4 December 2026 (IST).** PostgreSQL 18.6 passed all five
+focused tests with zero failures or skips on the disposable cluster `7715499541062493056`,
+run `9bc0a7ea9ddf46c38caa185f979dfb6a`. The tests cover audited denial, application and
+restricted-runtime SQL isolation, effective-date resolution, and real audit-write rollback.
+The first Copilot NO-GO prompted the system identity and freshness guards. The follow-up
+NO-GO prompted the independent migration-derived catalog comparison at admission. An earlier
+live run refused the inherited `PUBLIC` execute grant on `pg_control_system()`. Kernel
+provisioning now revokes that grant and keeps the effective-privilege guard. The owner rerun
+passed. [Retained verification summary](artifacts/postgres/20261204T171914Z-m1-kernel-9bc0a7ea9ddf46c38caa185f979dfb6a/kernel-summary.json)
+[Checkpoint and evidence hashes](DEVELOPMENT-CHECKPOINT.md#owner-executed-isolated-m1-kernel-verification)
+
+SQLite's approved boundary uses application scoping and structural foreign keys and triggers.
+Clients with direct file access can read across companies and make structurally valid writes.
+The prior in-memory tests covered the raw-read behaviour, cross-company parent trigger
+rejection with foreign keys disabled, and rollback after audit insert failure.
+[08 §2.5 AD-16](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md#25-sqlite-where-there-is-no-rls)
+
 ### 8.3 M1 exit criteria
 
 The owner results establish live PostgreSQL checksum and security equivalence and conformance
@@ -279,9 +296,9 @@ for the tested revision. Formal M1 closure requires the remaining evidence and d
   [08 §6.4](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
   [02 §10.1, §10.4–10.5](docs/phase3-architecture/02-SYSTEM-ARCHITECTURE.md)
   [06 §8.1–8.3](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md)
-- **Verification required** for the named, dual-provider M1 exit, remaining kernel audit failure
-  cases, supported-version migration and recovery evidence, and the hosted npm licence and notice
-  gate.
+- **Verification required** for formal traceability of the named dual-provider M1 exit checks,
+  enforced coverage floors and the owner-runnable demo. Supported-version migration and
+  recovery evidence and the hosted npm licence and notice gate remain separate obligations.
   [07 §0.4, §2 M1, §12](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
   [01 §6.1–6.2](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
   [06 §5.4, §8.3, §8.7](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md)
@@ -291,7 +308,8 @@ for the tested revision. Formal M1 closure requires the remaining evidence and d
   in the acceptance fixture. The separate disposition for the eight invalid chains in
   `finvia_restore_check` remains open. Seven came from deliberate tests and one is an
   unexplained orphaned head.
-  `DG-05` policy approval before first company encryption and formal M1 sign-off remain open.
+  `DG-05` policy approval before first company encryption and the formal M1 owner acceptance
+  record remain open.
   Phase 3 architecture approval is recorded in §7.
   [Historical reconciliation](DEVELOPMENT-CHECKPOINT.md#historical-audit-reconciliation-ca9f63d)
   [08 §5.2, §14.3–14.5](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
@@ -305,10 +323,11 @@ for the tested revision. Formal M1 closure requires the remaining evidence and d
 
 ### 8.4 Minimum work before formal M1 closure
 
-Use the successful isolated local recovery, **244/244** conformance, ACL lifecycle, and original
-round-trip evidence. Next, run the pinned recovery workflow through GitHub Actions on the
+Use the successful isolated local recovery, **244/244** conformance, ACL lifecycle, original
+round-trip, and focused kernel evidence. Next, run the pinned recovery workflow through GitHub Actions on the
 configured disposable Windows runner and retain its current-profile CI evidence.
 [Owner-executed isolated M1 recovery evidence](DEVELOPMENT-CHECKPOINT.md#owner-executed-isolated-m1-recovery-evidence)
+[Owner-executed kernel evidence](DEVELOPMENT-CHECKPOINT.md#owner-executed-isolated-m1-kernel-verification)
 
 **Current five-migration PostgreSQL profile.** The isolated clean-recovery workflow is available
 as a manual CI job with verified action commit pins. Each recovery connection uses the

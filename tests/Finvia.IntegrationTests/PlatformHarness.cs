@@ -9,6 +9,7 @@ using Finvia.Persistence;
 using Finvia.Persistence.Providers;
 using Finvia.Persistence.Tenancy;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -88,10 +89,25 @@ public sealed class PlatformHarness : IAsyncDisposable
     /// <param name="connectionString">The connection string; a temporary file is used when omitted.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The ready harness.</returns>
-    public static async Task<PlatformHarness> CreateAsync(
+    public static Task<PlatformHarness> CreateAsync(
         PersistenceProvider provider,
         string? connectionString,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        CreateCoreAsync(provider, connectionString, applyMigrations: true, [], cancellationToken);
+
+    // The focused PostgreSQL tests use only a runtime connection to a preprovisioned schema.
+    internal static Task<PlatformHarness> CreateForKernelVerificationAsync(
+        PersistenceProvider provider,
+        string connectionString,
+        params IInterceptor[] interceptors) =>
+        CreateCoreAsync(provider, connectionString, provider == PersistenceProvider.Sqlite, interceptors, default);
+
+    private static async Task<PlatformHarness> CreateCoreAsync(
+        PersistenceProvider provider,
+        string? connectionString,
+        bool applyMigrations,
+        IInterceptor[] interceptors,
+        CancellationToken cancellationToken)
     {
         var databasePath = connectionString is null
             ? Path.Combine(Path.GetTempPath(), $"finvia-m1-{Guid.NewGuid():N}.db")
@@ -103,10 +119,17 @@ public sealed class PlatformHarness : IAsyncDisposable
         var services = new ServiceCollection();
         services.AddLogging(builder => builder.SetMinimumLevel(LogLevel.Warning));
         services.AddFinviaPersistence(provider, effectiveConnectionString);
+        if (interceptors.Length > 0)
+        {
+            services.AddDbContext<FinviaDbContext>(options => options.AddInterceptors(interceptors));
+        }
+
         services.AddPlatformModule();
         services.AddSecurityModule();
 
-        var migrationConnectionString = MigrationConnectionString(provider, effectiveConnectionString);
+        var migrationConnectionString = applyMigrations
+            ? MigrationConnectionString(provider, effectiveConnectionString)
+            : effectiveConnectionString;
         var separated = !string.Equals(migrationConnectionString, effectiveConnectionString, StringComparison.Ordinal);
 
         var root = services.BuildServiceProvider();
@@ -119,55 +142,65 @@ public sealed class PlatformHarness : IAsyncDisposable
             root,
             scope);
 
-        var db = harness.Get<FinviaDbContext>();
+        try
+        {
+            await harness.InitializeAsync(applyMigrations, migrationConnectionString, cancellationToken);
+            return harness;
+        }
+        catch
+        {
+            await harness.DisposeAsync();
+            throw;
+        }
+    }
 
-        if (harness.HasSeparatedRoles)
+    private async Task InitializeAsync(bool applyMigrations, string migrationConnectionString, CancellationToken cancellationToken)
+    {
+        if (HasSeparatedRoles)
         {
             // Schema changes belong to the migration role; everything after this point runs as the
             // runtime role, which owns nothing (08 §2.3 layer 5).
-            await MigrateWithRoleAsync(provider, migrationConnectionString, cancellationToken);
+            await MigrateWithRoleAsync(_provider, migrationConnectionString, cancellationToken);
         }
-        else
+        else if (applyMigrations)
         {
-            await db.Database.MigrateAsync(cancellationToken);
+            await Get<FinviaDbContext>().Database.MigrateAsync(cancellationToken);
         }
 
-        harness.OwnerId = Ulid.New();
-        harness.CompanyId = Ulid.New();
+        OwnerId = Ulid.New();
+        CompanyId = Ulid.New();
 
-        await harness.SeedAsync(
-            harness.CompanyId,
-            async () => await harness.Get<CompanyService>().CreateAsync(
-                harness.CompanyId,
+        await SeedAsync(
+            CompanyId,
+            async () => await Get<CompanyService>().CreateAsync(
+                CompanyId,
                 $"TEST-{Guid.NewGuid():N}"[..16],
                 "Test Company",
                 new DateOnly(2026, 4, 1),
-                harness.OwnerId,
+                OwnerId,
                 cancellationToken),
             cancellationToken);
 
-        await harness.Get<UserAccountService>().CreateAsync(
-            harness.OwnerId,
+        await Get<UserAccountService>().CreateAsync(
+            OwnerId,
             $"owner-{Guid.NewGuid():N}"[..18],
             "Owner!Passw0rd",
-            harness.OwnerId,
+            OwnerId,
             cancellationToken);
 
-        await harness.SeedAsync(
-            harness.CompanyId,
+        await SeedAsync(
+            CompanyId,
             async () =>
             {
-                var role = await harness.Get<RoleService>().CreateAsync("owner", Permissions.All, cancellationToken);
-                await harness.Get<RoleService>().AssignAsync(harness.OwnerId, role.RoleId, cancellationToken);
-                await harness.Get<PeriodService>().CreateAsync(
+                var role = await Get<RoleService>().CreateAsync("owner", Permissions.All, cancellationToken);
+                await Get<RoleService>().AssignAsync(OwnerId, role.RoleId, cancellationToken);
+                await Get<PeriodService>().CreateAsync(
                     "2026-27",
                     new DateOnly(2026, 4, 1),
                     new DateOnly(2027, 3, 31),
                     cancellationToken);
             },
             cancellationToken);
-
-        return harness;
     }
 
     /// <summary>Resolves a service from the harness scope.</summary>

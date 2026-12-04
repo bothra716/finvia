@@ -21,6 +21,7 @@ internal static class Program
     private const string SourceDatabase = "finvia_m1_acceptance_source";
     private const string TargetDatabase = "finvia_ag01_verify_m1_acceptance";
     private const string Approval = "I_APPROVE_M1_RECOVERY_ON_NEW_55433_CLUSTER";
+    private const string KernelApproval = "I_APPROVE_M1_KERNEL_ON_NEW_55434_CLUSTER";
 
     private static async Task<int> Main(string[] args)
     {
@@ -30,17 +31,23 @@ internal static class Program
             return 0;
         }
 
-        if (args is [Approval, "create-tls", var identifier, var dataDirectory, var rootPath])
+        if (args is [Approval or KernelApproval, "create-tls", var identifier, var dataDirectory, var rootPath])
         {
             M1ClusterBinding.WriteCertificates(identifier, dataDirectory, rootPath);
             return 0;
         }
 
-        var (database, role, readOnly) = args switch
+        var (database, role, readOnly, port) = args switch
         {
-            [Approval, "migrate"] => (SourceDatabase, "finvia_owner", false),
-            [Approval, "seed"] => (SourceDatabase, "finvia_app", false),
-            [Approval, "audit", _] => (TargetDatabase, "finvia_app", true),
+            [Approval, "migrate"] => (SourceDatabase, "finvia_owner", false, 55433),
+            [Approval, "seed"] => (SourceDatabase, "finvia_app", false, 55433),
+            [Approval, "audit", _] => (TargetDatabase, "finvia_app", true, 55433),
+            [KernelApproval, "migrate", var runId] when Guid.TryParseExact(runId, "N", out var run)
+                && run != Guid.Empty && run.ToString("N") == runId =>
+                ($"finvia_m1_kernel_{runId}", "finvia_owner", false, 55434),
+            [KernelApproval, "migrate-reference", var runId] when Guid.TryParseExact(runId, "N", out var run)
+                && run != Guid.Empty && run.ToString("N") == runId =>
+                ($"finvia_m1_kernel_reference_{runId}", "finvia_owner", false, 55434),
             _ => throw new InvalidOperationException("Use the approved isolated M1 recovery harness."),
         };
 
@@ -48,7 +55,7 @@ internal static class Program
             Environment.GetEnvironmentVariable("FINVIA_M1_EXPECTED_SYSTEM_IDENTIFIER") ?? string.Empty);
         var connection = new NpgsqlConnectionStringBuilder(
             Environment.GetEnvironmentVariable("Finvia__ConnectionString") ?? string.Empty);
-        if (connection.Host != "127.0.0.1" || connection.Port != 55433 || connection.Database != database
+        if (connection.Host != "127.0.0.1" || connection.Port != port || connection.Database != database
             || connection.Username != role || string.IsNullOrEmpty(connection.Password)
             || connection.Pooling || connection.Multiplexing || connection.SslMode != SslMode.VerifyFull
             || connection.GssEncryptionMode != GssEncryptionMode.Disable
@@ -63,13 +70,13 @@ internal static class Program
         services.AddLogging(logging => logging.SetMinimumLevel(LogLevel.Warning));
         services.AddFinviaPersistence(PersistenceProvider.PostgreSql, connection.ConnectionString);
         services.AddDbContext<FinviaDbContext>(options =>
-            options.AddInterceptors(new M1ClusterConnectionGuard(clusterName, database, role, readOnly)));
+            options.AddInterceptors(new M1ClusterConnectionGuard(clusterName, database, role, readOnly, port)));
         services.AddPlatformModule();
         services.AddSecurityModule();
         await using var provider = services.BuildServiceProvider();
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
 
-        if (args[1] == "migrate")
+        if (args[1] is "migrate" or "migrate-reference")
         {
             await provider.MigrateAsync(deadline.Token).ConfigureAwait(false);
             return 0;

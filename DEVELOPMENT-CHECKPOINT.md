@@ -515,6 +515,51 @@ used by the licence jobs. Git currently ignores that path. Actual AAB/APK and IP
 with attribution evidence remains a mandatory native release gate. [Exception policy](scripts/npm-licence-exceptions.json)
 [Policy and regeneration](THIRD-PARTY-NOTICES.md)
 
+## Owner-executed isolated M1 kernel verification
+
+The focused kernel batch finished on 4 December 2026 at 22:49:14 IST on PostgreSQL 18.6 at
+`127.0.0.1:55434`. The owner ran the kernel working changes based on
+`db8937849ec82d87041b1040ec712c818398b6fb`. The retained TRX verifies **5/5 expected tests
+passed**, with zero failures, errors or skips. The five tests cover audited authorization
+denial, the EF company filter and write guard, restricted-runtime direct SQL isolation,
+effective-dated parameter resolution, and full command rollback after a real audit insert
+constraint failure. The rollback check includes the prior audit history, chain head,
+checkpoint, outbox and idempotency state. [Test results](artifacts/postgres/20261204T171914Z-m1-kernel-9bc0a7ea9ddf46c38caa185f979dfb6a/kernel.trx)
+[Kernel tests](tests/Finvia.IntegrationTests/M1KernelVerificationTests.cs)
+
+Copilot's first NO-GO identified insufficient proof of cluster identity and freshness. The
+launcher now binds the control-file identifier to a per-run TLS authority, checks it in
+administrative sessions, and seals the run and database identity before granting runtime
+`CONNECT`. The follow-up NO-GO identified incomplete schema checks. An independent five-migration
+reference supplies the full catalog comparison, which is checked again inside admission.
+The first live attempt then failed admission because PostgreSQL gave `PUBLIC` execute access to
+`pg_control_system()`. Kernel provisioning now revokes that grant as `postgres` in the
+disposable target and retains the effective-privilege check. The launcher reports allowlisted
+failure codes. The subsequent owner run passed. [Launcher](tests/Test-FinviaPostgresM1Recovery.ps1)
+[Admission](tests/FinviaPostgresM1KernelAdmission.sql)
+
+The owner completion marker records system identifier `7715499541062493056` and run
+`9bc0a7ea9ddf46c38caa185f979dfb6a`. The public CA name matches the system identifier,
+the retained log confirms the endpoint, and the single-batch claim falls within the TRX
+interval. The marker and passing guarded tests corroborate admission. A standalone receipt
+or raw provisioning row was unavailable. The TRX and public CA were copied create-only and
+rehash-verified under `artifacts/postgres/20261204T171914Z-m1-kernel-9bc0a7ea9ddf46c38caa185f979dfb6a`. The summary records the source and limits of the evidence.
+[Verification summary](artifacts/postgres/20261204T171914Z-m1-kernel-9bc0a7ea9ddf46c38caa185f979dfb6a/kernel-summary.json)
+
+```text
+kernel.trx           cc0bb9c08e1406a32b86d58ea964f5abdad26722cd231aa723f14136651010a7
+cluster-ca.pem       b9dab9af53add8551665934c262f987af89187e0d4a509c90b7a40ff8b6906ae
+kernel-summary.json  fe378de3385bf51afd412acd89d2b2f3ab90b0a6b6e07a0e039f238a19ecac19
+```
+
+The earlier in-memory SQLite run passed the focused raw-read, trigger and audit-rollback
+cases. Under AD-16, SQLite isolation combines application scoping, composite keys and
+cross-company parent triggers. Raw SQL can read rows across companies and make structurally
+valid writes within the local file. Direct reads require a company predicate, and the
+trigger cases verify rejection of mismatched parent references even with foreign keys
+disabled. PostgreSQL adds row-level security for the restricted runtime role.
+[08 §2.1–2.5 AD-16](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md#25-sqlite-where-there-is-no-rls)
+
 ## Remaining M1 acceptance checklist
 
 The successful round trip establishes the current PostgreSQL checksum and guarded-restore result
@@ -546,19 +591,13 @@ definitions and the roadmap governs milestone sequencing. Formal M1 acceptance a
 - Supply the approved shared licence allowlist to the clean hosted checkout and retain the
   hosted npm licence and notice outcome. Verify attribution against actual AAB/APK and IPA
   release artifacts before any native release. [08 §6.1–6.4, AD-20](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md#64-enforcement)
-- Attach the named tests to the M1 exit and definition of done. Use existing build and TRX evidence
-  to map the `PingCommand` replay, valid audit chain, audited denial, two-company filter and
-  direct-SQL isolation, effective-date resolution and equivalent SQLite/PostgreSQL behaviour.
-  Record M1 requirement IDs, applicable coverage floors and the owner-runnable demo. The aggregate
-  count alone leaves the per-requirement mapping open. [07 §0.4, §2 M1, §4, §7.3, §12](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
+- Complete formal traceability to the M1 exit and definition of done. Use the retained
+  conformance and focused kernel evidence for the named dual-provider checks, including the
+  forced audit-write rollback. Enforce the applicable coverage floors and retain the results
+  and owner-runnable demo. [07 §0.4, §2 M1, §4, §7.3, §12](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
   [08 §2.4–2.5, §5.2 AG-04](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
-- Verify kernel audit atomicity on both providers. The PostgreSQL failed-command test exercises a
-  period refusal and verifies rollback of the audit, outbox and idempotency effects. Attach evidence
-  for a forced audit-write failure on the M1 command path, adding the case if it is missing.
-  Assert that the mutation and mandatory records roll back together. The posted-voucher and
-  process-kill durability matrices retain their later delivery scope. [01 §5.1 REQ-PLT-013, §6.1 NFR-INT-03/05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
-  [02 §7.1–7.2, §10.6](docs/phase3-architecture/02-SYSTEM-ARCHITECTURE.md)
-  [Existing PostgreSQL rollback test](tests/Finvia.IntegrationTests/PostgresRuntimeTests.cs)
+  [Focused kernel evidence](#owner-executed-isolated-m1-kernel-verification)
+  [01 §5.1 REQ-PLT-013, §6.1 NFR-INT-03/05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
 - Record populated prior-version migration and restore-path evidence for the supported versions.
   The older post-hoc recovery and the disposable rollback to an empty model remain separate
   results. Reuse passing evidence where it covers the seeded upgrade, corruption refusal and
