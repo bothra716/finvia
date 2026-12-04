@@ -1,0 +1,127 @@
+{
+  "schemaVersion": 1,
+  "application": "mobile",
+  "approval": "Owner-authorized AD-20 technical exceptions for these exact host-side build uses on 4 December 2026 (IST).",
+  "evidence": "Installed licence files matched the published npm archives byte-for-byte after verifying archive SHA-512 against the mobile lockfile. The reviewed packages were absent from both JavaScript exports.",
+  "exceptions": [
+    {
+      "name": "argparse",
+      "version": "2.0.1",
+      "spdx": "Python-2.0",
+      "integrity": "sha512-8+9WqebbFzpX9OR+Wa6O29asIogeRMzcGtAINdpMHHyAg10f05aSFVBbcEqGf/PXw1EjAZ+q2/bEBg3DvurK3Q==",
+      "licenceFile": "LICENSE",
+      "licenceSha256": "de4d1f2d2ad5ad0cfd1657a106476b31cb5db5ef9d1ff842b237c0c81f0c8a23",
+      "lockedPath": "node_modules/argparse",
+      "approvedUse": "host-build-tooling",
+      "rationale": "Expo Xcode log tooling brings in the js-yaml command-line parser as a host dependency.",
+      "obligations": [
+        "Retain the applicable historical terms, copyright and permission notices, including required notices in supporting documentation, when sharing copies.",
+        "Include a brief change summary when distributing a derivative as required by the terms. The licence has no express patent grant."
+      ],
+      "upstream": {
+        "tarball": "https://registry.npmjs.org/argparse/-/argparse-2.0.1.tgz",
+        "repository": "https://github.com/nodeca/argparse",
+        "licence": "https://docs.python.org/3/license.html"
+      }
+    },
+    {
+      "name": "caniuse-lite",
+      "version": "1.0.30001829",
+      "spdx": "CC-BY-4.0",
+      "integrity": "sha512-FeVvlaVr3r+cdHIYXyZhtVkqroSYjYaoNxItxQNjusurUE+IqODawDsbzk02HJgi2RdKiaGGFm+EKbXku+yITg==",
+      "licenceFile": "LICENSE",
+      "licenceSha256": "fd3a263fe19ed8faa9068b43abaebafc02c77897b0c6fc09abc04bb592e5f16e",
+      "lockedPath": "node_modules/caniuse-lite",
+      "approvedUse": "host-build-data",
+      "rationale": "Expo Metro and React Native codegen use the Browserslist dataset to select build targets.",
+      "obligations": [
+        "If licensed data is shared, preserve creator and copyright attribution, licence and disclaimer references, and a source link where reasonably practicable. Identify changes and retain prior change indications.",
+        "Respect the restrictions on downstream terms and effective technical measures. Patent and trademark rights are excluded. Database rights may apply. Shipping data or an adaptation requires separate review."
+      ],
+      "upstream": {
+        "tarball": "https://registry.npmjs.org/caniuse-lite/-/caniuse-lite-1.0.30001829.tgz",
+        "repository": "https://github.com/browserslist/caniuse-lite",
+        "licence": "https://creativecommons.org/licenses/by/4.0/legalcode"
+      }
+    },
+    {
+      "name": "graceful-fs",
+      "version": "4.2.12",
+      "spdx": "BlueOak-1.0.0",
+      "integrity": "sha512-iuyGF2E4oafQfPsRrG2wtY2ILupMhvtdrhzrxB+0VcjsPpSPttpfYdjnGFGsTi5MaJFjI1jOKHPQ6UTbTj9TAw==",
+      "licenceFile": "LICENSE.md",
+      "licenceSha256": "8a1af140fdfbf5afd3df27f7e662f989c5b963a300020dfafce42033cae9e004",
+      "lockedPath": "node_modules/graceful-fs",
+      "approvedUse": "host-build-tooling",
+      "rationale": "Metro, its file crawler and Jest utilities use it for host filesystem operations.",
+      "obligations": [
+        "Provide every recipient of any copy or part, including modified copies, with the licence text or its canonical link.",
+        "The licence grants contributors’ licensable patent claims. After written notice of a notice violation, take all practical steps to comply within 30 days."
+      ],
+      "upstream": {
+        "tarball": "https://registry.npmjs.org/graceful-fs/-/graceful-fs-4.2.12.tgz",
+        "repository": "https://github.com/isaacs/node-graceful-fs",
+        "licence": "https://blueoakcouncil.org/license/1.0.0"
+      }
+    },
+    {
+      "name": "jsc-safe-url",
+      "version": "0.2.4",
+      "spdx": "0BSD",
+      "integrity": "sha512-0wM3YBWtYePOjfyXQH5MWQ8H7sdk5EXSwZvmSLKk2RboVQ2Bu239jycHDz5J/8Blf3K0Qnoy2b6xD+z10MFB+Q==",
+      "licenceFile": "LICENSE",
+      "licenceSha256": "096ff3c9ceea6df46491b0d04e4a9dca7b4be87b1b7f0b7c08a8aea08a0ffb40",
+      "lockedPath": "node_modules/jsc-safe-url",
+      "approvedUse": "host-build-tooling",
+      "rationale": "Expo and React Native use it in Metro's host URL and bundle serializers.",
+      "obligations": [
+        "The installed Zero-Clause BSD text imposes no notice retention or attribution condition and contains no express patent grant. Retain the reviewed upstream text for build provenance."
+      ],
+      "upstream": {
+        "tarball": "https://registry.npmjs.org/jsc-safe-url/-/jsc-safe-url-0.2.4.tgz",
+        "repository": "https://github.com/robhogan/jsc-safe-url",
+        "licence": "https://spdx.org/licenses/0BSD.html"
+      }
+    },
+    {
+      "name": "minimatch",
+      "version": "10.2.6",
+      "spdx": "BlueOak-1.0.0",
+      "integrity": "sha512-vpLQEs+VLCr1nU0BXS07maYoFwlDAH0gngQuuttxIwutDFEMHq2blX+8vpgxDdK3J1PwjCJiep77OitTZ4Ll1A==",
+      "licenceFile": "LICENSE.md",
+      "licenceSha256": "2c7c5d22ed5a8ee968c64757710979afcd77438c48b4a265b94e615babd8a901",
+      "lockedPath": "node_modules/minimatch",
+      "approvedUse": "host-build-tooling",
+      "rationale": "Expo fingerprinting uses it for host-side path matching.",
+      "obligations": [
+        "Provide every recipient of any copy or part, including modified copies, with the licence text or its canonical link.",
+        "The licence grants contributors’ licensable patent claims. After written notice of a notice violation, take all practical steps to comply within 30 days."
+      ],
+      "upstream": {
+        "tarball": "https://registry.npmjs.org/minimatch/-/minimatch-10.2.6.tgz",
+        "repository": "https://github.com/isaacs/minimatch",
+        "licence": "https://blueoakcouncil.org/license/1.0.0"
+      }
+    },
+    {
+      "name": "sax",
+      "version": "1.6.1",
+      "spdx": "BlueOak-1.0.0",
+      "integrity": "sha512-42tBVwLWnaQvW5zc4HbZrTuWccECCZfBi92FDuwtqxasH+JbPB3/FOKb1m222K42R4WxuxzzMsTswfzgtSu64Q==",
+      "licenceFile": "LICENSE.md",
+      "licenceSha256": "8a1af140fdfbf5afd3df27f7e662f989c5b963a300020dfafce42033cae9e004",
+      "lockedPath": "node_modules/sax",
+      "approvedUse": "host-build-tooling",
+      "rationale": "Expo config plugins reach the XML parser through xml2js during native project preparation.",
+      "obligations": [
+        "Provide every recipient of any copy or part, including modified copies, with the licence text or its canonical link.",
+        "The licence grants contributors’ licensable patent claims. After written notice of a notice violation, take all practical steps to comply within 30 days."
+      ],
+      "upstream": {
+        "tarball": "https://registry.npmjs.org/sax/-/sax-1.6.1.tgz",
+        "repository": "https://github.com/isaacs/sax-js",
+        "licence": "https://blueoakcouncil.org/license/1.0.0"
+      }
+    }
+  ]
+}

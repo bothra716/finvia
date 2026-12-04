@@ -254,20 +254,34 @@ their source SHA-256. GitHub Actions execution remains pending.
 [Preserved summary](artifacts/postgres/20261203T200543Z-m1-recovery-828dfca969db4042b8c729c7e16e739a/recovery-summary.json)
 [Checkpoint and evidence hashes](DEVELOPMENT-CHECKPOINT.md#owner-executed-isolated-m1-recovery-evidence)
 
+**npm licence enforcement on 4 December 2026 (IST).** Local verification passed for 70 web and
+475 mobile lock entries, including six owner-authorised mobile host-only exceptions. Notices
+matched five web packages and 23 mobile JavaScript packages. The latest focused Node run passed
+67/67 with zero skips. Both lock graphs passed npm range checks, and notice regeneration was
+byte-identical. The web build and mobile typecheck passed. A fresh Windows export exited zero in
+7.93 seconds. Independent verification matched the trusted receipt against all five files and
+validated the Expo hashes, debug IDs and executable-token coverage. Copilot independently returned
+**GO** to commit with zero blocking defects and confirmed **67/67** regressions passing.
+Hosted CI still needs the approved `build/licence-allowlist.json`, which Git currently ignores.
+Inspection and attribution of the actual AAB/APK and IPA remain mandatory before native release.
+[Findings and counts](DEVELOPMENT-CHECKPOINT.md#m1-npm-licence-and-notice-verification)
+[Policy and regeneration](THIRD-PARTY-NOTICES.md)
+
 ### 8.3 M1 exit criteria
 
 The owner results establish live PostgreSQL checksum and security equivalence and conformance
 for the tested revision. Formal M1 closure requires the remaining evidence and decisions below.
 
-- **Implementation required** for the supported-profile backup/restore CI gate and outstanding
-  web/mobile licence and notice enforcement. The production backup contract also requires the
+- **Implementation required** for the supported-profile backup/restore CI gate. The production
+  backup contract also requires the
   company-DEK envelope, key identifier and signed manifest. Resolve the scope of that contract
   against the 4.1 backup obligations and M13 hardening schedule. [01 §4.6, §6.2 NFR-DAT-05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
   [08 §6.4](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
   [02 §10.1, §10.4–10.5](docs/phase3-architecture/02-SYSTEM-ARCHITECTURE.md)
   [06 §8.1–8.3](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md)
 - **Verification required** for the named, dual-provider M1 exit, remaining kernel audit failure
-  cases, and supported-version migration and recovery evidence.
+  cases, supported-version migration and recovery evidence, and the hosted npm licence and notice
+  gate.
   [07 §0.4, §2 M1, §12](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
   [01 §6.1–6.2](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
   [06 §5.4, §8.3, §8.7](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md)

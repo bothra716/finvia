@@ -174,7 +174,7 @@ jobs:
           --filter "FullyQualifiedName~Postgres"
 
   web:
-    name: typecheck · build
+    name: typecheck · build · licences and notices
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -191,7 +191,10 @@ jobs:
           cache-dependency-path: web/package-lock.json
 
       - name: Install (lock file is authoritative)
-        run: npm ci
+        run: npm ci --ignore-scripts
+
+      - name: Licence and notice regression tests
+        run: node --test ../tests/npm-licences.test.mjs
 
       - name: Typecheck
         run: npm run typecheck
@@ -199,9 +202,15 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Verify npm licences and include bundle notices
+        run: |
+          node ../scripts/npm-licences.mjs verify web && cp THIRD-PARTY-NOTICES.md dist/THIRD-PARTY-NOTICES.md
+
   mobile:
-    name: typecheck
+    name: typecheck · licences and notices
     runs-on: ubuntu-latest
+    env:
+      FINVIA_MOBILE_EXPORT_NAME: finvia-mobile-notices-${{ github.run_id }}-${{ github.run_attempt }}
     defaults:
       run:
         working-directory: mobile
@@ -217,7 +226,33 @@ jobs:
           cache-dependency-path: mobile/package-lock.json
 
       - name: Install (lock file is authoritative)
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Typecheck
         run: npm run typecheck
+
+      - name: Verify the full mobile npm lockfile
+        run: node ../scripts/npm-licences.mjs audit mobile
+
+      - name: Metro export regression tests
+        run: node --test ../tests/export-mobile-notice-bundles.test.mjs
+
+      - name: Export Android and iOS JavaScript for notice verification
+        id: metro
+        timeout-minutes: 10
+        run: |
+          if ! export_log=$(node ../scripts/export-mobile-notice-bundles.mjs "$RUNNER_TEMP/$FINVIA_MOBILE_EXPORT_NAME"); then
+            printf '%s\n' "$export_log"
+            exit 1
+          fi
+          printf '%s\n' "$export_log"
+          receipt=$(sed -n 's/^EXPO_EXPORT_RECEIPT_SHA256=//p' <<<"$export_log")
+          [[ "$receipt" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          printf 'receipt=%s\n' "$receipt" >> "$GITHUB_OUTPUT"
+
+      - name: Verify npm licences and include bundle notices
+        env:
+          FINVIA_EXPO_RECEIPT_SHA256: ${{ steps.metro.outputs.receipt }}
+        run: |
+          bundle="$RUNNER_TEMP/$FINVIA_MOBILE_EXPORT_NAME/bundle"
+          node ../scripts/npm-licences.mjs verify mobile "$bundle" "$FINVIA_EXPO_RECEIPT_SHA256" && cp THIRD-PARTY-NOTICES.md "$bundle/THIRD-PARTY-NOTICES.md"

@@ -480,6 +480,41 @@ The pinned GitHub Actions workflow still needs a run on its configured disposabl
 runner. Per-supported-profile CI assurance and formal M1 acceptance remain open.
 [Manual recovery workflow](.github/workflows/postgres-m1-recovery.yml)
 
+## M1 npm licence and notice verification
+
+On 4 December 2026 (IST), the full web and mobile AD-20 gates passed locally. Web scanned
+**70 entries** (7 direct, 63 transitive, 67 development-only by npm) and verified **5 bundled
+package notices**, including Vite and Rolldown runtime code. Mobile scanned **475 entries**
+(5 direct, 470 transitive, 448 unique package
+versions), including 3 `devOptional` entries, and verified **23 bundled package notices** across
+the Android and iOS JavaScript outputs.
+
+The owner authorised these exact packages for host-side build tooling or build-time data. All
+six passed the locked identity and installed licence hash checks and were absent from both bundles.
+
+- `argparse@2.0.1` — `Python-2.0`.
+- `caniuse-lite@1.0.30001829` — `CC-BY-4.0`.
+- `graceful-fs@4.2.12`, `minimatch@10.2.6`, `sax@1.6.1` — `BlueOak-1.0.0`.
+- `jsc-safe-url@0.2.4` — `0BSD`.
+
+The earlier AD-20 review recorded **51/51** focused Node tests and a bounded Windows export in
+**12.4 seconds**. The prior focused NuGet licence result was **4/4**.
+
+The follow-up review corrections passed **67/67** focused Node tests (34 licence and 33 export)
+with zero failures or skips.
+Both lock graphs satisfied the declared ranges, the six exceptions passed their identity and
+licence checks, and the web build and mobile typecheck passed. A fresh Windows export of Android
+and iOS exited **0** in **7.93 seconds**. Independent verification checked the export receipt and
+all five published files by SHA-256, the Expo filename hashes and debug IDs, and executable-token
+coverage in both maps. Notice regeneration reproduced both repository files byte for byte.
+Copilot independently returned **GO** for committing AD-20 with zero blocking defects and
+confirmed the **67/67** regression result.
+
+Hosted CI execution is pending. A clean checkout needs the approved `build/licence-allowlist.json`
+used by the licence jobs. Git currently ignores that path. Actual AAB/APK and IPA inspection
+with attribution evidence remains a mandatory native release gate. [Exception policy](scripts/npm-licence-exceptions.json)
+[Policy and regeneration](THIRD-PARTY-NOTICES.md)
+
 ## Remaining M1 acceptance checklist
 
 The successful round trip establishes the current PostgreSQL checksum and guarded-restore result
@@ -497,10 +532,6 @@ definitions and the roadmap governs milestone sequencing. Formal M1 acceptance a
   [01 §6.2 NFR-DAT-05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
   [03 §19.3](docs/phase3-architecture/03-DATABASE-DESIGN.md)
   [Manual recovery workflow](.github/workflows/postgres-m1-recovery.yml)
-- Finish the dependency licence and notice gate for the web and mobile dependencies. The resolved
-  NuGet graph has `LicenseAllowlistTests`. The broader gate checks the SBOM licence allowlist,
-  transitive denials and notice freshness. [08 §6.1–6.4, AD-20](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md#64-enforcement)
-  [Project handover §7.4](PROJECT-HANDOVER.md)
 - Encrypted production backup acceptance requires the company-DEK envelope, key-identifier
   metadata and signed manifest verification. The checkpoint workflow streams a custom-format dump
   and produces a checksum manifest, which establishes integrity for the trusted local test bundle.
@@ -512,6 +543,9 @@ definitions and the roadmap governs milestone sequencing. Formal M1 acceptance a
 
 ### Verification required
 
+- Supply the approved shared licence allowlist to the clean hosted checkout and retain the
+  hosted npm licence and notice outcome. Verify attribution against actual AAB/APK and IPA
+  release artifacts before any native release. [08 §6.1–6.4, AD-20](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md#64-enforcement)
 - Attach the named tests to the M1 exit and definition of done. Use existing build and TRX evidence
   to map the `PingCommand` replay, valid audit chain, audited denial, two-company filter and
   direct-SQL isolation, effective-date resolution and equivalent SQLite/PostgreSQL behaviour.
