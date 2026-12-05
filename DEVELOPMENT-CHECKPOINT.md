@@ -267,9 +267,9 @@ script. It has not been executed either.
 - **Target**: `finvia_restore_check` (preserved 3-migration snapshot restored from `artifacts/backup/finvia_test-20261201T073657Z.dump`), verified read-only via [verify-historical-audit.ps1](scripts/verify-historical-audit.ps1).
 - **Evidence**: `artifacts/audit-verification/20261201T154938Z/` (`counts.txt`, `summary.log`, `details.log`).
 - **Observed counts**: `TotalCompanies=112`, `StrictValid=75`, `HistoricalCompatible=29`, `Invalid=8`, `ExecutionErrors=0`, `TotalVerifiedValidEntries=35`, `TotalInvalidEntries=12`, `TotalObservedEntries=47`, `ExpectedAuditEntries=47`, `EntryCountReconciled=True`.
-- **Reconciliation vs integrity**: Entry-count reconciliation succeeded (**47/47** entries accounted for), while **8 historical test-evidence companies** failed integrity verification (and the verifier rightly exited `1` fail-closed):
-  - **2 companies** (`01M8R0K9225XQA82Q6K04A1K84`, `01M8R2NA4JGYYADS30XYRX5E2B`, 1 entry each, `first_broken=2`): confirmed deliberate chain truncation test (`A_checkpoint_detects_truncation_of_the_chain_on_postgresql`).
-  - **5 companies** (`01M8R0KB347QAKJNQQT91G12PJ`, `01M8R1MBJSZWTSJHXFA2EGSMDJ`, `01M8R2NBFSZ1EP3FMQZRZN6GMN`, `01M8R3WW5G7R0Q9T7BSQR3W5D5`, `01M8R4G1K659YYPK81MFS0R6ZK`, 2 entries each, `first_broken=99`): confirmed deliberate forged-entry test (`A_forged_audit_entry_breaks_the_chain_on_postgresql`).
+- **Reconciliation and integrity**: Entry-count reconciliation succeeded (**47/47** entries accounted for). The verifier exited `1` after **8 companies in the historical snapshot** failed integrity verification.
+  - **2 companies** (`01M8R0K9225XQA82Q6K04A1K84`, `01M8R2NA4JGYYADS30XYRX5E2B`, 1 entry each, `first_broken=2`) match the truncation pattern in `A_checkpoint_detects_truncation_of_the_chain_on_postgresql`. Direct fixture attribution is unproven.
+  - **5 companies** (`01M8R0KB347QAKJNQQT91G12PJ`, `01M8R1MBJSZWTSJHXFA2EGSMDJ`, `01M8R2NBFSZ1EP3FMQZRZN6GMN`, `01M8R3WW5G7R0Q9T7BSQR3W5D5`, `01M8R4G1K659YYPK81MFS0R6ZK`, 2 entries each, `first_broken=99`) match the forged-entry pattern in `A_forged_audit_entry_breaks_the_chain_on_postgresql`. Direct fixture attribution is unproven.
   - **1 company** (`01M8R1M740A1P7BHSJ5SWMFNZS`, 0 entries, `first_broken=0`): administrator read-only SQL confirmed `Audit entries: 0`, `HeadSeq: 1`, `HeadHash: 06b1c6b9add6aafb350bd2ad6b2d72166a0c0a416fd193de32e7d99574090c45`, `Checkpoints: 0`; the verifier correctly rejects this orphaned chain head (historical origin unconfirmed).
 - `finvia_restore_check` is preserved unchanged as historical test evidence, not a clean production database.
 
@@ -510,8 +510,8 @@ coverage in both maps. Notice regeneration reproduced both repository files byte
 Copilot independently returned **GO** for committing AD-20 with zero blocking defects and
 confirmed the **67/67** regression result.
 
-Hosted CI execution is pending. A clean checkout needs the approved `build/licence-allowlist.json`
-used by the licence jobs. Git currently ignores that path. Actual AAB/APK and IPA inspection
+Hosted CI execution is pending. The approved `build/licence-allowlist.json` is tracked and
+available to the licence jobs in a clean checkout. Actual AAB/APK and IPA inspection
 with attribution evidence remains a mandatory native release gate. [Exception policy](scripts/npm-licence-exceptions.json)
 [Policy and regeneration](THIRD-PARTY-NOTICES.md)
 
@@ -560,6 +560,59 @@ trigger cases verify rejection of mismatched parent references even with foreign
 disabled. PostgreSQL adds row-level security for the restricted runtime role.
 [08 §2.1–2.5 AD-16](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md#25-sqlite-where-there-is-no-rls)
 
+## Consolidated M1 closure candidate on 5 December 2026
+
+The baseline was `310a6db42b531517e52e694c90f9495d9cafc9da`, with a clean tracked tree and
+index. Five SQLite prior versions passed populated forward migration and verified
+snapshot restore followed by upgrade. Two failure cases proved rollback and retry.
+PostgreSQL SQL generation verified the corrected owner backfill under FORCE RLS with
+connections prohibited. The isolated owner procedure prepares four direct PostgreSQL
+upgrades, four rollback cases and one guarded 3→5 recovery. The existing 5-profile proof
+and conformance evidence retain their original revisions and scope.
+
+The focused Release run passed 112/112 instrumented tests with zero failures or skips,
+including all 13 populated migration and restore cases. Three further backup regressions
+passed, including both PostgreSQL mocks after a Windows run with the required ACL access.
+The credential-free PowerShell checks passed 15/15. The Kernel line floor passed at
+211/258 (81.78%) after two focused precision
+regressions. Platform 92.79%, Security 91.35%, shared Persistence 75.12%, and
+PingCommandHandler 100% met their local floors. CI enforcement and both PostgreSQL
+profile selections were prepared. Copilot's limited GO for separately authorized isolated
+verification covered this earlier candidate. Formal M1 acceptance received a NO-GO.
+
+### Consolidated review remediation
+
+The original PostgreSQL session-family migration is back at its baseline SQL. Profile 6 adds
+a data-only forward repair for databases that previously recorded it and retained empty family
+IDs. One owner transaction locks the table, checks and restores FORCE RLS, preserves known
+family links and prior revocation times, and retires unrevoked tokens for affected company/user
+pairs. An ambiguous replacement ID aborts the transaction. The restored fixture verifies refusal
+of retired tokens and continued replay revocation on a preserved family.
+
+The six-profile procedure checks exact migration histories and catalogs, five populated direct
+upgrades, six rollback and retry cases, and six guarded restore paths. Each retains its
+same-run hashes, role and schema evidence, and two strict audit results. Local live verification
+of the remediation requires independent review and new owner authorization. Hosted execution
+remains pending. [Profile support and owner procedure](docs/phase4-development/M1-ACCEPTANCE.md#owner-procedure)
+
+Offline, the Release fixture and test projects built. The remediation passed 112/112 instrumented
+cases and three focused backup and restore cases, with zero final failures or skips. Two Windows
+ACL mocks passed after rerunning with access to their required temporary directory ACLs.
+All five line floors passed, including Kernel 211/258 (81.78%). Windows PowerShell 5.1 passed
+48 closure checks, the kernel checks including 9 schema drift cases and 15 diagnostic paths,
+and the recovery identity checks. The 244/244 conformance, original 627/630 strict sweep,
+five-migration clean recovery and 5/5 kernel receipts retain their recorded scopes.
+[Remediation local checks](artifacts/m1-closure/20261205-remediation-8f48aed426f54e3c89f6bc4e3022f643)
+
+### Owner-executed final local regression (6 December 2026 IST)
+
+On the reviewed M1 closure candidate (baseline `310a6db42b531517e52e694c90f9495d9cafc9da`, unchanged implementation and locked dependencies), the owner completed the final local offline regression in two verified stages:
+
+- **Stage 1 (`C:\Users\mukes\AppData\Local\Temp\finvia-m1-final-65b62b587c03406cb7904814491a4d41`)**: Release solution build, all three offline PowerShell suites, 145/145 selected .NET tests (`Arch=30`, `BackupRegressions=3`, `Integration=54`, `Unit=51`, `Api=7`; 0 failures, 0 skips), `FINVIA_M1_COVERAGE_PASSED` across all five thresholds (`Kernel` 81.78%, `Platform` 92.79%, `Security` 91.35%, `Persistence` 75.12%, `PingCommandHandler` 100.00%), 67/67 JavaScript tests, web typecheck/build/licensing, and mobile typecheck/dependency audit.
+- **Stage 2 (`C:\Users\mukes\AppData\Local\Temp\finvia-m1-mobile-2f9a031a3134420282e4455f14a7516d`)**: resumed Expo export (`@expo/cli` `58.1.22`, exit code 0, Android and iOS bundles), `export-complete` receipt SHA-256 `f0f797642e994871b9b29c949a6fabff04f50a37b775ec78f8937ab42d155a28`, `npm-licences.mjs verify mobile` (475 locked entries, 6 host-only exceptions, 23 bundled package notices), and `FINVIA_M1_MOBILE_NOTICE_VERIFICATION_PASSED`.
+
+Combined with the retained six-profile PostgreSQL recovery evidence (`C:\Users\mukes\fvtest\e3431eda107a`), local technical acceptance is complete; historical audit anomaly dispositions remain preserved under `AD-29`, and hosted CI acceptance, formal M1 closure, and M13 production readiness remain distinct and open. [M1 acceptance record](docs/phase4-development/M1-ACCEPTANCE.md#closure-checklist-and-decisions)
+
 ## Remaining M1 acceptance checklist
 
 The successful round trip establishes the current PostgreSQL checksum and guarded-restore result
@@ -571,12 +624,6 @@ definitions and the roadmap governs milestone sequencing. Formal M1 acceptance a
 
 ### Implementation required
 
-- Enforce the per-supported-profile backup/restore checksum check in CI from increment 4.1.
-  Run the pinned current-profile PostgreSQL job and retain its outputs. Complete the remaining
-  supported-profile coverage, including SQLite.
-  [01 §6.2 NFR-DAT-05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
-  [03 §19.3](docs/phase3-architecture/03-DATABASE-DESIGN.md)
-  [Manual recovery workflow](.github/workflows/postgres-m1-recovery.yml)
 - Encrypted production backup acceptance requires the company-DEK envelope, key-identifier
   metadata and signed manifest verification. The checkpoint workflow streams a custom-format dump
   and produces a checksum manifest, which establishes integrity for the trusted local test bundle.
@@ -588,20 +635,21 @@ definitions and the roadmap governs milestone sequencing. Formal M1 acceptance a
 
 ### Verification required
 
-- Supply the approved shared licence allowlist to the clean hosted checkout and retain the
-  hosted npm licence and notice outcome. Verify attribution against actual AAB/APK and IPA
+- Retain the hosted npm licence and notice outcome from a clean checkout with the tracked
+  allowlist. Verify attribution against actual AAB/APK and IPA
   release artifacts before any native release. [08 §6.1–6.4, AD-20](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md#64-enforcement)
-- Complete formal traceability to the M1 exit and definition of done. Use the retained
-  conformance and focused kernel evidence for the named dual-provider checks, including the
-  forced audit-write rollback. Enforce the applicable coverage floors and retain the results
-  and owner-runnable demo. [07 §0.4, §2 M1, §4, §7.3, §12](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
+- Review and approve the [formal traceability and naming transition](docs/phase4-development/M1-ACCEPTANCE.md#requirements-traceability).
+  Retain the hosted coverage gate result and complete the owner procedure. The retained
+  dual-provider kernel checks include forced audit-write rollback. [07 §0.4, §2 M1, §4, §7.3, §12](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
   [08 §2.4–2.5, §5.2 AG-04](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
   [Focused kernel evidence](#owner-executed-isolated-m1-kernel-verification)
   [01 §5.1 REQ-PLT-013, §6.1 NFR-INT-03/05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
-- Record populated prior-version migration and restore-path evidence for the supported versions.
-  The older post-hoc recovery and the disposable rollback to an empty model remain separate
-  results. Reuse passing evidence where it covers the seeded upgrade, corruption refusal and
-  failed or interrupted restore containment criteria. [01 §5.13 REQ-DMG-001/002, §6.2 NFR-DAT-03/04/05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
+- Record the authorized six-profile live PostgreSQL result and hosted `current` and
+  `populated-prior` dispatch results. SQLite's five prior profiles passed offline. Earlier
+  post-hoc recovery and empty-model rollback establish separate assertions. Physical restore
+  interruption and production snapshot rollback remain open where required.
+  [Manual recovery workflow](.github/workflows/postgres-m1-recovery.yml)
+  [01 §5.13 REQ-DMG-001/002, §6.2 NFR-DAT-03/04/05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
   [03 §19.1–19.3](docs/phase3-architecture/03-DATABASE-DESIGN.md)
   [06 §8.3, §8.5, §8.7 AC-SEC-13/16/17](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md)
 - For protected production backups, verify refusal without the required credential, signature
@@ -616,8 +664,8 @@ definitions and the roadmap governs milestone sequencing. Formal M1 acceptance a
   approve the scope of the separate clean recovery evidence.
   [Restored audit-chain continuity](#restored-audit-chain-continuity)
 - Resolve the separate historical audit disposition for `finvia_restore_check`. Its report
-  reconciled 47/47 entries and rejected eight chains. Seven failures came from deliberate tests
-  and the orphaned head remains unexplained. Retain the protected snapshot as historical test evidence with failed
+  reconciled 47/47 entries and rejected eight chains. Seven match historical corruption patterns,
+  with direct fixture attribution unproven. The orphaned head remains unexplained. Retain the protected snapshot as historical test evidence with failed
   integrity verification. Record its exclusion from clean acceptance and decide whether the
   orphan's origin needs further investigation.
   [Existing historical reconciliation](#historical-audit-reconciliation-ca9f63d)

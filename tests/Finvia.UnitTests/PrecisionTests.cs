@@ -100,4 +100,40 @@ public sealed class PrecisionTests
         Assert.Equal("3.0000", money.ToString());
         Assert.Equal("3.0000", quantity.ToString());
     }
+
+    [Fact]
+    [Trait("Decision", "AD-15")]
+    public void AD_15_quantity_adjustment_preserves_one_minor_unit_at_the_portable_limit()
+    {
+        var opening = Qty4.FromDecimal(922_337_203_685_477.5807m);
+        var correction = Qty4.FromDecimal(-0.0001m);
+        var adjusted = opening + correction;
+        var reversed = adjusted - correction;
+
+        Assert.True(correction.IsNegative);
+        Assert.True(adjusted < opening);
+        Assert.True(opening > adjusted);
+        Assert.Equal(922_337_203_685_477.5806m, adjusted.Quantity);
+        Assert.True((reversed - opening).IsZero);
+        Assert.Equal(Qty4.Zero, reversed - opening);
+        Assert.Equal(new[] { adjusted, opening }, new HashSet<Qty4> { opening, adjusted, reversed }.Order());
+    }
+
+    [Fact]
+    [Trait("Decision", "AD-18")]
+    public void AD_18_rate_thresholds_round_and_group_exactly_on_both_sides_of_zero()
+    {
+        var positive = Rate6.FromDecimal(0.0000005m);
+        var negative = Rate6.FromDecimal(-0.0000005m);
+        var belowHalf = Rate6.FromDecimal(0.00000049m);
+        var boundary = Rate6.FromMicroUnits(1);
+
+        Assert.True(belowHalf.IsZero);
+        Assert.Equal(Rate6.Zero, belowHalf);
+        Assert.True(negative < belowHalf);
+        Assert.True(positive >= boundary);
+        Assert.True(positive <= boundary);
+        Assert.Equal(-1, negative.MicroUnits);
+        Assert.Equal(new[] { negative, Rate6.Zero, boundary }, new HashSet<Rate6> { belowHalf, positive, negative, boundary }.Order());
+    }
 }

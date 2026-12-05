@@ -7,6 +7,12 @@ on:
         description: Owner approval token for a new PostgreSQL 18 cluster on port 55433
         required: true
         type: string
+      profile:
+        description: Current profile or all six populated recovery profiles
+        required: true
+        default: current
+        type: choice
+        options: [current, populated-prior]
 
 permissions:
   contents: read
@@ -15,13 +21,14 @@ jobs:
   postgres-m1-recovery:
     runs-on: [self-hosted, Windows, X64, finvia-pg18-disposable]
     environment: m1-postgres-recovery
-    timeout-minutes: 25
+    timeout-minutes: 45
     defaults:
       run:
         shell: powershell
     env:
       FINVIA_M1_APPROVAL: ${{ inputs.confirmation }}
       FINVIA_M1_PG18_BIN: ${{ vars.FINVIA_M1_PG18_BIN }}
+      FINVIA_M1_RECOVERY_PROFILE: ${{ inputs.profile }}
     steps:
       - name: Verify dispatch approval
         run: |
@@ -59,23 +66,33 @@ jobs:
             PostgresBinDirectory = $pgBin
             RunDirectory = $env:FINVIA_M1_RUN_DIRECTORY
           }
+          if ($env:FINVIA_M1_RECOVERY_PROFILE -ceq 'populated-prior') { $inputs.VerifyPopulatedMigrations = $true }
+          elseif ($env:FINVIA_M1_RECOVERY_PROFILE -cne 'current') { throw 'Unrecognized M1 recovery profile.' }
           ./tests/Test-FinviaPostgresM1Recovery.ps1 @inputs
-          $evidence = Join-Path $env:FINVIA_M1_RUN_DIRECTORY 'evidence'
-          foreach ($file in @('recovery-summary.json', 'backup.manifest.json', 'source.evidence.json', 'restored.evidence.json')) {
-            if (-not (Test-Path -LiteralPath (Join-Path $evidence $file) -PathType Leaf)) {
-              throw "Required same-run recovery evidence '$file' is missing."
+          . ./scripts/FinviaPostgresM1Isolation.ps1
+          . ./tests/FinviaPostgresM1RecoveryChecks.ps1
+          $run = $env:FINVIA_M1_RUN_DIRECTORY
+          if ($inputs.ContainsKey('VerifyPopulatedMigrations')) {
+            $batch = Get-Content -LiteralPath (Join-Path $run 'profile-summary.json') -Raw | ConvertFrom-Json
+            $receipts = @(foreach ($profile in 1..6) {
+              Read-FinviaM1ProfileReceipt (Join-Path $run "profile-$profile/evidence") $profile
+            })
+            Assert-FinviaM1ProfileBatch $receipts
+            if ($batch.currentProfile -ne 6 -or $batch.directUpgrades -ne 5 -or $batch.rollbackCases -ne 6 -or
+                $batch.validChains -ne 12 -or $batch.profiles -isnot [array] -or
+                (ConvertTo-Json -InputObject $batch.profiles -Compress) -cne (ConvertTo-Json -InputObject $receipts -Compress)) {
+              throw 'The published migration batch does not match the six verified profile receipts.'
             }
-          }
-          $summary = Get-Content -LiteralPath (Join-Path $evidence 'recovery-summary.json') -Raw | ConvertFrom-Json
-          if ($summary.requirement -cne 'NFR-DAT-05' -or $summary.serverPort -ne 55433 -or
-              $summary.totalCompanies -ne 2 -or $summary.validChains -ne 2 -or $summary.invalidChains -ne 0 -or
-              $summary.executionErrors -ne 0 -or $summary.skippedCompanies -ne 0 -or @($summary.audits).Count -ne 2) {
-            throw 'Recovery evidence does not prove two strict passes with zero failures, errors or skips.'
+          } else {
+            $null = Read-FinviaM1ProfileReceipt (Join-Path $run 'evidence') 6
           }
 
       - name: Retain same-run checksum and audit evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: postgres-m1-recovery-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/finvia-m1-recovery-${{ github.run_id }}-${{ github.run_attempt }}/evidence/*.json
+          path: |
+            ${{ runner.temp }}/finvia-m1-recovery-${{ github.run_id }}-${{ github.run_attempt }}/evidence/*.json
+            ${{ runner.temp }}/finvia-m1-recovery-${{ github.run_id }}-${{ github.run_attempt }}/profile-*/evidence/*.json
+            ${{ runner.temp }}/finvia-m1-recovery-${{ github.run_id }}-${{ github.run_attempt }}/profile-summary.json
           if-no-files-found: error

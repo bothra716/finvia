@@ -262,7 +262,7 @@ byte-identical. The web build and mobile typecheck passed. A fresh Windows expor
 7.93 seconds. Independent verification matched the trusted receipt against all five files and
 validated the Expo hashes, debug IDs and executable-token coverage. Copilot independently returned
 **GO** to commit with zero blocking defects and confirmed **67/67** regressions passing.
-Hosted CI still needs the approved `build/licence-allowlist.json`, which Git currently ignores.
+The approved `build/licence-allowlist.json` is tracked. Hosted CI execution remains pending.
 Inspection and attribution of the actual AAB/APK and IPA remain mandatory before native release.
 [Findings and counts](DEVELOPMENT-CHECKPOINT.md#m1-npm-licence-and-notice-verification)
 [Policy and regeneration](THIRD-PARTY-NOTICES.md)
@@ -284,21 +284,38 @@ The prior in-memory tests covered the raw-read behaviour, cross-company parent t
 rejection with foreign keys disabled, and rollback after audit insert failure.
 [08 §2.5 AD-16](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md#25-sqlite-where-there-is-no-rls)
 
+**Consolidated closure candidate, 5 December 2026 (IST).** The focused Release batch passed
+112/112 instrumented tests with zero failures or skips, including populated upgrades for
+all five SQLite prior prefixes, verified snapshots followed by upgrade, and migration
+rollback and retry. Three additional backup regressions and 15 offline checks passed.
+The local Kernel floor passed at 81.78%, and the other four scoped coverage floors passed.
+Copilot authorized only separately approved isolated verification of that candidate and withheld
+formal M1 acceptance. The follow-up remediation restores the original PostgreSQL migration SQL,
+adds the forward session-family repair, and verifies exact catalog-bound restore and upgrade
+paths for all six retained profiles. Its local Release checks passed 112 coverage-scope cases
+(51 unit, 54 integration, 7 API) plus three separately retained backup/restore regression cases,
+and 48 closure checks, plus the kernel schema and recovery identity checks. All five scoped line
+floors passed. Independent review, owner-authorized live verification and hosted execution are
+pending for the remediation. The 244/244 conformance, 2/2 five-migration recovery and 5/5 kernel
+results retain their original scopes. [Remediation evidence](artifacts/m1-closure/20261205-remediation-8f48aed426f54e3c89f6bc4e3022f643)
+[M1 traceability matrix, evidence and owner procedure](docs/phase4-development/M1-ACCEPTANCE.md)
+
 ### 8.3 M1 exit criteria
 
 The owner results establish live PostgreSQL checksum and security equivalence and conformance
 for the tested revision. Formal M1 closure requires the remaining evidence and decisions below.
 
-- **Implementation required** for the supported-profile backup/restore CI gate. The production
+- **Verification required** for all six PostgreSQL profiles and the Windows CI gates.
+  The candidate implements all six profile paths and two hosted dispatch selections. The production
   backup contract also requires the
   company-DEK envelope, key identifier and signed manifest. Resolve the scope of that contract
   against the 4.1 backup obligations and M13 hardening schedule. [01 §4.6, §6.2 NFR-DAT-05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
   [08 §6.4](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
   [02 §10.1, §10.4–10.5](docs/phase3-architecture/02-SYSTEM-ARCHITECTURE.md)
   [06 §8.1–8.3](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md)
-- **Verification required** for formal traceability of the named dual-provider M1 exit checks,
-  enforced coverage floors and the owner-runnable demo. Supported-version migration and
-  recovery evidence and the hosted npm licence and notice gate remain separate obligations.
+- **Review and verification required** for the M1 traceability and naming transition, hosted
+  coverage and the owner-runnable demo. The live populated PostgreSQL verification and
+  hosted npm licence and notice gates remain separate obligations.
   [07 §0.4, §2 M1, §12](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
   [01 §6.1–6.2](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
   [06 §5.4, §8.3, §8.7](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md)
@@ -306,8 +323,8 @@ for the tested revision. Formal M1 closure requires the remaining evidence and d
   the three December 3 companies. Preserve the companies, audit records, and original hashes
   in place as historical negative-test evidence and apply the strict verifier to every company
   in the acceptance fixture. The separate disposition for the eight invalid chains in
-  `finvia_restore_check` remains open. Seven came from deliberate tests and one is an
-  unexplained orphaned head.
+  `finvia_restore_check` remains open. Seven match historical corruption patterns with direct
+  attribution unproven. One is an unexplained orphaned head.
   `DG-05` policy approval before first company encryption and the formal M1 owner acceptance
   record remain open.
   Phase 3 architecture approval is recorded in §7.
@@ -323,16 +340,19 @@ for the tested revision. Formal M1 closure requires the remaining evidence and d
 
 ### 8.4 Minimum work before formal M1 closure
 
+On **6 December 2026 (IST)**, the owner completed the two-stage final local offline regression on baseline `310a6db42b531517e52e694c90f9495d9cafc9da`: Stage 1 (`finvia-m1-final-65b62b587c03406cb7904814491a4d41`, 145/145 .NET tests, 5/5 coverage floors, 67/67 JS tests, web build/licensing, mobile typecheck/audit) and Stage 2 (`finvia-m1-mobile-2f9a031a3134420282e4455f14a7516d`, receipt SHA-256 `f0f797642e994871b9b29c949a6fabff04f50a37b775ec78f8937ab42d155a28`, 475 locked mobile entries, 6 host-only exceptions, 23 bundled notices, `FINVIA_M1_MOBILE_NOTICE_VERIFICATION_PASSED`), alongside the retained six-profile PostgreSQL recovery (`C:\Users\mukes\fvtest\e3431eda107a`). Local technical acceptance is complete while preserving historical audit dispositions (`AD-29`) and keeping hosted CI acceptance, formal M1 closure, and M13 production readiness distinct.
+
 Use the successful isolated local recovery, **244/244** conformance, ACL lifecycle, original
-round-trip, and focused kernel evidence. Next, run the pinned recovery workflow through GitHub Actions on the
-configured disposable Windows runner and retain its current-profile CI evidence.
+round-trip, and focused kernel evidence. After independent review, authorize the consolidated
+populated PostgreSQL procedure and retain hosted coverage, licence and both recovery profiles.
 [Owner-executed isolated M1 recovery evidence](DEVELOPMENT-CHECKPOINT.md#owner-executed-isolated-m1-recovery-evidence)
 [Owner-executed kernel evidence](DEVELOPMENT-CHECKPOINT.md#owner-executed-isolated-m1-kernel-verification)
 
-**Current five-migration PostgreSQL profile.** The isolated clean-recovery workflow is available
-as a manual CI job with verified action commit pins. Each recovery connection uses the
-disposable cluster's per-run TLS identity. The job retains the checksum comparison and strict
-chain results from one run on a non-elevated Windows PostgreSQL 18 runner.
+**PostgreSQL recovery profiles.** The pinned manual CI workflow selects `current` for profile 6
+or `populated-prior` for six serial runs in distinct disposable PostgreSQL 18 clusters. Each
+run binds connections to its own TLS identity and retains checksum, catalog, privilege and
+strict audit evidence. Expect five populated upgrades, six rollback and retry cases, and
+12/12 strict audit chains from the consolidated run.
 [Isolated M1 operator procedure](docs/phase4-development/POSTGRES-SHARED-SNAPSHOT-BACKUP-RUNBOOK.md#isolated-m1-clean-recovery-acceptance)
 [01 §6.2 NFR-DAT-05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
 

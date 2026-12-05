@@ -177,6 +177,120 @@ function ConvertTo-FinviaArgumentString {
     return ($quoted -join ' ')
 }
 
+function Protect-FinviaDiagnosticText {
+    <#
+    .SYNOPSIS
+        Redacts passwords, credentials, connection strings, tokens and private keys from diagnostic text.
+    #>
+    param(
+        [AllowEmptyString()][string]$Text = '',
+        [string[]]$SecretsToRedact = @()
+    )
+
+    if ([string]::IsNullOrEmpty($Text)) {
+        return ''
+    }
+
+    $sanitized = $Text
+    foreach ($secret in $SecretsToRedact) {
+        if ([string]::IsNullOrEmpty($secret)) { continue }
+
+        $variants = New-Object System.Collections.Generic.List[string]
+        $variants.Add($secret)
+        if ($secret.Length -le 256) {
+            $quoted = ConvertTo-Json -InputObject $secret -Compress
+            if ($quoted.Length -ge 2) { $variants.Add($quoted.Substring(1, $quoted.Length - 2)) }
+
+            $urlEncoded = [Uri]::EscapeDataString($secret)
+            $variants.Add($urlEncoded)
+            $variants.Add([regex]::Replace($urlEncoded, '%[0-9A-F]{2}', {
+                param($match)
+                $match.Value.ToLowerInvariant()
+            }))
+            $variants.Add(($urlEncoded -replace '%20', '+'))
+
+            $base64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($secret))
+            $variants.Add($base64)
+            $variants.Add(($base64.TrimEnd('=') -replace '\+', '-' -replace '/', '_'))
+            $variants.Add([System.Net.WebUtility]::HtmlEncode($secret))
+        }
+
+        foreach ($variant in @($variants | Sort-Object Length -Descending)) {
+            if ([string]::IsNullOrEmpty($variant)) { continue }
+            $sanitized = $sanitized.Replace($variant, '[REDACTED_SECRET]')
+
+            if ($variant.Length -le 256) {
+                $characters = [char[]]$variant
+                $whitespaceTolerant = [string]::Join('\s*', @($characters | ForEach-Object { [regex]::Escape([string]$_) }))
+                $sanitized = [regex]::Replace($sanitized, $whitespaceTolerant, '[REDACTED_SECRET]')
+            }
+        }
+    }
+
+    $sanitized = [regex]::Replace(
+        $sanitized,
+        '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----',
+        '[REDACTED_PRIVATE_KEY]',
+        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+    )
+    $sanitized = [regex]::Replace(
+        $sanitized,
+        'postgres(?:ql)?://[^\s''"<>]+',
+        '[REDACTED_CONNECTION_STRING]',
+        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+    )
+    $sanitized = [regex]::Replace(
+        $sanitized,
+        '(?i)\b(?:Host|Server|Data Source)\s*=[^;\r\n]+(?:;[^;\r\n]*)+',
+        {
+            param($match)
+            if ($match.Value -match '(?i)\b(?:Password|Pwd|Database|Username|User ID|Port)\s*=') {
+                return '[REDACTED_CONNECTION_STRING]'
+            }
+            return $match.Value
+        }
+    )
+    $sanitized = [regex]::Replace(
+        $sanitized,
+        '(?i)\bBearer\s+[A-Za-z0-9._\-+/=]+',
+        'Bearer [REDACTED_TOKEN]'
+    )
+    $credentialValuePattern = '(?<prefix>"?(?:Password|Pwd|PGPASSWORD|Finvia__ConnectionString|FINVIA_M1_KERNEL_POSTGRES|ConnectionString|Connection_String|ConnectionStrings__[A-Za-z0-9_]+|ApiKey|Api_Key|Api-Key|AccessToken|Access_Token|RefreshToken|Refresh_Token|ClientSecret|Client_Secret|PrivateKey|Private_Key|Token|Secret|Credential|Authorization)"?\s*[:=]\s*)(?<value>"(?:\\[\s\S]|[^"\\])*"|''(?:\\[\s\S]|[^''\\])*''|[^\r\n,;]+(?:\r?\n[ \t]+[^\r\n,;]+)*)'
+    $sanitized = [regex]::Replace(
+        $sanitized,
+        $credentialValuePattern,
+        {
+            param($match)
+            $match.Groups['prefix'].Value + '[REDACTED]'
+        },
+        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+    )
+
+    return $sanitized
+}
+
+function Write-FinviaCreateOnlyDiagnosticFile {
+    <#
+    .SYNOPSIS
+        Writes UTF-8 diagnostic text to a new create-only file, failing if it already exists.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [AllowEmptyString()][string]$Content = ''
+    )
+
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($Content)
+    $stream = [IO.File]::Open($fullPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush()
+    }
+    finally {
+        $stream.Dispose()
+    }
+}
+
 function Invoke-FinviaSanitizedChildProcess {
     <#
     .SYNOPSIS
@@ -192,6 +306,9 @@ function Invoke-FinviaSanitizedChildProcess {
         [hashtable]$ChildEnvironment = @{},
         [AllowEmptyString()][string]$StandardInput = '',
         [string]$LogPath = '',
+        [string]$StdoutLogPath = '',
+        [string]$StderrLogPath = '',
+        [string[]]$SecretsToRedact = @(),
         [string]$WorkingDirectory = ''
     )
 
@@ -255,9 +372,34 @@ function Invoke-FinviaSanitizedChildProcess {
         Set-Content -LiteralPath $LogPath -Value ($combined -join [Environment]::NewLine) -Encoding UTF8
     }
 
+    $diagnosticErrors = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($StdoutLogPath)) {
+        try {
+            $sanitizedStdout = Protect-FinviaDiagnosticText -Text $stdout -SecretsToRedact $SecretsToRedact
+            Write-FinviaCreateOnlyDiagnosticFile -Path $StdoutLogPath -Content $sanitizedStdout
+        }
+        catch {
+            $diagnosticError = Protect-FinviaDiagnosticText -Text $_.Exception.Message -SecretsToRedact $SecretsToRedact
+            $diagnosticErrors.Add("stdout capture failed: $diagnosticError")
+            Write-Warning "Diagnostic stdout capture failed for '$StdoutLogPath': $diagnosticError"
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($StderrLogPath)) {
+        try {
+            $sanitizedStderr = Protect-FinviaDiagnosticText -Text $stderr -SecretsToRedact $SecretsToRedact
+            Write-FinviaCreateOnlyDiagnosticFile -Path $StderrLogPath -Content $sanitizedStderr
+        }
+        catch {
+            $diagnosticError = Protect-FinviaDiagnosticText -Text $_.Exception.Message -SecretsToRedact $SecretsToRedact
+            $diagnosticErrors.Add("stderr capture failed: $diagnosticError")
+            Write-Warning "Diagnostic stderr capture failed for '$StderrLogPath': $diagnosticError"
+        }
+    }
+
     return [pscustomobject]@{
-        ExitCode       = $exitCode
-        StandardOutput = $stdout
-        StandardError  = $stderr
+        ExitCode               = $exitCode
+        StandardOutput         = $stdout
+        StandardError          = $stderr
+        DiagnosticCaptureError = $diagnosticErrors -join '; '
     }
 }

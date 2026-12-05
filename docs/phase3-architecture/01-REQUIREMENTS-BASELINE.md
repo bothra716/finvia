@@ -1152,6 +1152,8 @@ H §1.2 fixes the stack. Nothing in 219 registry entries, six review findings or
 | **`D-06`** | **Persistence topology** — one database with company-scoped rows, or a database per company? | (a) Shared database, row-scoped; (b) database per company; (c) hybrid (shared by default, per-company for large or sensitive tenants) | **Decision required in package 3.1 (`DG-01`), not a default.** Criteria to weigh: isolation strength, backup/restore granularity per company, cross-company reporting, migration cost, operational count at 10/100/1 000 companies. Both satisfy `NFR-DAT-01`; the choice is architectural |
 | **`D-07`** | **Encryption, key derivation, rotation, custody and recovery policy** for company data and the vault | (a) Password-derived key, no vendor recovery; (b) customer-managed key with escrow; (c) operator-held HSM/KMS key; plus the rotation and recovery rules for each | **Decision required in package 3.1 (`DG-05`).** The requirement (`REQ-SEC-003`) is behavioural — data unreadable without the credential — and is deliberately silent on algorithm and recovery |
 
+**D-07 status amendment:** The options above are retained as the historical v1.1 decision record. The owner resolved D-07 on 6 December 2026: customer-controlled encryption and recovery credentials, offline operation, no universal master password and no mandatory vendor key escrow. M1 must finalize the versioned architecture and interfaces; see `08` AD-28 and AD-31. This decision does not constitute formal M1 acceptance.
+
 ---
 
 ## 13. Phase 3.2 Handoff, Change Log and Authorisation
@@ -1181,6 +1183,7 @@ H §1.2 fixes the stack. Nothing in 219 registry entries, six review findings or
 |:--|:--|:--|
 | 29 Nov 2026 | Baseline created (`v1.0`); 219 entries classified and homed; 207 functional + 3 constraint + 24 non-functional requirements defined; 40 backlog capabilities carried; 18 validations and 6 gates registered | Pending owner approval |
 | 29 Nov 2026 | **`v1.1`** — eleven owner corrections applied (§0.6): phase boundary fixed (Phase 3 design / Phase 4 build); persistence topology and encryption policy opened as D-06/D-07; backup/restore/integrity moved into package 3.1; gates split into `DG`/`IG`/`AG`; valuation-method change procedure added; unit-aware manufacturing reconciliation added; audit atomicity made an NFR; network authentication added; 219 declared provisional; module count corrected to 16; all counts rechecked (210 FR, 26 NFR). Additive: nothing renumbered or removed | Pending owner approval |
+| 6 Dec 2026 | Owner-approved amendments D1–D5 recorded in §14 and `08` AD-28…AD-32: security delivery boundary, historical evidence preservation, quality gates, customer-controlled offline security and hosted-CI controls. No requirement ID is added, removed or renumbered. | Owner approved these amendments; formal M1 acceptance remains pending |
 
 ### 13.4 Authorisation
 
@@ -1195,6 +1198,23 @@ H §1.2 fixes the stack. Nothing in 219 registry entries, six review findings or
 - TallyPrime launched: **no**. Automation started: **no** (`STOP` sentinel untouched). Application code written: **no**. Database designed or implemented: **no**.
 - Technology stack: **unchanged** (§11).
 - Product capabilities removed: **none**; the 7 non-capability rows are reclassified and retained (§3.3), and the 40 missing capabilities are requirements (§9).
+
+## 14. Owner-Approved M1 Requirement Amendments (6 December 2026)
+
+This register formally amends only the clauses listed below. The v1.1 requirement identifiers and all unlisted acceptance criteria remain unchanged. The amendment changes delivery sequencing or constrains interpretation; it does not waive baseline data protection, audit integrity, recoverability, test coverage or traceability.
+
+| Decision | Affected requirement or gate | Approved amendment and preserved obligation |
+|:--|:--|:--|
+| D1 / AD-28 | `REQ-SEC-003`, `NFR-SEC-01`, `DG-05`, `AD-09` | Finalize encryption architecture, protection interfaces, key versioning, rotation and customer-controlled recovery policy in M1. Production Vault encryption is implemented and explicitly security-accepted in M13 before protected production use. Customer-controlled credentials replace any universal-master interpretation; the no-vendor-recovery requirement remains. |
+| D1 / AD-28 | `REQ-SEC-004` | The unskippable data-loss warning applies when enabling the optional Finvia Vault protection; it is not a company-login or permissions prompt. |
+| D1 / AD-28 | `REQ-DMG-001/002`, `NFR-DAT-03/05`, `AD-10`, `DG-07` | M1 backup consistency, integrity manifests/checksums, restore validation and round-trip recoverability remain required. Production backup encryption and cryptographically signed manifests are M13 deliverables. A checksum is not a signature. |
+| D2 / AD-29 | `REQ-DMG-004` | Repair/rebuild must never repair, delete, rewrite or suppress historical audit anomalies or their evidence. M13 provides customer-facing repair, recovery, reconciliation and before-and-after exception reporting while preserving the original history. |
+| D2 / AD-29 | `REQ-PLT-013`, `NFR-INT-02/05`, `NFR-DAT-03/05` | No weakening or amendment: append-only audit integrity, evidence preservation, backup integrity and recoverability remain mandatory. Use verified clean fixtures for current technical acceptance and label historical contamination separately from unresolved defects. |
+| D3 / AD-30 | `NFR-PRF-*`, `IG-05`, `AG-01` and the critical financial/security scenario register | Keep the reviewed M1 coverage floors and denominator. Each critical financial calculation engine requires at least 95% line coverage, every defined critical scenario must be verified, and statutory calculations require professional verification before production release. Adopt property-based testing, fault injection, mutation testing and business-process acceptance testing. |
+| D3 / AD-30 | `NFR-PRF-*`, `VAL-18`, `AG-03` | Add staged workloads at 10,000, 100,000 and 1,000,000 vouchers. Define and approve reference hardware, representative workloads and measurable budgets before enforcing performance acceptance. Existing proposed targets are not silently ratified. |
+| D5 / AD-32 | `NFR-SEC-03`, `NFR-OPS-01` and hosted verification evidence | Require private owner-controlled GitHub hosting, two-factor authentication, complete-history scanning before initial upload, isolated hosted CI, a dedicated isolated Windows PostgreSQL environment, and separate local/hosted evidence labels. The owner's main PC is not a self-hosted runner; paid services require explicit approval. |
+
+These amendments are authoritative together with `08` §§15–19. No original requirement is deleted or renumbered. Formal M1 acceptance, hosted CI verification and M13 production security acceptance remain separate gates.
 
 ---
 

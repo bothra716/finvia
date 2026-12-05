@@ -1,7 +1,7 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Runs one owner-approved PostgreSQL 18 clean recovery or kernel verification batch.
+    Runs one owner-approved PostgreSQL 18 clean recovery, populated migration, or kernel verification batch.
 .NOTES
     Recovery uses 127.0.0.1:55433 and kernel verification uses 127.0.0.1:55434. RunDirectory must be new.
     The test stops its own cluster and retains the run directory for review.
@@ -9,6 +9,8 @@
 [CmdletBinding(DefaultParameterSetName = 'Recovery')]
 param(
     [Parameter(ParameterSetName = 'Recovery')][string]$ConfirmIsolatedM1Recovery,
+    [Parameter(ParameterSetName = 'Recovery')][switch]$VerifyPopulatedMigrations,
+    [Parameter(ParameterSetName = 'Recovery', DontShow)][ValidateRange(1, 6)][int]$MigrationProfile = 6,
     [Parameter(ParameterSetName = 'Kernel', Mandatory)][string]$ConfirmIsolatedM1Kernel,
     [Parameter(Mandatory)][string]$PostgresBinDirectory,
     [Parameter(Mandatory)][string]$RunDirectory,
@@ -53,21 +55,53 @@ foreach ($name in @('SystemRoot', 'WINDIR', 'SystemDrive', 'ComSpec', 'PATH', 'P
 # Give that entire PowerShell process an allowlist before any PostgreSQL command can run.
 if (-not $SanitizedChild) {
     $approvalParameter = if ($kernel) { '-ConfirmIsolatedM1Kernel' } else { '-ConfirmIsolatedM1Recovery' }
-    $arguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $PSCommandPath,
-        $approvalParameter, $approval, '-PostgresBinDirectory', $PostgresBinDirectory,
-        '-RunDirectory', $RunDirectory, '-SanitizedChild')
-    $launch = @{
-        FilePath = Join-Path $PSHOME 'powershell.exe'
-        Arguments = ConvertTo-FinviaArgumentString -Arguments $arguments
-        ChildEnvironment = $base
-        WorkingDirectory = $root
+    if ($VerifyPopulatedMigrations -and $PSBoundParameters.ContainsKey('MigrationProfile')) {
+        throw 'The populated batch requires every retained profile.'
     }
-    $child = Invoke-FinviaSanitizedChildProcess @launch
-    if ($child.StandardOutput.Trim()) { Write-Output $child.StandardOutput.TrimEnd() }
-    $success = if ($kernel) { 'POSTGRES_M1_KERNEL_PASSED:*' } else { 'POSTGRES_M1_RECOVERY_PASSED:*' }
-    $markers = @($child.StandardOutput -split '\r?\n' | Where-Object { $_ -clike $success })
-    if ($child.ExitCode -ne 0 -or $markers.Count -ne 1) {
-        throw "Isolated M1 verification failed (exit $($child.ExitCode)). $($child.StandardError.Trim())"
+    $profiles = if ($VerifyPopulatedMigrations) { 1..6 } else { $MigrationProfile }
+    if ($VerifyPopulatedMigrations) {
+        if (-not ('Finvia.BackupNative.FsGuard' -as [type])) {
+            Add-Type -Path (Join-Path $root 'scripts/FinviaBackupNative.cs')
+        }
+        [Finvia.BackupNative.FsGuard]::AssertNoReparsePoint($RunDirectory)
+        [Finvia.BackupNative.FsGuard]::NewRestrictedDirectoryExclusive($RunDirectory)
+    }
+    $profileReceipts = @(foreach ($profile in $profiles) {
+        $childDirectory = if ($VerifyPopulatedMigrations) { Join-Path $RunDirectory "profile-$profile" } else { $RunDirectory }
+        $arguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $PSCommandPath,
+            $approvalParameter, $approval, '-PostgresBinDirectory', $PostgresBinDirectory,
+            '-RunDirectory', $childDirectory, '-SanitizedChild')
+        if (-not $kernel) { $arguments += @('-MigrationProfile', [string]$profile) }
+        $launch = @{
+            FilePath = Join-Path $PSHOME 'powershell.exe'
+            Arguments = ConvertTo-FinviaArgumentString -Arguments $arguments
+            ChildEnvironment = $base
+            WorkingDirectory = $root
+        }
+        $child = Invoke-FinviaSanitizedChildProcess @launch
+        if ($child.StandardOutput.Trim()) { Write-Host $child.StandardOutput.TrimEnd() }
+        $success = if ($kernel) { 'POSTGRES_M1_KERNEL_PASSED:*' }
+            else { "POSTGRES_M1_RECOVERY_PASSED: Profile=$profile Current=6 ValidChains=2/2 InvalidChains=0 ExecutionErrors=0 SkippedCompanies=0 *" }
+        $markers = @($child.StandardOutput -split '\r?\n' | Where-Object { $_ -clike $success })
+        if ($child.ExitCode -ne 0 -or $markers.Count -ne 1) {
+            $safeErr = Protect-FinviaDiagnosticText -Text $child.StandardError.Trim()
+            throw "Isolated M1 verification failed for profile $profile (exit $($child.ExitCode)). $safeErr"
+        }
+        if ($VerifyPopulatedMigrations) {
+            Read-FinviaM1ProfileReceipt (Join-Path $childDirectory 'evidence') $profile
+        } else {
+            if (-not $kernel) { $null = Read-FinviaM1ProfileReceipt (Join-Path $childDirectory 'evidence') $profile }
+            Write-Output $markers[0]
+        }
+    })
+    if ($VerifyPopulatedMigrations) {
+        Assert-FinviaM1ProfileBatch $profileReceipts
+        $batch = [ordered]@{ profiles = $profileReceipts; currentProfile = 6; directUpgrades = 5; rollbackCases = 6; validChains = 12 }
+        [Finvia.BackupNative.FsGuard]::WriteCreateOnlyUtf8File(
+            (Join-Path $RunDirectory 'profile-summary.json'), ($batch | ConvertTo-Json -Depth 6))
+        Write-Output "POSTGRES_M1_POPULATED_MIGRATIONS_PASSED: Profiles=1,2,3,4,5,6 Current=6 Upgrades=5 Rollback=6 ValidChains=12/12 evidence=$RunDirectory"
+    } else {
+        Write-Output $profileReceipts
     }
     return
 }
@@ -81,7 +115,10 @@ $target = 'finvia_ag01_verify_m1_acceptance'
 $port = Get-FinviaM1ProvisioningPort $source $kernelRunId
 $dataDirectory = Join-Path $RunDirectory 'pgdata'
 $evidenceDirectory = Join-Path $RunDirectory 'evidence'
+$diagnosticsDirectory = Join-Path $evidenceDirectory 'diagnostics'
 $backupDirectory = Join-Path $RunDirectory 'backup'
+$script:m1DiagnosticSequence = 0
+$script:m1MarkerSequence = 0
 $rootCertificatePath = Join-Path $RunDirectory 'cluster-ca.pem'
 $fixture = Join-Path $PSScriptRoot 'Fixtures/Finvia.PostgresM1RecoveryFixture/bin/Release/net10.0/Finvia.PostgresM1RecoveryFixture.dll'
 $integration = Join-Path $PSScriptRoot 'Finvia.IntegrationTests/Finvia.IntegrationTests.csproj'
@@ -110,7 +147,8 @@ if (-not ('Finvia.BackupNative.FsGuard' -as [type])) {
 function Invoke-M1Process {
     param(
         [string]$File, [string[]]$Argv, [string]$Phase,
-        [hashtable]$ChildEnvironment = $base, [string]$Sql, [switch]$AllowFailure
+        [hashtable]$ChildEnvironment = $base, [string]$Sql, [switch]$AllowFailure,
+        [string]$StdoutLogPath = '', [string]$StderrLogPath = '', [string[]]$SecretsToRedact = @()
     )
 
     $launch = @{
@@ -118,6 +156,9 @@ function Invoke-M1Process {
         Arguments = ConvertTo-FinviaArgumentString -Arguments $Argv
         ChildEnvironment = $ChildEnvironment
         WorkingDirectory = $root
+        StdoutLogPath = $StdoutLogPath
+        StderrLogPath = $StderrLogPath
+        SecretsToRedact = $SecretsToRedact
     }
     if ($PSBoundParameters.ContainsKey('Sql')) { $launch.StandardInput = $Sql }
     $result = Invoke-FinviaSanitizedChildProcess @launch
@@ -188,6 +229,17 @@ function Invoke-M1Application {
         $connection['Timeout'] = 5
         $connection['Command Timeout'] = 60
         if ($ReadOnly) { $connection['Options'] = '-c default_transaction_read_only=on' }
+        $secrets = @($adminPassword, $ownerPassword, $appPassword)
+        $script:m1DiagnosticSequence++
+        $seq = $script:m1DiagnosticSequence.ToString('D2')
+        $opName = if ($KernelDatabaseOid) { 'kernel-test-batch' } elseif ($Argv.Count -ge 3) { [string]$Argv[2] } else { 'fixture' }
+        $safeOp = ($opName -replace '[^A-Za-z0-9_-]', '_')
+        $profileSuffix = if (-not $kernel) { "-profile-$MigrationProfile" } else { '' }
+        $stem = "$seq-$safeOp$profileSuffix"
+        $stdoutLogPath = Join-Path $diagnosticsDirectory "$stem.stdout.log"
+        $stderrLogPath = Join-Path $diagnosticsDirectory "$stem.stderr.log"
+        $processDiagPath = Join-Path $diagnosticsDirectory "$stem.process.json"
+
         $appEnvironment.FINVIA_M1_EXPECTED_SYSTEM_IDENTIFIER = $systemIdentifier
         if ($KernelDatabaseOid) {
             if (-not $kernel -or $Role -cne 'finvia_app' -or $Database -cne $source -or $ReadOnly -or
@@ -198,10 +250,49 @@ function Invoke-M1Application {
             $appEnvironment.FINVIA_M1_KERNEL_DATABASE_OID = $KernelDatabaseOid
             $appEnvironment.FINVIA_M1_KERNEL_CA_SHA256 = $rootCertificateHash
             $appEnvironment.FINVIA_M1_KERNEL_POSTGRES = $connection.ConnectionString
-            return Invoke-M1Process $dotnet $Argv 'Isolated M1 kernel test batch' -ChildEnvironment $appEnvironment -AllowFailure
+            $result = Invoke-M1Process $dotnet $Argv 'Isolated M1 kernel test batch' -ChildEnvironment $appEnvironment -AllowFailure `
+                -StdoutLogPath $stdoutLogPath -StderrLogPath $stderrLogPath -SecretsToRedact $secrets
         }
-        $appEnvironment.Finvia__ConnectionString = $connection.ConnectionString
-        return Invoke-M1Process $dotnet (@('exec') + $Argv) 'Isolated application operation' -ChildEnvironment $appEnvironment -AllowFailure
+        else {
+            $appEnvironment.Finvia__ConnectionString = $connection.ConnectionString
+            $result = Invoke-M1Process $dotnet (@('exec') + $Argv) 'Isolated application operation' -ChildEnvironment $appEnvironment -AllowFailure `
+                -StdoutLogPath $stdoutLogPath -StderrLogPath $stderrLogPath -SecretsToRedact $secrets
+        }
+        $diagnosticErrors = New-Object System.Collections.Generic.List[string]
+        if (-not [string]::IsNullOrWhiteSpace([string]$result.DiagnosticCaptureError)) {
+            $diagnosticErrors.Add([string]$result.DiagnosticCaptureError)
+        }
+        try {
+            $result | Add-Member -NotePropertyName 'StdoutLogPath' -NotePropertyValue $stdoutLogPath -Force
+            $result | Add-Member -NotePropertyName 'StderrLogPath' -NotePropertyValue $stderrLogPath -Force
+            $result | Add-Member -NotePropertyName 'ProcessDiagnosticPath' -NotePropertyValue $processDiagPath -Force
+            $phaseStatus = Get-FinviaM1PhaseStatus -StandardOutput $result.StandardOutput
+            $processDiag = [ordered]@{
+                operation          = $opName
+                profile            = if ($kernel) { $null } else { $MigrationProfile }
+                exitCode           = $result.ExitCode
+                stdoutLogPath      = $stdoutLogPath
+                stderrLogPath      = $stderrLogPath
+                lastStartedPhase   = $phaseStatus.lastStartedPhase
+                lastCompletedPhase = $phaseStatus.lastCompletedPhase
+                incompletePhases   = $phaseStatus.incompletePhases
+                invalidPhaseMarkerCount = $phaseStatus.invalidPhaseMarkerCount
+                diagnosticCaptureError = if ($diagnosticErrors.Count -gt 0) { $diagnosticErrors -join '; ' } else { $null }
+            }
+            Write-FinviaCreateOnlyDiagnosticFile -Path $processDiagPath -Content ($processDiag | ConvertTo-Json -Depth 6)
+        }
+        catch {
+            $captureFailure = Protect-FinviaDiagnosticText -Text $_.Exception.Message -SecretsToRedact $secrets
+            $diagnosticErrors.Add("process metadata capture failed: $captureFailure")
+        }
+        if ($diagnosticErrors.Count -gt 0) {
+            $result | Add-Member -NotePropertyName 'DiagnosticCaptureError' `
+                -NotePropertyValue ($diagnosticErrors -join '; ') -Force
+        }
+        Assert-FinviaM1DiagnosticRetention -Result $result `
+            -RequiredPaths @($stdoutLogPath, $stderrLogPath, $processDiagPath) `
+            -Operation $opName -SecretsToRedact $secrets
+        return $result
     }
     finally {
         $connection.Clear()
@@ -220,6 +311,44 @@ $CatalogQuery
 "@
     $result = Invoke-M1AdminSql $Database $sql $Phase -ReadOnly
     return $result.StandardOutput.Trim()
+}
+
+function Get-M1CatalogSha256 {
+    param([string]$Database, [string]$CatalogQuery)
+
+    $schema = Read-M1KernelSchema $Database $CatalogQuery 'Reading the clean migration reference schema'
+    if ([string]::IsNullOrWhiteSpace($schema)) { throw 'The migration reference schema was empty.' }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { ([BitConverter]::ToString($sha.ComputeHash([Convert]::FromBase64String($schema)))).Replace('-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+
+function Write-M1ProfileEvidence {
+    param([string]$EvidencePath, [int]$Profile, [string]$CatalogSha256)
+
+    # Keep the collector's parameter defaults local to this function.
+    . (Join-Path $root 'scripts/Get-FinviaPostgresBackupEvidence.ps1')
+    if (Test-Path Env:PGPASSWORD) { throw 'The upgrade evidence process refuses inherited PostgreSQL credentials.' }
+    $evidenceArgs = @{
+        Database = $target
+        OutputPath = $EvidencePath
+        PgPort = $port
+        PgUser = 'postgres'
+        PsqlPath = $pg.psql
+        EvidenceOrigin = 'PostRestoreVerification'
+        ExpectedDatabase = $target
+        ExpectedServerPort = $port
+        ExpectedUser = 'postgres'
+        ExpectedIsolatedSystemIdentifier = $systemIdentifier
+        IsolatedTrustAnchor = $trustAnchor
+        ExpectedMigrationProfile = $Profile
+        ExpectedSchemaCatalogSha256 = $CatalogSha256
+    }
+    try {
+        $env:PGPASSWORD = $adminPassword
+        Invoke-FinviaPostgresEvidenceCollection @evidenceArgs
+    }
+    finally { Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue }
 }
 
 function Invoke-M1KernelBatch {
@@ -301,6 +430,7 @@ finally { $listener.Stop() }
 
 [Finvia.BackupNative.FsGuard]::NewRestrictedDirectoryExclusive($RunDirectory)
 [Finvia.BackupNative.FsGuard]::NewRestrictedDirectoryExclusive($evidenceDirectory)
+[Finvia.BackupNative.FsGuard]::NewRestrictedDirectoryExclusive($diagnosticsDirectory)
 if (-not $kernel) { [Finvia.BackupNative.FsGuard]::NewRestrictedDirectoryExclusive($backupDirectory) }
 
 $adminPassword = New-M1Password
@@ -394,7 +524,7 @@ $($createDatabases -join [Environment]::NewLine)
         $referenceMigration = Invoke-M1Application $reference 'finvia_owner' $ownerPassword @(
             $fixture, $approval, 'migrate-reference', $kernelRunId)
         if ($referenceMigration.ExitCode -ne 0) { throw "M1 schema reference migration failed (exit $($referenceMigration.ExitCode))." }
-        $catalogQuery = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'FinviaPostgresM1KernelCatalog.sql'))
+        $catalogQuery = [IO.File]::ReadAllText((Join-Path $root 'scripts/FinviaPostgresM1Catalog.sql'))
         $expectedSchema = Read-M1KernelSchema $reference $catalogQuery 'Reading the migration-derived reference schema'
     }
 
@@ -403,12 +533,42 @@ $($createDatabases -join [Environment]::NewLine)
     if ($kernel) { $migrationArgs += $kernelRunId }
     $migration = Invoke-M1Application $source 'finvia_owner' $ownerPassword $migrationArgs
     if ($migration.ExitCode -ne 0) { throw "M1 fixture migration failed (exit $($migration.ExitCode))." }
-    $ownerPassword = $null
+    if ($kernel) {
+        $ownerPassword = $null
+    } else {
+        $phase = 'deriving clean migration reference catalogs before inserting fixture rows'
+        $catalogQuery = [IO.File]::ReadAllText((Join-Path $root 'scripts/FinviaPostgresM1Catalog.sql'))
+        $currentCatalogSha = Get-M1CatalogSha256 $source $catalogQuery
+        $sourceCatalogSha = $currentCatalogSha
+        if ($MigrationProfile -lt 6) {
+            $referenceMigration = Invoke-M1Application $source 'finvia_owner' $ownerPassword @(
+                $fixture, $approval, 'migrate-profile', [string]$MigrationProfile)
+            if ($referenceMigration.ExitCode -ne 0) { throw "Clean migration profile $MigrationProfile failed." }
+            $sourceCatalogSha = Get-M1CatalogSha256 $source $catalogQuery
+            $phase = "verifying populated direct upgrade from profile $MigrationProfile"
+            $prepared = Invoke-M1Application $source 'finvia_owner' $ownerPassword @(
+                $fixture, $approval, 'prepare-populated-migrations', [string]$MigrationProfile)
+            $script:m1MarkerSequence++
+            Assert-FinviaM1MigrationMarker $prepared "M1_POPULATED_PROFILE: DirectUpgrade=$MigrationProfile->6" `
+                -Operation 'prepare-populated-migrations' -Profile $MigrationProfile `
+                -DiagnosticPath (Join-Path $diagnosticsDirectory "$($script:m1MarkerSequence.ToString('D2'))-prepare-populated-migrations-direct.marker.json") `
+                -SecretsToRedact @($adminPassword, $ownerPassword, $appPassword)
+            if ($MigrationProfile -eq 5) {
+                $script:m1MarkerSequence++
+                Assert-FinviaM1MigrationMarker $prepared 'M1_MIGRATION_ROLLBACK_CASES: historical=2 repair=4' `
+                    -Operation 'prepare-populated-migrations' -Profile $MigrationProfile `
+                    -DiagnosticPath (Join-Path $diagnosticsDirectory "$($script:m1MarkerSequence.ToString('D2'))-prepare-populated-migrations-rollback.marker.json") `
+                    -SecretsToRedact @($adminPassword, $ownerPassword, $appPassword)
+            }
+        }
+    }
 
     $phase = 'provisioning the existing M1 runtime privilege contract'
     $connect = if (-not $kernel) { "GRANT CONNECT ON DATABASE $source TO finvia_app;" }
     # PostgreSQL grants function EXECUTE to PUBLIC by default. Revoke it as the bootstrap owner.
     $controlAcl = if ($kernel) { 'REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM PUBLIC;' }
+    $auditTables = if (-not $kernel -and $MigrationProfile -eq 1) { 'public.plt_audit_event' }
+        else { 'public.plt_audit_event, public.plt_audit_checkpoint' }
     $grants = @"
 BEGIN;
 $controlAcl
@@ -419,7 +579,7 @@ GRANT SELECT, INSERT, UPDATE ON public.plt_company, public.plt_company_period,
     public.plt_statutory_parameter, public.plt_statutory_domain_record, public.sec_role,
     public.sec_role_permission, public.sec_user, public.sec_user_role, public.sec_session,
     public.plt_sequence, public.plt_command_idempotency, public.plt_outbox, public.plt_audit_chain TO finvia_app;
-GRANT SELECT, INSERT ON public.plt_audit_event, public.plt_audit_checkpoint TO finvia_app;
+GRANT SELECT, INSERT ON $auditTables TO finvia_app;
 REVOKE ALL ON FUNCTION public.plt_audit_event_append_only() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.plt_audit_event_append_only() TO finvia_owner, finvia_app;
 $connect
@@ -431,8 +591,9 @@ COMMIT;
         $phase = 'admitting and running the isolated kernel test batch'
         Invoke-M1KernelBatch $catalogQuery $expectedSchema
     } else {
-        $phase = 'seeding two audited companies through the application'
-        $seed = Invoke-M1Application $source 'finvia_app' $appPassword @($fixture, $approval, 'seed')
+        $phase = 'checking the two synthetic audited companies'
+        $seed = if ($MigrationProfile -lt 6) { $prepared }
+            else { Invoke-M1Application $source 'finvia_app' $appPassword @($fixture, $approval, 'seed') }
         if ($seed.ExitCode -ne 0) { throw "Synthetic company seeding failed (exit $($seed.ExitCode))." }
         $seedIds = @($seed.StandardOutput -split '\r?\n' |
             Where-Object { $_ -clike 'M1_RECOVERY_COMPANY *' } |
@@ -442,8 +603,12 @@ SELECT c.company_id || '|' || count(p.checkpoint_id)
 FROM public.plt_company c LEFT JOIN public.plt_audit_checkpoint p ON p.company_id = c.company_id
 GROUP BY c.company_id ORDER BY c.company_id;
 '@
-        $sourceInventory = Invoke-M1AdminSql $source $inventorySql 'Verifying the seeded inventory' -ReadOnly
-        Assert-FinviaM1RecoveredCompanies -SeedIds $seedIds -RestoredRows @($sourceInventory.StandardOutput.Trim() -split '\r?\n')
+        $checkpointCount = if ($MigrationProfile -eq 1) { 0 } else { 1 }
+        $profileInventorySql = if ($MigrationProfile -eq 1) {
+            "SELECT company_id || '|0' FROM public.plt_company ORDER BY company_id;"
+        } else { $inventorySql }
+        $sourceInventory = Invoke-M1AdminSql $source $profileInventorySql 'Verifying the seeded inventory' -ReadOnly
+        Assert-FinviaM1RecoveredCompanies -SeedIds $seedIds -RestoredRows @($sourceInventory.StandardOutput.Trim() -split '\r?\n') -ExpectedCheckpoints $checkpointCount
 
         $phase = 'publishing the shared-snapshot backup and trusted hashes'
         $backupArgs = @{
@@ -456,6 +621,8 @@ GROUP BY c.company_id ORDER BY c.company_id;
             PsqlPath = $pg.psql
             PgDumpPath = $pg.pg_dump
             PgRestorePath = $pg.pg_restore
+            ExpectedMigrationProfile = $MigrationProfile
+            ExpectedSchemaCatalogSha256 = $sourceCatalogSha
         }
         $published = @(& (Join-Path $root 'scripts/New-FinviaPostgresConsistentBackup.ps1') @backupArgs)
         $trusted = Read-FinviaM1BackupMarker -OutputLines $published
@@ -486,6 +653,8 @@ GROUP BY c.company_id ORDER BY c.company_id;
             PostRestoreEvidenceOutputPath = $restoredEvidence
             PgRestorePath = $pg.pg_restore
             PsqlPath = $pg.psql
+            ExpectedMigrationProfile = $MigrationProfile
+            ExpectedSchemaCatalogSha256 = $sourceCatalogSha
         }
         $wrongManifestRejected = $false
         try { $null = & $restoreScript @restoreArgs }
@@ -509,12 +678,42 @@ GROUP BY c.company_id ORDER BY c.company_id;
         [IO.File]::Copy($restoreArgs.SourceEvidencePath, (Join-Path $evidenceDirectory 'source.evidence.json'))
         [IO.File]::Copy($restoreArgs.ManifestPath, (Join-Path $evidenceDirectory 'backup.manifest.json'))
 
-        $phase = 'verifying every restored company in strict read-only mode'
-        $restoredInventory = Invoke-M1AdminSql $target $inventorySql 'Verifying the restored inventory' -ReadOnly
-        Assert-FinviaM1RecoveredCompanies -SeedIds $seedIds -RestoredRows @($restoredInventory.StandardOutput.Trim() -split '\r?\n')
+        $phase = 'verifying the admitted target and upgrading it as the isolated owner'
+        $restoredInventory = Invoke-M1AdminSql $target $profileInventorySql 'Verifying the restored inventory' -ReadOnly
+        Assert-FinviaM1RecoveredCompanies -SeedIds $seedIds -RestoredRows @($restoredInventory.StandardOutput.Trim() -split '\r?\n') -ExpectedCheckpoints $checkpointCount
+        $preUpgradePath = Join-Path $evidenceDirectory 'admitted.evidence.json'
+        $beforeUpgrade = Write-M1ProfileEvidence $preUpgradePath $MigrationProfile $sourceCatalogSha
+        if ($beforeUpgrade.aggregateSha256 -cne $trusted.aggregateSha256) { throw 'Admitted target data differs from the verified restore.' }
+
+        if ($MigrationProfile -lt 6) {
+            $upgraded = Invoke-M1Application $target 'finvia_owner' $ownerPassword @(
+                $fixture, $approval, 'upgrade-restored-prior', [string]$MigrationProfile)
+            $script:m1MarkerSequence++
+            Assert-FinviaM1MigrationMarker $upgraded "M1_RESTORED_PRIOR_UPGRADE: from=$MigrationProfile to=6 preserved=true" `
+                -Operation 'upgrade-restored-prior' -Profile $MigrationProfile `
+                -DiagnosticPath (Join-Path $diagnosticsDirectory "$($script:m1MarkerSequence.ToString('D2'))-upgrade-restored-prior.marker.json") `
+                -SecretsToRedact @($adminPassword, $ownerPassword, $appPassword)
+        } else {
+            $upgraded = Invoke-M1Application $target 'finvia_owner' $ownerPassword @($fixture, $approval, 'verify-restored-current')
+            if ($upgraded.ExitCode -ne 0) { throw 'Reapplying the current profile failed.' }
+        }
+        $ownerPassword = $null
+        if ($MigrationProfile -eq 1) {
+            # This was created by the upgrade. Every pre-existing grant is verified below.
+            $null = Invoke-M1AdminSql $target (
+                'BEGIN; SET LOCAL ROLE finvia_owner; GRANT SELECT, INSERT ON public.plt_audit_checkpoint TO finvia_app; COMMIT;'
+            ) 'Provisioning the newly created checkpoint table'
+        }
+        $upgradedEvidence = Join-Path $evidenceDirectory 'upgraded.evidence.json'
+        $afterUpgrade = Write-M1ProfileEvidence $upgradedEvidence 6 $currentCatalogSha
+        Assert-FinviaM1UpgradedEvidence $beforeUpgrade $afterUpgrade $MigrationProfile
+
+        $phase = 'verifying every upgraded company in strict read-only mode'
+        $upgradedInventory = Invoke-M1AdminSql $target $inventorySql 'Verifying the upgraded inventory' -ReadOnly
+        Assert-FinviaM1RecoveredCompanies -SeedIds $seedIds -RestoredRows @($upgradedInventory.StandardOutput.Trim() -split '\r?\n') -ExpectedCheckpoints $checkpointCount
         $audits = @(foreach ($companyId in $seedIds) {
             $audit = Invoke-M1Application $target 'finvia_app' $appPassword @($fixture, $approval, 'audit', $companyId) -ReadOnly
-            Assert-FinviaM1StrictAudit -Result $audit -Target $target -CompanyId $companyId
+            Assert-FinviaM1StrictAudit -Result $audit -Target $target -CompanyId $companyId -ExpectedCheckpoints $checkpointCount
         })
         if ($audits.Count -ne 2) { throw 'Expected exactly two strict audit verification results.' }
         $report = [ordered]@{
@@ -525,9 +724,17 @@ GROUP BY c.company_id ORDER BY c.company_id;
             serverPort = $port
             sourceDatabase = $source
             targetDatabase = $target
+            profile = $MigrationProfile
+            currentProfile = 6
+            sourceCatalogSha256 = $sourceCatalogSha
+            currentCatalogSha256 = $currentCatalogSha
+            directUpgradeVerified = [bool]($MigrationProfile -lt 6)
+            rollbackCases = if ($MigrationProfile -eq 5) { 6 } else { 0 }
             backup = $trusted
             guardedRestore = $expectedMarker
             restoredEvidenceSha256 = (Get-FileHash -LiteralPath $restoredEvidence -Algorithm SHA256).Hash.ToLowerInvariant()
+            admittedEvidenceSha256 = (Get-FileHash -LiteralPath $preUpgradePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            upgradedEvidenceSha256 = (Get-FileHash -LiteralPath $upgradedEvidence -Algorithm SHA256).Hash.ToLowerInvariant()
             wrongManifestRejectedBeforeTargetCreation = $wrongManifestRejected
             totalCompanies = $seedIds.Count
             validChains = $audits.Count
@@ -562,4 +769,4 @@ if ($kernel) {
 }
 [Finvia.BackupNative.FsGuard]::WriteCreateOnlyUtf8File(
     (Join-Path $evidenceDirectory 'recovery-summary.json'), ($report | ConvertTo-Json -Depth 8))
-Write-Output "POSTGRES_M1_RECOVERY_PASSED: ValidChains=2/2 InvalidChains=0 ExecutionErrors=0 SkippedCompanies=0 evidence=$evidenceDirectory"
+Write-Output "POSTGRES_M1_RECOVERY_PASSED: Profile=$MigrationProfile Current=6 ValidChains=2/2 InvalidChains=0 ExecutionErrors=0 SkippedCompanies=0 evidence=$evidenceDirectory"

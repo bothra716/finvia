@@ -1,4 +1,4 @@
--- Scalar JSONB inventory for the pinned PostgreSQL 18 M1 migration profile.
+-- Scalar JSONB inventory for a pinned PostgreSQL 18 M1 migration profile.
 -- Use logical names and deparsed definitions so independent databases can be compared.
 WITH relations AS (
     SELECT c.* FROM pg_catalog.pg_class c WHERE c.relnamespace = 'public'::regnamespace
@@ -50,7 +50,10 @@ SELECT jsonb_build_object(
     ),
     'policies', (
         SELECT jsonb_agg(jsonb_build_array(r.relname, p.polname, p.polcmd, p.polpermissive,
-                pg_get_expr(p.polqual, p.polrelid, false), pg_get_expr(p.polwithcheck, p.polrelid, false))
+                pg_get_expr(p.polqual, p.polrelid, false), pg_get_expr(p.polwithcheck, p.polrelid, false),
+                (SELECT jsonb_agg(role_name ORDER BY role_name COLLATE "C")
+                 FROM (SELECT CASE WHEN role_oid = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(role_oid)::text END AS role_name
+                       FROM unnest(p.polroles) AS roles(role_oid)) policy_roles))
                 ORDER BY r.relname COLLATE "C", p.polname COLLATE "C")
         FROM relations r JOIN pg_policy p ON p.polrelid = r.oid
     ),

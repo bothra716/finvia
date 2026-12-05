@@ -65,11 +65,21 @@ jobs:
       - name: Migration drift (PostgreSQL)
         run: dotnet ef migrations has-pending-model-changes -p src/Finvia.Persistence.Postgres -s src/Finvia.Persistence.Postgres
 
-      - name: Test
-        run: >
-          dotnet test Finvia.slnx --no-build --configuration Release
-          --logger "trx;LogFileName=tests.trx"
-          --results-directory artifacts/test-results
+      - name: Verify M1 evidence and coverage gate checks
+        shell: powershell
+        run: ./tests/Test-FinviaM1ClosureOffline.ps1
+
+      - name: Test and enforce M1 line coverage
+        shell: pwsh
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP "finvia-dotnet-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $results) { throw 'Test results directory must be new.' }
+          $testArguments = @('test', 'Finvia.slnx', '--no-build', '--no-restore', '--configuration', 'Release',
+            '--logger', 'trx;LogFileName=tests.trx', '--results-directory', $results,
+            '--settings', 'tests/m1-coverage.runsettings', '--collect', 'XPlat Code Coverage')
+          & dotnet @testArguments
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/Test-FinviaM1Coverage.ps1 -ResultsDirectory $results
 
       # The licence gate reads the committed lock files, so it needs no network and no scanner binary
       # (AD-20, 08 §6.3). It also runs inside the test step; naming it here makes a licence failure
@@ -84,7 +94,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: dotnet-test-results
-          path: artifacts/test-results
+          path: ${{ runner.temp }}/finvia-dotnet-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: ignore
 
   # The second provider is a product promise (A-3, AD-15). It cannot run in the Windows job, so it runs

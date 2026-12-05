@@ -451,7 +451,8 @@ public sealed class BackupRestoreVerificationTests
                 var cmd = string.Join("; ",
                     "$ErrorActionPreference = 'Stop'",
                     $"$evAst = [System.Management.Automation.Language.Parser]::ParseFile('{evidenceScriptPath}', [ref]$null, [ref]$null)",
-                    "foreach ($fnName in @('Get-ExpectedM1Tables', 'Get-Sha256HexFromString')) { $fn = $evAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
+                    $". (Join-Path (Split-Path -Parent '{evidenceScriptPath}') 'FinviaPostgresM1Isolation.ps1')",
+                    "$fn = $evAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-Sha256HexFromString' }, $true); . ([scriptblock]::Create($fn.Extent.Text))",
                     $"$rsAst = [System.Management.Automation.Language.Parser]::ParseFile('{restoreScriptPath}', [ref]$null, [ref]$null)",
                     "foreach ($fnName in @('ConvertTo-CanonicalMetadataJson', 'Get-BytesSha256Hex', 'Assert-EvidenceFields', 'Assert-EvidenceRecords', 'Assert-EvidenceStrings', 'Assert-PostgresAclEvidence', 'Assert-RoleMembershipEvidence', 'Assert-PostgresSecurityEvidence', 'Assert-SeparatedEvidenceCoverage', 'Assert-PostgresRestoreEvidence', 'Assert-AclGrantableBoolean', 'Resolve-ObjectAclTuples', 'Test-NormalizedAclEquality', 'Test-SupportedMigrationProfile', 'Test-DigestInventory', 'Test-SecurityMetadataMatch', 'Test-DatabaseAndRoleSecurityInvariants', 'Test-PostRestoreVerification')) { $fn = $rsAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }",
                     $"$m = (Get-Content -LiteralPath '{manifestPath.Replace("'", "''", StringComparison.Ordinal)}' -Raw) | ConvertFrom-Json",
@@ -2383,7 +2384,7 @@ public sealed class BackupRestoreVerificationTests
         return (JsonSerializer.Serialize(payload), aggregateSha);
     }
 
-    private static async Task<string> ComputeSqliteFullLogicalDigestAsync(string connectionString)
+    internal static async Task<string> ComputeSqliteFullLogicalDigestAsync(string connectionString)
     {
         await using var conn = new SqliteConnection(connectionString);
         await conn.OpenAsync();
@@ -2523,15 +2524,18 @@ public sealed class BackupRestoreVerificationTests
 
     internal static (int ExitCode, string Output) RunScript(string scriptPath, string[] args)
     {
+        var windowsPowerShell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0");
         var startInfo = new ProcessStartInfo
         {
-            FileName = "powershell.exe",
+            FileName = Path.Combine(windowsPowerShell, "powershell.exe"),
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true,
         };
 
+        // Test hosts launched by PowerShell 7 can inherit a module path for the wrong runtime.
+        startInfo.Environment["PSModulePath"] = Path.Combine(windowsPowerShell, "Modules");
         startInfo.ArgumentList.Add("-NoProfile");
         startInfo.ArgumentList.Add("-NonInteractive");
         startInfo.ArgumentList.Add("-ExecutionPolicy");

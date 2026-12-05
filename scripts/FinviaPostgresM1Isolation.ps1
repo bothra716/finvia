@@ -1,5 +1,68 @@
 #requires -Version 5.1
 
+function Get-FinviaM1MigrationIds {
+    @(
+        '20261130122056_InitialCreate',
+        '20261130130343_AddAuditCheckpoint',
+        '20261130134050_AddStatutoryParameterRangeChecks',
+        '20261201131502_AddSessionFamilyId',
+        '20261201134444_AddCommandIdempotencyRequestHash',
+        '20261205100000_RepairLegacySessionFamilies'
+    )
+}
+
+function Assert-FinviaM1ProfileContract {
+    param([int]$Profile, [string]$CatalogSha256, [string]$SystemIdentifier)
+
+    if ($Profile -eq 0) {
+        if ($CatalogSha256 -ne '' -or $SystemIdentifier -ne '') {
+            throw 'This recovery requires an explicit PostgreSQL migration profile and trusted schema catalog SHA-256.'
+        }
+        return
+    }
+    if ($Profile -lt 1 -or $Profile -gt 6) { throw 'Unsupported PostgreSQL migration profile.' }
+    if ($Profile -ne 6 -and $SystemIdentifier -eq '') {
+        throw 'Only the guarded isolated PostgreSQL workflow can select a prior migration profile.'
+    }
+    if ($CatalogSha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+        throw 'The PostgreSQL migration profile requires a trusted lowercase schema catalog SHA-256.'
+    }
+}
+
+function Assert-FinviaM1CatalogEvidence {
+    param($Evidence, [string]$ExpectedSha256, [string]$Label)
+
+    $receipt = if ($Evidence -is [System.Collections.IDictionary]) { $Evidence['schemaCatalogSha256'] }
+        else { $property = $Evidence.PSObject.Properties['schemaCatalogSha256']; if ($null -ne $property) { $property.Value } }
+    if ($receipt -isnot [string] -or $receipt -cnotmatch '\A[0-9a-f]{64}\z' -or $receipt -cne $ExpectedSha256) {
+        throw "$Label schema catalog does not match the independently trusted SHA-256."
+    }
+}
+
+function Get-ExpectedM1Tables {
+    param([int]$Profile = 0)
+
+    $tables = @(
+        '__EFMigrationsHistory',
+        'plt_audit_chain',
+        'plt_audit_checkpoint',
+        'plt_audit_event',
+        'plt_command_idempotency',
+        'plt_company',
+        'plt_company_period',
+        'plt_outbox',
+        'plt_sequence',
+        'plt_statutory_domain_record',
+        'plt_statutory_parameter',
+        'sec_role',
+        'sec_role_permission',
+        'sec_session',
+        'sec_user',
+        'sec_user_role'
+    )
+    $tables | Where-Object { $Profile -ne 1 -or $_ -cne 'plt_audit_checkpoint' }
+}
+
 function Confirm-FinviaM1RecoveryApproval {
     param([string]$Confirmation)
 

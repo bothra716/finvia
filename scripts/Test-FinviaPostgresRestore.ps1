@@ -89,7 +89,11 @@ param(
 
     [string]$SqliteAssemblyPath = '',
 
-    [IO.FileStream]$IsolatedTrustAnchor
+    [IO.FileStream]$IsolatedTrustAnchor,
+
+    [int]$ExpectedMigrationProfile = 0,
+
+    [string]$ExpectedSchemaCatalogSha256 = ''
 )
 
 Set-StrictMode -Version Latest
@@ -657,9 +661,9 @@ function Assert-PostgresSecurityEvidence {
 }
 
 function Assert-SeparatedEvidenceCoverage {
-    param($Security, [string]$Path)
+    param($Security, [string]$Path, [int]$Profile = 0)
 
-    $tables = @(Get-ExpectedM1Tables)
+    $tables = @(Get-ExpectedM1Tables -Profile $Profile)
     $roles = @('finvia_owner', 'finvia_app')
     foreach ($table in $tables) {
         if ($Security.tables.tableName -cnotcontains $table) {
@@ -700,12 +704,18 @@ function Assert-SeparatedEvidenceCoverage {
     if ($coveredTables.Count -ne $tables.Count -or $Security.effectiveColumnPrivileges.Count -ne ($columnKeys.Count * $roles.Count)) {
         throw "$Path.effectiveColumnPrivileges must cover both roles for each column and every approved table."
     }
+    if ($Profile -gt 0 -and (
+        $columnKeys.Contains('sec_session/family_id') -ne ($Profile -ge 4) -or
+        $columnKeys.Contains('plt_command_idempotency/request_hash') -ne ($Profile -ge 5))) {
+        throw "$Path.effectiveColumnPrivileges does not match the migration profile's session and idempotency columns."
+    }
 }
 
 function Assert-PostgresRestoreEvidence {
     param(
         $Evidence, [string]$Path, [switch]$SeparatedRoles,
-        [int]$ExpectedServerPort = 5432, [string]$ExpectedIsolatedSystemIdentifier = ''
+        [int]$ExpectedServerPort = 5432, [string]$ExpectedIsolatedSystemIdentifier = '',
+        [int]$ExpectedMigrationProfile = 0, [string]$ExpectedSchemaCatalogSha256 = ''
     )
 
     # The live collector returns the envelope as an ordered dictionary. Its nested records are parsed JSON objects.
@@ -713,6 +723,12 @@ function Assert-PostgresRestoreEvidence {
     Assert-EvidenceFields $Evidence $Path @{
         format = 'string'; evidenceOrigin = 'string'; connection = 'object'; securityMetadata = 'object'
         migrations = 'non-empty array'; tableDigests = 'non-empty array'; aggregateSha256 = 'SHA-256'
+    }
+    if ($ExpectedMigrationProfile -gt 0) {
+        Assert-FinviaM1CatalogEvidence $Evidence $ExpectedSchemaCatalogSha256 $Path
+    }
+    elseif ($null -ne $Evidence.PSObject.Properties['schemaCatalogSha256']) {
+        throw "$Path is catalog-bound and requires the explicit profile and trusted catalog SHA-256."
     }
     if ($Evidence.format -cne 'finvia-postgres-evidence-v1') {
         throw "Unexpected $Path.format '$($Evidence.format)'."
@@ -771,17 +787,18 @@ function Assert-PostgresRestoreEvidence {
         throw "$Path.securityMetadata.databaseSecurity.owner disagrees with connection.databaseOwner."
     }
     if ($SeparatedRoles -or $Evidence.evidenceOrigin -ceq 'BackupSnapshot') {
-        Assert-SeparatedEvidenceCoverage $Evidence.securityMetadata "$Path.securityMetadata"
+        Assert-SeparatedEvidenceCoverage $Evidence.securityMetadata "$Path.securityMetadata" $ExpectedMigrationProfile
     }
 }
 
 function Test-DigestInventory {
     param(
         [Parameter(Mandatory)]$Digests,
-        [Parameter(Mandatory)][string]$Label
+        [Parameter(Mandatory)][string]$Label,
+        [int]$Profile = 0
     )
 
-    $expectedTables = @(Get-ExpectedM1Tables | Sort-Object)
+    $expectedTables = @(Get-ExpectedM1Tables -Profile $Profile | Sort-Object)
     $list = @($Digests)
     if ($list.Count -ne $expectedTables.Count) {
         throw "$Label table digest count mismatch: expected $($expectedTables.Count), actual $($list.Count)."
@@ -1003,6 +1020,127 @@ function Test-NormalizedAclEquality {
     }
 }
 
+function Get-RequiredAuditProtectionTriggers {
+    param(
+        [Parameter(Mandatory)][array]$Migrations,
+        [Parameter(Mandatory)][ValidateRange(1, 6)][int]$Profile
+    )
+
+    Test-SupportedMigrationProfile -Migrations $Migrations -Label 'AuditTriggerHistory' -ExpectedProfile $Profile
+
+    $required = @(
+        [pscustomobject]@{
+            tableName = 'plt_audit_event'
+            triggerName = 'trg_plt_audit_event_no_update'
+            enabledState = 'O'
+            definition = 'CREATE TRIGGER trg_plt_audit_event_no_update BEFORE UPDATE ON public.plt_audit_event FOR EACH ROW EXECUTE FUNCTION public.plt_audit_event_append_only()'
+        },
+        [pscustomobject]@{
+            tableName = 'plt_audit_event'
+            triggerName = 'trg_plt_audit_event_no_delete'
+            enabledState = 'O'
+            definition = 'CREATE TRIGGER trg_plt_audit_event_no_delete BEFORE DELETE ON public.plt_audit_event FOR EACH ROW EXECUTE FUNCTION public.plt_audit_event_append_only()'
+        }
+    )
+    if ($Profile -ge 2) {
+        $required += @(
+            [pscustomobject]@{
+                tableName = 'plt_audit_checkpoint'
+                triggerName = 'trg_plt_audit_checkpoint_no_update'
+                enabledState = 'O'
+                definition = 'CREATE TRIGGER trg_plt_audit_checkpoint_no_update BEFORE UPDATE ON public.plt_audit_checkpoint FOR EACH ROW EXECUTE FUNCTION public.plt_audit_event_append_only()'
+            },
+            [pscustomobject]@{
+                tableName = 'plt_audit_checkpoint'
+                triggerName = 'trg_plt_audit_checkpoint_no_delete'
+                enabledState = 'O'
+                definition = 'CREATE TRIGGER trg_plt_audit_checkpoint_no_delete BEFORE DELETE ON public.plt_audit_checkpoint FOR EACH ROW EXECUTE FUNCTION public.plt_audit_event_append_only()'
+            }
+        )
+    }
+    return $required
+}
+
+function Test-AuditProtectionTriggers {
+    param(
+        [Parameter(Mandatory)]$SourceSec,
+        [Parameter(Mandatory)]$RestoredSec,
+        [Parameter(Mandatory)][array]$Migrations,
+        [Parameter(Mandatory)][ValidateRange(1, 6)][int]$Profile
+    )
+
+    $required = @(Get-RequiredAuditProtectionTriggers -Migrations $Migrations -Profile $Profile)
+    foreach ($section in @(
+        @{ Name = 'SourceEvidence'; Security = $SourceSec },
+        @{ Name = 'RestoredEvidence'; Security = $RestoredSec }
+    )) {
+        $triggers = @($section.Security.triggers)
+        if ($triggers.Count -ne $required.Count) {
+            throw ("Audit trigger count mismatch for {0}: expected {1}, actual {2}." -f $section.Name, $required.Count, $triggers.Count)
+        }
+
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        foreach ($trigger in $triggers) {
+            if ($null -eq $trigger.PSObject.Properties['tableName'] -or
+                $null -eq $trigger.PSObject.Properties['triggerName'] -or
+                $null -eq $trigger.PSObject.Properties['enabledState'] -or
+                $null -eq $trigger.PSObject.Properties['definition']) {
+                throw "Security evidence is incomplete: '$($section.Name).securityMetadata.triggers' is missing required fields."
+            }
+            $key = "$($trigger.tableName)/$($trigger.triggerName)"
+            if (-not $seen.Add($key)) {
+                throw "Duplicate audit trigger identity '$key' in $($section.Name)."
+            }
+        }
+
+
+        foreach ($trigger in $triggers) {
+            $recognized = @($required | Where-Object {
+                [string]$_.tableName -ceq [string]$trigger.tableName -and
+                [string]$_.triggerName -ceq [string]$trigger.triggerName
+            })
+            if ($recognized.Count -eq 0) {
+                throw "Unexpected trigger identity '$($trigger.tableName)/$($trigger.triggerName)' in $($section.Name)."
+            }
+        }
+
+        foreach ($expect in $required) {
+            $matches = @($triggers | Where-Object {
+                [string]$_.tableName -ceq $expect.tableName -and
+                [string]$_.triggerName -ceq $expect.triggerName
+            })
+            if ($matches.Count -eq 0) {
+                throw "Missing required audit trigger '$($expect.tableName)/$($expect.triggerName)' in $($section.Name)."
+            }
+            if ($matches.Count -ne 1) {
+                throw "Ambiguous or duplicate audit trigger '$($expect.tableName)/$($expect.triggerName)' in $($section.Name)."
+            }
+            $actual = $matches[0]
+            if ([string]$actual.enabledState -cne 'O') {
+                throw "Audit trigger '$($expect.tableName)/$($expect.triggerName)' is disabled or not in enabled state 'O' in $($section.Name)."
+            }
+            $operation = if ($expect.triggerName -cmatch 'no_update') { 'UPDATE' } else { 'DELETE' }
+            $definition = [string]$actual.definition
+            if ($definition -cnotmatch "(?is)\bBEFORE\s+$operation\b") {
+                throw "Audit trigger '$($expect.tableName)/$($expect.triggerName)' in $($section.Name) has conflicting timing or operation."
+            }
+            if ($definition -cnotmatch ("(?is)\bON\s+(?:public\.)?" + [regex]::Escape($expect.tableName) + "\b")) {
+                throw "Audit trigger '$($expect.tableName)/$($expect.triggerName)' in $($section.Name) has an unexpected trigger table."
+            }
+            if ($definition -cnotmatch '(?is)\bEXECUTE\s+(?:FUNCTION|PROCEDURE)\s+(?:public\.)?plt_audit_event_append_only\s*\(\s*\)') {
+                throw "Audit trigger '$($expect.tableName)/$($expect.triggerName)' in $($section.Name) does not bind the required append-only function."
+            }
+        }
+
+    }
+
+    $sourceTriggers = @($SourceSec.triggers | Sort-Object tableName, triggerName)
+    $restoredTriggers = @($RestoredSec.triggers | Sort-Object tableName, triggerName)
+    if ((ConvertTo-CanonicalMetadataJson $sourceTriggers) -cne (ConvertTo-CanonicalMetadataJson $restoredTriggers)) {
+        throw "Trigger definitions or enabled states mismatch between source and restored databases."
+    }
+}
+
 function Test-SecurityMetadataMatch {
     param(
         [Parameter(Mandatory)]$SourceSec,
@@ -1014,7 +1152,9 @@ function Test-SecurityMetadataMatch {
         [string]$PostgresHost = '127.0.0.1',
         [int]$PostgresPort = 5432,
         [string]$AdminUser = 'postgres',
-        [string]$TargetDatabase = 'postgres'
+        [string]$TargetDatabase = 'postgres',
+        [int]$Profile = 0,
+        [array]$Migrations = @()
     )
 
     Assert-EvidenceFields $SourceSec 'SourceEvidence.securityMetadata' @{ columnAcls = 'array'; defaultPrivileges = 'array' }
@@ -1049,6 +1189,7 @@ function Test-SecurityMetadataMatch {
         'plt_statutory_parameter', 'sec_role', 'sec_role_permission',
         'sec_session', 'sec_user_role'
     )
+    if ($Profile -eq 1) { $expectedTenant = @($expectedTenant | Where-Object { $_ -cne 'plt_audit_checkpoint' }) }
 
     $srcTables = @($SourceSec.tables | Sort-Object -Property tableName)
     $rstTables = @($RestoredSec.tables | Sort-Object -Property tableName)
@@ -1181,13 +1322,21 @@ function Test-SecurityMetadataMatch {
         throw "RLS policy definitions mismatch between source and restored databases."
     }
 
-    $srcTriggers = @($SourceSec.triggers | Sort-Object tableName, triggerName)
-    $rstTriggers = @($RestoredSec.triggers | Sort-Object tableName, triggerName)
-    if ($rstTriggers.Count -lt 4) {
-        throw "Audit protection trigger count too low: expected at least 4, actual $($rstTriggers.Count)."
-    }
-    if ((ConvertTo-CanonicalMetadataJson $srcTriggers) -cne (ConvertTo-CanonicalMetadataJson $rstTriggers)) {
-        throw "Trigger definitions or enabled states mismatch between source and restored databases."
+    if ($Profile -gt 0) {
+        if ($Migrations -isnot [array] -or $Migrations.Count -eq 0) {
+            throw "Migration history is missing for migration-profile-aware audit trigger validation."
+        }
+        Test-AuditProtectionTriggers -SourceSec $SourceSec -RestoredSec $RestoredSec `
+            -Migrations $Migrations -Profile $Profile
+    } else {
+        $srcTriggers = @($SourceSec.triggers | Sort-Object tableName, triggerName)
+        $rstTriggers = @($RestoredSec.triggers | Sort-Object tableName, triggerName)
+        if ($rstTriggers.Count -lt 4) {
+            throw "Audit protection trigger count too low: expected at least 4, actual $($rstTriggers.Count)."
+        }
+        if ((ConvertTo-CanonicalMetadataJson $srcTriggers) -cne (ConvertTo-CanonicalMetadataJson $rstTriggers)) {
+            throw "Trigger definitions or enabled states mismatch between source and restored databases."
+        }
     }
 }
 
@@ -1197,7 +1346,8 @@ function Test-DatabaseAndRoleSecurityInvariants {
         [Parameter(Mandatory)][string]$ExpectedOwnerRole,
         [Parameter(Mandatory)][string]$ExpectedRuntimeRole,
         [Parameter(Mandatory)][string]$EvidenceOrigin,
-        [bool]$RuntimeAccessWithheld = $false
+        [bool]$RuntimeAccessWithheld = $false,
+        [int]$Profile = 0
     )
 
     # The separated-role contract is authoritative for evidence captured from the separated finvia_test
@@ -1210,7 +1360,8 @@ function Test-DatabaseAndRoleSecurityInvariants {
         'sec_role', 'sec_role_permission', 'sec_user', 'sec_user_role', 'sec_session',
         'plt_sequence', 'plt_command_idempotency', 'plt_outbox', 'plt_audit_chain'
     )
-    $appendOnlyTables = @('plt_audit_event', 'plt_audit_checkpoint')
+    $appendOnlyTables = @('plt_audit_event')
+    if ($Profile -ne 1) { $appendOnlyTables += 'plt_audit_checkpoint' }
     $historyTable = '__EFMigrationsHistory'
     $approvedTables = @($amendableTables + $appendOnlyTables + $historyTable)
     $tablePrivileges = @('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'MAINTAIN')
@@ -1531,29 +1682,25 @@ function Test-DatabaseAndRoleSecurityInvariants {
 function Test-SupportedMigrationProfile {
     param(
         [Parameter(Mandatory)]$Migrations,
-        [Parameter(Mandatory)][string]$Label
+        [Parameter(Mandatory)][string]$Label,
+        [int]$ExpectedProfile = 0
     )
 
-    $actual = @($Migrations | ForEach-Object { [string]$_ } | Sort-Object -CaseSensitive)
-    $historical3 = @(
-        '20261130122056_InitialCreate',
-        '20261130130343_AddAuditCheckpoint',
-        '20261130134050_AddStatutoryParameterRangeChecks'
-    ) | Sort-Object
-    $current5 = @(
-        '20261130122056_InitialCreate',
-        '20261130130343_AddAuditCheckpoint',
-        '20261130134050_AddStatutoryParameterRangeChecks',
-        '20261201131502_AddSessionFamilyId',
-        '20261201134444_AddCommandIdempotencyRequestHash'
-    ) | Sort-Object
-
-    $actualJoined = $actual -join ','
-    if (($actual.Count -eq $historical3.Count -and $actualJoined.Equals(($historical3 -join ','), [StringComparison]::Ordinal)) -or
-        ($actual.Count -eq $current5.Count -and $actualJoined.Equals(($current5 -join ','), [StringComparison]::Ordinal))) {
-        return
+    if ($Migrations -isnot [array]) { throw "$Label.migrations must be a JSON array." }
+    Assert-EvidenceStrings $Migrations "$Label.migrations" -Distinct
+    $approved = @(Get-FinviaM1MigrationIds)
+    if ($ExpectedProfile -eq 0) {
+        $actual = @($Migrations | Sort-Object -CaseSensitive)
+        $allowedCounts = @(3, 5)
+    } else {
+        $actual = $Migrations
+        $allowedCounts = @($ExpectedProfile)
     }
-    throw "$Label.migrations contains unsupported migration profile: [$actualJoined]."
+    if ($actual.Count -gt 0 -and $actual.Count -le $approved.Count -and $actual.Count -in $allowedCounts) {
+        $expected = $approved[0..($actual.Count - 1)]
+        if (($actual -join ',') -ceq ($expected -join ',')) { return }
+    }
+    throw "$Label.migrations contains an unsupported migration profile."
 }
 
 function Test-PostRestoreVerification {
@@ -1567,10 +1714,17 @@ function Test-PostRestoreVerification {
         [bool]$IsRemappedMode = $false,
         [bool]$RuntimeAccessWithheld = $false,
         [int]$ExpectedServerPort = 5432,
-        [string]$ExpectedIsolatedSystemIdentifier = ''
+        [string]$ExpectedIsolatedSystemIdentifier = '',
+        [int]$ExpectedMigrationProfile = 0,
+        [string]$ExpectedSchemaCatalogSha256 = ''
     )
 
-    $identity = @{ ExpectedServerPort = $ExpectedServerPort; ExpectedIsolatedSystemIdentifier = $ExpectedIsolatedSystemIdentifier }
+    $identity = @{
+        ExpectedServerPort = $ExpectedServerPort
+        ExpectedIsolatedSystemIdentifier = $ExpectedIsolatedSystemIdentifier
+        ExpectedMigrationProfile = $ExpectedMigrationProfile
+        ExpectedSchemaCatalogSha256 = $ExpectedSchemaCatalogSha256
+    }
     Assert-PostgresRestoreEvidence $SourceEvidence 'SourceEvidence' @identity
     $separated = $SourceEvidence.evidenceOrigin -ceq 'BackupSnapshot'
     Assert-PostgresRestoreEvidence $RestoredEvidence 'RestoredEvidence' -SeparatedRoles:$separated @identity
@@ -1587,9 +1741,9 @@ function Test-PostRestoreVerification {
         }
     }
 
-    Test-SupportedMigrationProfile -Migrations $SourceEvidence.migrations -Label 'SourceEvidence'
-    Test-SupportedMigrationProfile -Migrations $Manifest.migrations -Label 'Manifest'
-    Test-SupportedMigrationProfile -Migrations $RestoredEvidence.migrations -Label 'RestoredEvidence'
+    Test-SupportedMigrationProfile -Migrations $SourceEvidence.migrations -Label 'SourceEvidence' -ExpectedProfile $ExpectedMigrationProfile
+    Test-SupportedMigrationProfile -Migrations $Manifest.migrations -Label 'Manifest' -ExpectedProfile $ExpectedMigrationProfile
+    Test-SupportedMigrationProfile -Migrations $RestoredEvidence.migrations -Label 'RestoredEvidence' -ExpectedProfile $ExpectedMigrationProfile
 
     $manifestMigs = @($Manifest.migrations | ForEach-Object { [string]$_ } | Sort-Object -Unique)
     $sourceMigs = @($SourceEvidence.migrations | ForEach-Object { [string]$_ } | Sort-Object -Unique)
@@ -1600,8 +1754,8 @@ function Test-PostRestoreVerification {
         throw ("Migration set mismatch: manifest=[{0}], source=[{1}], restored=[{2}]." -f ($manifestMigs -join ','), ($sourceMigs -join ','), ($restoredMigs -join ','))
     }
 
-    $srcInv = Test-DigestInventory -Digests $SourceEvidence.tableDigests -Label 'SourceEvidence'
-    $rstInv = Test-DigestInventory -Digests $RestoredEvidence.tableDigests -Label 'RestoredEvidence'
+    $srcInv = Test-DigestInventory -Digests $SourceEvidence.tableDigests -Label 'SourceEvidence' -Profile $ExpectedMigrationProfile
+    $rstInv = Test-DigestInventory -Digests $RestoredEvidence.tableDigests -Label 'RestoredEvidence' -Profile $ExpectedMigrationProfile
 
     foreach ($tbl in $srcInv.ByName.Keys) {
         $s = $srcInv.ByName[$tbl]
@@ -1636,6 +1790,8 @@ function Test-PostRestoreVerification {
         -PostgresHost $PostgresHost `
         -PostgresPort $PostgresPort `
         -AdminUser $AdminUser `
+        -Profile $ExpectedMigrationProfile `
+        -Migrations $SourceEvidence.migrations `
         -TargetDatabase $ExpectedDatabase
 
     $ownerForInvariants = if ([string]::IsNullOrWhiteSpace($ExpectedOwnerRole)) {
@@ -1650,7 +1806,7 @@ function Test-PostRestoreVerification {
         -ExpectedOwnerRole $ownerForInvariants `
         -ExpectedRuntimeRole $ExpectedRuntimeRole `
         -EvidenceOrigin ([string]$SourceEvidence.evidenceOrigin) `
-        -RuntimeAccessWithheld $RuntimeAccessWithheld
+        -RuntimeAccessWithheld $RuntimeAccessWithheld -Profile $ExpectedMigrationProfile
 }
 
 # Validate the invocation before reading evidence or contacting PostgreSQL.
@@ -1664,6 +1820,7 @@ if ($ExpectedIsolatedSystemIdentifier -cne '') {
 }
 $maintenanceArgument = Get-FinviaM1LibpqDatabase 'postgres' $ExpectedIsolatedSystemIdentifier $IsolatedTrustAnchor
 $targetArgument = Get-FinviaM1LibpqDatabase $TargetDatabase $ExpectedIsolatedSystemIdentifier $IsolatedTrustAnchor
+Assert-FinviaM1ProfileContract $ExpectedMigrationProfile $ExpectedSchemaCatalogSha256 $ExpectedIsolatedSystemIdentifier
 if ($AdminUser -notmatch '^[a-zA-Z0-9_]+$') {
     throw "Invalid PostgreSQL admin user '$AdminUser'."
 }
@@ -1721,15 +1878,22 @@ if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) {
     $jsonParameters['DateKind'] = 'String'
 }
 $sourceEvidence = ConvertFrom-Json @jsonParameters
-Assert-PostgresRestoreEvidence $sourceEvidence 'SourceEvidence' -ExpectedServerPort $PostgresPort -ExpectedIsolatedSystemIdentifier $ExpectedIsolatedSystemIdentifier
-if ($ExpectedIsolatedSystemIdentifier -cne '' -and
-    ($sourceEvidence.evidenceOrigin -cne 'BackupSnapshot' -or $sourceEvidence.connection.databaseOwner -cne 'finvia_owner' -or
-        $sourceEvidence.migrations.Count -ne 5)) {
-    throw 'Isolated M1 recovery requires a current five-migration BackupSnapshot owned by finvia_owner.'
-}
-if ($ExpectedIsolatedSystemIdentifier -cne '') {
+Assert-PostgresRestoreEvidence $sourceEvidence 'SourceEvidence' -ExpectedServerPort $PostgresPort `
+    -ExpectedIsolatedSystemIdentifier $ExpectedIsolatedSystemIdentifier -ExpectedMigrationProfile $ExpectedMigrationProfile `
+    -ExpectedSchemaCatalogSha256 $ExpectedSchemaCatalogSha256
+if ($ExpectedMigrationProfile -gt 0) {
+    if ($sourceEvidence.evidenceOrigin -cne 'BackupSnapshot' -or $sourceEvidence.connection.databaseOwner -cne 'finvia_owner' -or
+        $RemappedOwner -or $ExpectedRuntimeRole -cne 'finvia_app') {
+        throw 'A catalog-bound restore requires an original-owner BackupSnapshot and the separated-role contract.'
+    }
     Test-DatabaseAndRoleSecurityInvariants -RestoredSec $sourceEvidence.securityMetadata `
-        -ExpectedOwnerRole 'finvia_owner' -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot'
+        -ExpectedOwnerRole 'finvia_owner' -ExpectedRuntimeRole 'finvia_app' -EvidenceOrigin 'BackupSnapshot' -Profile $ExpectedMigrationProfile
+    Test-AuditProtectionTriggers -SourceSec $sourceEvidence.securityMetadata -RestoredSec $sourceEvidence.securityMetadata `
+        -Migrations $sourceEvidence.migrations -Profile $ExpectedMigrationProfile
+    $sourceDigests = Test-DigestInventory -Digests $sourceEvidence.tableDigests -Label 'SourceEvidence' -Profile $ExpectedMigrationProfile
+    if ($sourceDigests.Aggregate -cne $sourceEvidence.aggregateSha256) {
+        throw 'SourceEvidence aggregate checksum does not match its profile table digests.'
+    }
 }
 
 # Read the manifest bytes once, hash exactly those bytes, and parse those same bytes. The trusted
@@ -1789,8 +1953,8 @@ if (-not [string]::IsNullOrWhiteSpace($PostRestoreEvidenceOutputPath)) {
         }
     }
 }
-Test-SupportedMigrationProfile -Migrations $sourceEvidence.migrations -Label 'SourceEvidence'
-Test-SupportedMigrationProfile -Migrations $manifest.migrations -Label 'Manifest'
+Test-SupportedMigrationProfile -Migrations $sourceEvidence.migrations -Label 'SourceEvidence' -ExpectedProfile $ExpectedMigrationProfile
+Test-SupportedMigrationProfile -Migrations $manifest.migrations -Label 'Manifest' -ExpectedProfile $ExpectedMigrationProfile
 $srcMigsSorted = (@($sourceEvidence.migrations | ForEach-Object { [string]$_ } | Sort-Object -Unique) -join ',')
 $manMigsSorted = (@($manifest.migrations | ForEach-Object { [string]$_ } | Sort-Object -Unique) -join ',')
 if ($srcMigsSorted -cne $manMigsSorted) {
@@ -2041,6 +2205,8 @@ COMMIT;
         -ExpectedServerPort $PostgresPort `
         -ExpectedIsolatedSystemIdentifier $ExpectedIsolatedSystemIdentifier `
         -IsolatedTrustAnchor $IsolatedTrustAnchor `
+        -ExpectedMigrationProfile $ExpectedMigrationProfile `
+        -ExpectedSchemaCatalogSha256 $ExpectedSchemaCatalogSha256 `
         -ExpectedUser $AdminUser
 
     Test-PostRestoreVerification `
@@ -2053,7 +2219,9 @@ COMMIT;
         -IsRemappedMode ([bool]$RemappedOwner) `
         -RuntimeAccessWithheld $runtimeAccessWithheld `
         -ExpectedServerPort $PostgresPort `
-        -ExpectedIsolatedSystemIdentifier $ExpectedIsolatedSystemIdentifier
+        -ExpectedIsolatedSystemIdentifier $ExpectedIsolatedSystemIdentifier `
+        -ExpectedMigrationProfile $ExpectedMigrationProfile `
+        -ExpectedSchemaCatalogSha256 $ExpectedSchemaCatalogSha256
 
     if ($runtimeAccessWithheld) {
         New-FinviaRestoreSqlFile -Path $aclReleaseSqlPath -Content (Get-FinviaDatabaseAclSql -Phase ReleaseRuntime)

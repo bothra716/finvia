@@ -119,27 +119,6 @@ function Get-Sha256HexFromString {
     }
 }
 
-function Get-ExpectedM1Tables {
-    return @(
-        '__EFMigrationsHistory',
-        'plt_audit_chain',
-        'plt_audit_checkpoint',
-        'plt_audit_event',
-        'plt_command_idempotency',
-        'plt_company',
-        'plt_company_period',
-        'plt_outbox',
-        'plt_sequence',
-        'plt_statutory_domain_record',
-        'plt_statutory_parameter',
-        'sec_role',
-        'sec_role_permission',
-        'sec_session',
-        'sec_user',
-        'sec_user_role'
-    )
-}
-
 function Stop-OwnedProcessTree {
     param([Parameter(Mandatory)]$Process)
     if ($null -eq $Process) { return }
@@ -174,7 +153,9 @@ function Invoke-FinviaPostgresEvidenceCollection {
         [string]$SnapshotId = '',
         [int]$TimeoutSeconds = 120,
         [string]$ExpectedIsolatedSystemIdentifier = '',
-        [IO.FileStream]$IsolatedTrustAnchor
+        [IO.FileStream]$IsolatedTrustAnchor,
+        [int]$ExpectedMigrationProfile = 0,
+        [string]$ExpectedSchemaCatalogSha256 = ''
     )
 
     if ($TimeoutSeconds -le 0) {
@@ -219,6 +200,7 @@ function Invoke-FinviaPostgresEvidenceCollection {
     }
     $databaseArgument = Get-FinviaM1LibpqDatabase $Database $ExpectedIsolatedSystemIdentifier $IsolatedTrustAnchor
     if ($ExpectedIsolatedSystemIdentifier -cne '') { $databaseArgument = '"' + $databaseArgument + '"' }
+    Assert-FinviaM1ProfileContract $ExpectedMigrationProfile $ExpectedSchemaCatalogSha256 $ExpectedIsolatedSystemIdentifier
 
     $normalizedMigrations = @()
     if ($ExpectedMigrations) {
@@ -230,6 +212,24 @@ function Invoke-FinviaPostgresEvidenceCollection {
                 }
             }
         }
+    }
+    $catalogSetup = ''
+    $catalogEvidence = ''
+    if ($ExpectedMigrationProfile -gt 0) {
+        $profileMigrations = @((Get-FinviaM1MigrationIds)[0..($ExpectedMigrationProfile - 1)])
+        if ($normalizedMigrations.Count -gt 0 -and ($normalizedMigrations -join ',') -cne ($profileMigrations -join ',')) {
+            throw 'Explicit migration IDs disagree with the recovery profile.'
+        }
+        $normalizedMigrations = $profileMigrations
+        $catalogQuery = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'FinviaPostgresM1Catalog.sql')).Trim()
+        $catalogSetup = 'SET LOCAL search_path = pg_catalog, public;'
+        $catalogEvidence = "'schemaCatalogSha256', pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(($catalogQuery)::text, 'UTF8')), 'hex'),"
+    }
+    $checkpointDigest = ''
+    if ($ExpectedMigrationProfile -ne 1) {
+        $checkpointDigest = @'
+        (SELECT json_build_object('tableName', 'plt_audit_checkpoint', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id, t.checkpoint_id), ''), 'UTF8')), 'hex')) FROM public.plt_audit_checkpoint t),
+'@
     }
 
     $snapshotDirective = if ([string]::IsNullOrWhiteSpace($SnapshotId)) { '' } else { "SET TRANSACTION SNAPSHOT '$SnapshotId';" }
@@ -250,9 +250,11 @@ SET LOCAL DateStyle = 'ISO, YMD';
 SET LOCAL bytea_output = 'hex';
 SET LOCAL default_transaction_read_only = on;
 SET LOCAL row_security = off;
+$catalogSetup
 $isolationSql
 
 SELECT json_build_object(
+    $catalogEvidence
     'connection', json_build_object(
         $isolationJson
         'currentDatabase', current_database(),
@@ -278,7 +280,7 @@ SELECT json_build_object(
     'tableDigests', json_build_array(
         (SELECT json_build_object('tableName', '__EFMigrationsHistory', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t."MigrationId"), ''), 'UTF8')), 'hex')) FROM public."__EFMigrationsHistory" t),
         (SELECT json_build_object('tableName', 'plt_audit_chain', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id), ''), 'UTF8')), 'hex')) FROM public.plt_audit_chain t),
-        (SELECT json_build_object('tableName', 'plt_audit_checkpoint', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id, t.checkpoint_id), ''), 'UTF8')), 'hex')) FROM public.plt_audit_checkpoint t),
+$checkpointDigest
         (SELECT json_build_object('tableName', 'plt_audit_event', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id, t.seq), ''), 'UTF8')), 'hex')) FROM public.plt_audit_event t),
         (SELECT json_build_object('tableName', 'plt_command_idempotency', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id, t.command_id), ''), 'UTF8')), 'hex')) FROM public.plt_command_idempotency t),
         (SELECT json_build_object('tableName', 'plt_company', 'rowCount', COUNT(*)::bigint, 'sha256', encode(sha256(convert_to(COALESCE(string_agg(row_to_json(t)::text, E'\n' ORDER BY t.company_id), ''), 'UTF8')), 'hex')) FROM public.plt_company t),
@@ -635,7 +637,7 @@ COMMIT;
             throw "PostRestoreVerification evidence must never claim an importedSnapshotId."
         }
 
-        $expectedTables = Get-ExpectedM1Tables
+        $expectedTables = @(Get-ExpectedM1Tables -Profile $ExpectedMigrationProfile)
         $digests = @($payload.tableDigests | Sort-Object -Property tableName)
         if ($digests.Count -ne $expectedTables.Count) {
             throw "Expected $($expectedTables.Count) table digests, got $($digests.Count)."
@@ -675,6 +677,10 @@ COMMIT;
             tableDigests     = $digests
             aggregateSha256  = $aggregateSha256
             securityMetadata = $payload.securityMetadata
+        }
+        if ($ExpectedMigrationProfile -gt 0) {
+            Assert-FinviaM1CatalogEvidence $payload $ExpectedSchemaCatalogSha256 'Collected evidence'
+            $evidence['schemaCatalogSha256'] = $payload.schemaCatalogSha256
         }
 
         $jsonOut = $evidence | ConvertTo-Json -Depth 12

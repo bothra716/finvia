@@ -72,13 +72,13 @@ BEGIN
             IS DISTINCT FROM ARRAY[
                 '20261130122056_InitialCreate', '20261130130343_AddAuditCheckpoint',
                 '20261130134050_AddStatutoryParameterRangeChecks', '20261201131502_AddSessionFamilyId',
-                '20261201134444_AddCommandIdempotencyRequestHash']
+                '20261201134444_AddCommandIdempotencyRequestHash', '20261205100000_RepairLegacySessionFamilies']
     THEN
         RAISE EXCEPTION 'Unexpected M1 kernel relation inventory, ownership or migration history';
     END IF;
 
     IF /* M1_KERNEL_SCHEMA_MISMATCH */ TRUE THEN
-        RAISE EXCEPTION 'M1 kernel schema differs from the five-migration reference';
+        RAISE EXCEPTION 'M1 kernel schema differs from the migration-derived reference';
     END IF;
 
     IF (SELECT count(*) FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace) <> 1

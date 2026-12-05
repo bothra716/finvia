@@ -64,6 +64,11 @@ Phase 3 produced six design documents of high quality and one property that a st
 | `AD-25` | **XML-over-HTTP and a read-only SQL-over-HTTP endpoint** are the supported integration surfaces; native ODBC remains a separate, unverified, unclaimed capability. | 11 |
 | `AD-26` | Banking reconciliation is computed by Finvia from first principles, with stated signs, and every research limitation is carried as an explicit, withheld claim. | 12 |
 | `AD-27` | Synchronisation uses an **independent, company-scoped, hash-chained change log**; `<ALTERID>` is stored as an opaque attribute with no ordering semantics. | 13 |
+| `AD-28` | M1 finalizes the security and backup-protection architecture; M13 implements production Vault encryption, encrypted backups and signed manifests, after explicit security acceptance. | 15 |
+| `AD-29` | Historical audit anomalies and their evidence are preserved; current technical acceptance uses independent clean fixtures, with customer-facing repair and reconciliation in M13. | 16 |
+| `AD-30` | Reviewed M1 coverage floors remain; critical engines and defined scenarios receive explicit coverage, testing-method and staged-performance gates. | 17 |
+| `AD-31` | Company authentication, permissions, optional Finvia Vault and backup encryption are separate controls using customer-controlled credentials and offline recovery. | 18 |
+| `AD-32` | Source hosting is private and owner-controlled; hosted CI is isolated, separately evidenced and never runs on the owner's main PC. | 19 |
 
 ---
 
@@ -1207,6 +1212,60 @@ This addendum closes architecture questions. It cannot close these, and does not
 With this document, the thirteen requested architecture questions have a single answer each, the fifteen cross-document conflicts have a stated resolution, and every superseded clause is named. The approved technology stack is unchanged; no requirement has been added, removed or renumbered; no frozen research document was edited; no Tally operation was performed and no company data was touched; no application code was written and no implementation started.
 
 **Architecture approval remains the owner's decision.** On approval, Phase 4 begins at `M0` per `07` §2, with the §14.2 amendments as its first contract-freeze items — and with the statutory gates of §7 and the professional review of `L-01`…`L-10` running in parallel, as designed.
+
+This statement records the status of the original `AD-15`…`AD-27` addendum. On 6 December 2026 the owner separately approved `AD-28`…`AD-32` below. Those decisions amend only the identified requirement wording, delivery boundaries and acceptance evidence; they do not declare M1 formally accepted or close the remaining architecture or release gates.
+
+---
+
+## 15. M1 Security Architecture and M13 Protection Delivery (`AD-28`, D1)
+
+### 15.1 Decision
+
+M1 finalizes the production security architecture: company and backup protection boundaries, key-provider interface responsibilities, key-version metadata and compatibility rules, rotation, customer recovery and offline operation. The existing per-company data-key and AES-256-GCM direction in `AD-09` remains the architecture baseline; the key derivation and operating parameters are documented and security-reviewed in M1, not silently inferred from Tally.
+
+M1 does not claim that production Vault encryption, encrypted backups or cryptographically signed manifests have shipped. Their production implementation, migration, recovery exercises and operational controls are M13 deliverables. The existing checksum/integrity manifest remains required for M1 backup verification; a SHA-256 checksum is not a digital signature. Baseline data protection, authentication, authorization, isolation, audit integrity, secret handling and recoverability are not deferred or weakened. Explicit security acceptance is required before protected production use.
+
+### 15.2 Interfaces and versioning contract
+
+The M1 design records separate interfaces for company unlock/key lifecycle and backup protection/restore. They do not reuse user authentication or permission checks as encryption keys, and backup protection does not depend on the company being online. The key envelope records a stable key identifier, format/key version and the algorithm/KDF identifiers and parameters needed to interpret it. A reader must reject an unknown or unsupported version; it must not guess, downgrade or silently fall back. Rotation and recovery preserve the previous version until a verified transition is complete.
+
+The customer controls encryption and recovery credentials. Recovery must work offline using customer-held material; there is no universal master password or mandatory vendor key escrow. Credential loss may make protected data unrecoverable and must be clearly disclosed before activation. Exact user-flow and credential-sharing choices across the independent controls are recorded in the M1 security design.
+
+### 15.3 Requirement and milestone amendments
+
+| Existing requirement or clause | Explicit amendment |
+|:--|:--|
+| `REQ-SEC-003`, `NFR-SEC-01`, `DG-05`, `AD-09` | Finalize the architecture and interfaces in M1; implement and security-accept production Vault encryption in M13. Customer-controlled keys replace any interpretation of a universal master credential. |
+| `REQ-DMG-001/002`, `NFR-DAT-03/05`, `AD-10`, `DG-07` | M1 backup consistency, integrity checks, restore validation and recovery requirements remain. Production encrypted backups and cryptographically signed manifests are M13; checksums are not signatures. |
+| `REQ-SEC-004` | The explicit data-loss warning applies when the customer enables the optional Finvia Vault protection, not to company login or permission administration. |
+
+No baseline recoverability, integrity, audit, access-control or secret-handling requirement is waived. `01` §14 records the formal amendment without renumbering or deleting the original requirements.
+
+## 16. Historical Audit Anomalies and Evidence (`AD-29`, D2)
+
+Historical databases, corrupted archives, recovered backups and incident evidence are preserved in place. Historical audit anomalies are not repaired, deleted, rewritten, filtered from results or suppressed. Technical acceptance uses independently verified clean fixtures and reports them separately from historical contaminated or unresolved evidence. A likely test-contamination classification is not proof of provenance; unresolved anomalies remain explicitly unresolved.
+
+The M13 customer-facing workflow must provide controlled repair/recovery and reconciliation with before-and-after exception reporting. It must preserve the original evidence and audit trail, identify every proposed and completed change, and never turn a historical anomaly into a clean result by rewriting its history. This scopes `REQ-DMG-004`; it does not weaken `REQ-PLT-013`, `NFR-INT-02/05` or audit-chain verification.
+
+## 17. Testing and Quality Bar (`AD-30`, D3)
+
+Reviewed M1 test scope and coverage floors remain unchanged. The separate minimum for each critical financial calculation engine is 95% line coverage, with every documented worked example and every defined critical financial and security scenario verified. A percentage does not substitute for scenario verification, requirement traceability, independent expected values or a passing test; tests must not be weakened, skipped or removed to obtain a pass.
+
+Property-based testing, fault injection, mutation testing and end-to-end business-process acceptance testing are required techniques for the critical financial and security scopes. Statutory calculations require professional verification against applicable primary authority before production release; automated fixtures alone do not constitute professional sign-off.
+
+Performance testing progresses at 10,000, 100,000 and 1,000,000 vouchers. Before performance acceptance is enforced, the owner must approve reference hardware, representative workloads and measurable budgets (including concurrency, data shape and measurement conditions). Existing `NFR-PRF` values remain proposals until that basis is recorded; no performance result is implied by this decision.
+
+## 18. Customer-Controlled, Offline Security (`AD-31`, D4)
+
+Company authentication, user permissions, optional Finvia Vault encryption and backup encryption are independent security controls with separately documented authorization, lifecycle and recovery behavior. Customer-controlled encryption and recovery credentials remain usable offline. There is no universal master password and no mandatory vendor key escrow. Company authentication and permissions cannot be presented as a substitute for encryption, nor can Vault unlock be treated as authorization to perform company actions.
+
+Finvia adopts Tally-style security usability as a product objective only. It makes no claim to know or reproduce Tally's proprietary internal implementation. Detailed key custody and recovery mechanisms must be finalized before encrypted companies are activated; M13 production activation also requires explicit security acceptance.
+
+## 19. Owner-Controlled Repository and Isolated Hosted CI (`AD-32`, D5)
+
+The source repository is private and controlled by the owner; two-factor authentication is required. Before initial upload, scan the complete Git history. Do not upload credentials, actual accounting data, backups, proprietary binaries or raw research captures. Hosted CI uses isolated environments. The owner's main PC is never a self-hosted runner. Specialized Windows PostgreSQL recovery tests run only in a dedicated isolated environment. No paid service is adopted without explicit owner approval.
+
+Local test results and hosted CI results are separate evidence classes and must be labelled as such. A local pass cannot be reported as hosted verification; missing hosted artifacts remain a release/acceptance gap until collected from the isolated workflow.
 
 ---
 

@@ -52,12 +52,12 @@ Two classes of test are kept strictly separate throughout this document:
 
 | Prefix | Meaning | Count | Test relevance |
 |---|---|---|---|
-| `REQ-<MOD>-nnn` | Functional requirement, owned by one module | 207 | Each maps to one or more automated tests |
+| `REQ-<MOD>-nnn` | Functional requirement, owned by one module | 210 | Each maps to one or more automated tests |
 | `CR-nn` | Constraint requirement from research-environment limitation | 3 | Expressed as negative/constraint tests |
-| `NFR-<grp>-nn` | Non-functional requirement | 24 | Performance, security, integrity, data, compliance targets |
+| `NFR-<grp>-nn` | Non-functional requirement | 27 | Performance, security, integrity, data, compliance targets |
 | `OA-nn` | Project-owner attestation | 1 | OA-01 payroll enablement state (tested as fixture setup, not as verified behaviour) |
 | `VAL-nn` | Outstanding validation requirement | 18 | Gates that close or remain pending; Tally-dependent vs independent |
-| `G-n` | Build gate | 6 | Entry/exit criteria per phase |
+| `G-n` | Deprecated legacy gate alias | — | Use canonical `DG`/`IG`/`AG` identifiers and the alias mapping in `AD-19` |
 | `FRV-*` | Registry capability identifier | 219 | Preserved verbatim; never renumbered; used only as secondary traceability |
 
 **Module codes:** `PLT` platform, `SEC` security, `ACC` accounting, `INV` inventory, `MFG` manufacturing, `ORD` orders, `TAX` tax (GST/TDS/TCS), `BNK` banking, `PAY` payroll, `RPT` reporting, `IOX` import/export, `DMG` data management (backup/restore), `DOC` documents, `UIK` UI/keyboard, `API`/`MOB` API/mobile.
@@ -67,7 +67,7 @@ Two classes of test are kept strictly separate throughout this document:
 
 ## 3. Strategy Principles
 
-1. **Test pyramid, aligned to baseline v1.1: 210 FRs, 26 NFRs and 15 gates.** Unit and integration tests form the bulk (175 FRs + 22 NFRs), with API, browser, desktop and mobile layers adding the remaining 35 FRs and 4 NFRs. Fifteen gate/checkpoint validations ensure production readiness. Revised test distribution table below reflects these counts.
+1. **Test pyramid, aligned to the canonical baseline and `AD-19`: 210 functional requirements, 3 constraint requirements, 27 NFRs and 20 canonical gates.** Test-level scope is traced by requirement; obsolete layer subtotals and deprecated `G-n` aliases do not change acceptance scope.
 2. **No Tally dependency in CI.** The CI pipeline runs entirely on the Finvia stack (SQLite, Testcontainers PostgreSQL, Playwright, FlaUI, Maestro). Tally-dependent VAL tasks run only in a separate, manually triggered validation lane.
 3. **Money is exact decimal.** Every financial assertion uses `decimal` (or `decimal128`-equivalent). Binary floating point is prohibited in calculations and assertions (**NFR-DAT** assumption A-07).
 4. **Double-entry is enforced at the database boundary.** The invariant `Σ Debits ≡ Σ Credits` is asserted at commit, under fault injection and concurrent load (**NFR-INT-01**, **REQ-ACC-003**).
@@ -76,29 +76,38 @@ Two classes of test are kept strictly separate throughout this document:
 | Category | Count | Description |
 |---|---|---|
 | **Functional Requirements (FRs)** | **210** | Across all test levels: Unit, Integration, API, Browser, Desktop, Mobile |
-| **Non-Functional Requirements (NFRs)** | **26** | Performance, security, reliability, data integrity, precision |
-| **Gate/Checkpoint Validations** | **15** | Production readiness gates (G1–G6, G3, G5, etc.) |
+| **Constraint Requirements (CRs)** | **3** | Research-environment constraints retained as negative/constraint tests |
+| **Non-Functional Requirements (NFRs)** | **27** | Performance, security, reliability, data integrity, precision |
+| **Canonical Gate Identifiers** | **20** | `DG-01`…`DG-07`, `IG-01`…`IG-07`, `AG-01`…`AG-06`; see `AD-19` |
 
 ### Financial Precision Tests
 - **decimal(19,4) round-trip validation**: Assert that values stored as decimal(19,4) round-trip exactly through SQLite ↔ PostgreSQL, with no precision loss.
-- **Midpoint rounding invariants**: Assert decimal.quantize() with ROUND_HALF_EVEN (banker's rounding) at line level, then sum preserves total within 4dp tolerance.
-- **4dp tolerance assertions**: Allowable tolerance of ±0.0001 for all financial calculations; verifies that rounding at presentation layer (2dp) does not drift ledger values.
+- **Midpoint rounding invariants**: Assert the specified rounding mode at the defined calculation boundary; posted amounts and ledger invariants use exact equality at canonical precision (`AD-18`).
+- **Analytics tolerance**: Any tolerance applies only to explicitly defined, non-posted analytics; it is never used to pass a posted financial result.
 
 ### Overflow Tests
-- **Boundary value analysis for 
-umeric(19,4) range**: Test minimum (-99999999999999.9999) and maximum (99999999999999.9999) representable values; assert no arithmetic overflow in C# decimal operations.
-- **Maximum value assertions**: Verify that decimal.MaxValue checks are applied before any financial computation that could exceed the 
-umeric(19,4) envelope.
+- **Boundary value analysis for `numeric(19,4)` range**: Test minimum (-99999999999999.9999) and maximum (99999999999999.9999) representable values; assert no arithmetic overflow in C# decimal operations.
+- **Maximum value assertions**: Verify that decimal.MaxValue checks are applied before any financial computation that could exceed the `numeric(19,4)` envelope.
 
 ### Cross-Provider Consistency
-- **## 1.4 Company Isolation, Offline Fencing, Duplicate Command and Crash Recovery Tests\n\n### Company Isolation\n- **Zero cross-company reads** across all test levels (Unit, Integration, API, Browser, Desktop, Mobile). Every query scoped by `CompanyId`; any attempt to read another company's data is rejected at the API layer and database level (`REQ-PLT-001`, `NFR-DAT-01`).\n- **Traceability**: Every test maps to `REQ-PLT-001`; no test silently reads across companies. Assertions verify company-scoped row returns.\n\n### Offline Fencing\n- **Tests verifying `plt_offline_checkout` locks prevent concurrent edits**: Simulate offline checkout, edit, sync back; assert conflict detection via `plt_sync_conflict` when lock has expired and another writer modified the entity.\n- **Conflict detection on resume**: On reconnection, if the entity was modified offline, the system surfaces a conflict (`ManualReview` policy) rather than silently overwriting (`LastWriterWins` forbidden for financial records).\n\n### Duplicate Command (Idempotency)\n- **Idempotency tests via `plt_command_idempotency`**: Submit same `command_id` twice; assert second arrival returns `status = 'DUPLICATE'` without re-execution and no duplicate effects in financial tables.\n- **Result verification**: `result_json` on the idempotency row matches the original; `attempt_number` increments on each retry.\n\n### Crash Recovery\n- **Tests verifying recovery to last committed transaction point**: Simulate process kill at each pipeline stage (DbConnection close, mid-transaction throw, process kill); on restart, assert no orphan rows, no partial vouchers, and state reverts to last committed point.\n- **Assertions on restart**: Fault-injection harness closes DbConnection, throws mid-transaction, and kills the process; assertions run on restart verify invariant preservation.\nSQLite ↔ PostgreSQL equivalence**: One conformance suite runs on both providers; identical test results for all financial calculations, tax determinations, and inventory valuations. No provider-specific branches in domain code.
-- **Same assertions, same expectations**: Test fixtures compute expected values independently (not from Tally); parity is verified across both database dialects.
+
+- One conformance suite runs on SQLite and PostgreSQL with identical domain assertions for financial calculations, tax determinations and inventory valuations. Domain code has no provider-specific branches.
+- Fixtures use independently derived expected values, not Tally output. Provider differences are asserted only at the persistence boundary.
+
+### Company Isolation, Offline Fencing, Idempotency and Crash Recovery
+
+- **Company isolation:** zero cross-company reads or writes across unit, integration, API, browser, desktop and mobile tests. Resolve scope centrally and verify the application guard plus provider-specific database enforcement (`REQ-PLT-001`, `NFR-DAT-01`, `AD-16`).
+- **Offline fencing:** test the durable company-level checkout and epoch fencing (`AD-17`); reject stale writers, surface conflicting edits and never auto-merge financial changes.
+- **Idempotency:** submit the same `command_id` twice; verify replay returns the original result without re-execution or duplicate financial effects.
+- **Crash recovery:** inject connection closure, mid-transaction failure and process termination. After restart, verify no partial vouchers, orphan rows or state beyond the last committed transaction.
+
 
 5. **Immutable audit trail is tested by tamper attempt.** Every create/alter/cancel produces exactly one field-level JSON delta; UPDATE/DELETE on the audit store must fail (**NFR-INT-02**, **REQ-PLT-013**).
 6. **One transaction per command.** No distributed transactions or sagas for posting (**NFR-DAT-02**).
 7. **Company isolation by scoped rows, one database.** Cross-company reads/writes must be rejected at the API layer (**REQ-PLT-001**, **NFR-DAT-01**, assumption A-05).
 8. **TDD: Red → Green → Refactor.** No feature code without a failing test first (§10).
 9. **Parity claim standard:** functional parity is claimed only where evidence state is `VE` (P3-BASELINE decision D-04). Tests for `VP`/`DC`/`OB` requirements assert Finvia's own specification, not Tally behavioural parity.
+10. **Critical outcomes are not traded for a green build.** Property-based tests and fault injection cover defined financial and security scenarios; mutation testing checks assertion sensitivity; business-process acceptance tests exercise complete synthetic-company workflows. No test may be weakened, skipped or removed to achieve a pass (`AD-30`).
 
 ---
 
@@ -422,7 +431,7 @@ Per P3-BASELINE §8.5, a module is done only when its criterion is demonstrated 
 
 ## 9. CI/CD Test Execution
 
-### 9.1 Pipeline stages (GitHub Actions, free tier / self-hosted)
+### 9.1 Pipeline stages (isolated hosted CI)
 
 ```
 1. Lint & build            dotnet build -c Release
@@ -432,7 +441,7 @@ Per P3-BASELINE §8.5, a module is done only when its criterion is demonstrated 
 5. API                     dotnet test tests/API
 6. Performance (micro)     BenchmarkDotNet CI runs; fail on regression > threshold
 7. Load (k6)               k6 run against TestServer/API (staging-like)
-8. Coverage                coverlet + reportgenerator; gate ≥ 80% line on domain projects
+8. Coverage                coverlet + reportgenerator; apply roadmap §7.3 per-area floors and the reviewed M1 scope in `M1-ACCEPTANCE.md`
 9. Results                 trx upload; summary comment
 ```
 
@@ -447,6 +456,12 @@ Per P3-BASELINE §8.5, a module is done only when its criterion is demonstrated 
 ```
 13. VAL-01…VAL-10 reference verification            reported separately
 ```
+
+Hosted CI runs in isolated environments. The owner's main PC is never a self-hosted runner; specialized Windows PostgreSQL recovery requires a dedicated isolated environment. Local verification and hosted workflow evidence are separate evidence classes. No paid service is used without explicit owner approval (`AD-32`).
+
+Each critical financial calculation engine requires at least 95% line coverage separately, every documented worked example and verification of every defined critical financial and security scenario. This does not change the reviewed M1 coverage denominators or thresholds. Property-based testing, fault injection, mutation testing, business-process acceptance testing and requirement traceability are required; no test is weakened or skipped to meet a threshold (`AD-30`).
+
+Performance workloads progress at 10,000, 100,000 and 1,000,000 vouchers. Before enforcing performance acceptance, record owner-approved reference hardware, representative workloads and measurable budgets, including concurrency and measurement conditions. Existing `NFR-PRF` values remain proposals until ratified.
 
 ### 9.2 Parallelism and isolation
 - Integration tests use distinct databases/schemas per test class; Testcontainers gives a disposable PostgreSQL per run.

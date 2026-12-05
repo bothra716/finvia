@@ -2,9 +2,9 @@
 
 **Document ID**: `FINVIA-PHASE3.3-SECURITY-v1.0`
 **Date**: 29 November 2026
-**Status**: **DRAFT for owner review.** Phase 3 (architecture and design) artifact — no application code.
+**Status**: **DRAFT for owner review.** Phase 3 (architecture and design) artifact — no application code. Apply owner-approved `AD-28`/`AD-31` in `08` §§15/18 to protection timing and key custody; no proprietary Tally implementation is claimed.
 **Inputs**: `01-REQUIREMENTS-BASELINE.md` v1.1 (`REQ-SEC-*`, `REQ-PLT-*`, `REQ-IOX-*`, `REQ-API-*`, `REQ-DMG-*`, `REQ-MOB-*`, `NFR-SEC-*`, `NFR-DAT-*`), `02-SYSTEM-ARCHITECTURE.md` (`AD-01`…`AD-14`), `03-DATABASE-DESIGN.md` (schema, constraints), `TESTING-STRATEGY.md` (test levels and gates).
-**Gates supported**: `DG-06` (security architecture), `IG-03` (integration contracts), `IG-04` (offline sync), `AG-02` (data isolation acceptance).
+**Gates supported**: `DG-05` (encryption/key recovery), `DG-06` (audit persistence), `DG-07` (backup/restore integrity), `IG-06` (integration contracts), `IG-07` (offline sync durability), `AG-01` (data safety), `AG-04` (company isolation).
 
 ---
 
@@ -226,7 +226,7 @@ Deliberate cross-company documents are explicit paired vouchers with a shared `l
 | Property test: for random query shapes, no foreign-company row is returned | unit/integration |
 | Attempt to insert a voucher referencing another company's party | integration (must fail at FK) |
 | ODBC/XML/API enumeration of all entity ids for a low-privilege user | integration |
-| Two-account end-to-end data isolation | acceptance (`AG-02`) |
+| Two-account end-to-end data isolation | acceptance (`AG-04`) |
 | Direct SQL as the runtime role with a foreign `company_id` in the predicate | integration (must return and write nothing) |
 
 ### 3.6 Database-level safeguards
@@ -253,12 +253,12 @@ Where a provider cannot offer a row-level policy (SQLite), the trigger is not op
 
 | Store | Mechanism |
 |:--|:--|
-| SQLite (desktop) | SQLCipher, AES-256, per-company key derived from the company data key |
-| PostgreSQL | Volume/TDE at the platform layer **plus** application-level AES-256-GCM for `confidential` columns (bank account, identity numbers, salary components flagged sensitive) |
-| Object storage | Server-side encryption plus application-level envelope for exports |
-| Backups | Encrypted archive; the manifest is signed, the payload is not readable without the key |
+| SQLite (desktop) | M1 architecture retains SQLCipher/AES-256 and the per-company key hierarchy; production Vault encryption is implemented in M13 |
+| PostgreSQL | Mandatory baseline infrastructure/data protection remains. Production application-level AES-256-GCM for `confidential` columns is implemented and explicitly accepted in M13 |
+| Object storage | Baseline access controls remain mandatory; production application-level protection is completed with the M13 protection implementation |
+| Backups | M1 consistent snapshot and checksum/integrity manifest remain required. M13 encrypts production backup payloads and cryptographically signs manifests; the payload is not readable without customer-controlled recovery material |
 
-`AD-09` sets AES-256-GCM; the *reason* application-level column encryption remains even with TDE is that backups, replicas and support exports leave the encrypted volume.
+`AD-09` remains the encryption design baseline. Production Vault and backup protection are M13 work under `AD-28`; a SHA-256 checksum does not authenticate a manifest. Customer login, permissions, optional Vault protection and backup protection are separate controls (`AD-31`).
 
 ### 4.2 In transit
 
@@ -267,16 +267,17 @@ TLS 1.2 minimum (1.3 preferred), HSTS on web, no plaintext fallback for the XML 
 ### 4.3 Key hierarchy
 
 ```
-passphrase --Argon2id--> KEK --wraps--> company data key --wraps--> field keys
+customer-controlled credential --approved KDF--> versioned KEK --wraps--> per-company DEK
 ```
 
 | Concern | Rule |
 |:--|:--|
-| KEK storage | OS secure store (DPAPI/Keychain/Keystore) or an operator passphrase at startup; never in the database it protects |
-| Rotation | Company data key re-wraps without re-encrypting data; field keys re-encrypt lazily with a background job |
-| Loss | A lost KEK with no escrow means unrecoverable data — stated to the user at setup, with an escrow option |
-| Escrow | Owner-held recovery key, printed once, never stored server-side |
-| Compromise | Rotation procedure plus audit entry; affected records re-encrypted and a report produced |
+| Credential boundary | Customer-controlled encryption and recovery credentials; independent from company authentication and permissions |
+| Offline | Unlock and recovery must be available without a vendor service or network connection |
+| Versioning | The envelope identifies its format/key version and required algorithm/KDF parameters; unknown versions fail closed without downgrade |
+| Rotation | Re-wrap under the new customer-controlled key and retain the prior version until verification; preserve audit evidence |
+| Loss | No universal master password and no mandatory vendor key escrow. Disclose that lost customer-held recovery material may make protected data unrecoverable |
+| Production gate | M1 records the interface and lifecycle contract; M13 implements it and requires explicit security acceptance before activation |
 
 ### 4.4 Secrets
 
@@ -488,24 +489,22 @@ Closing a period takes an exclusive row lock on the period record; in-flight com
 
 | Type | Content | Frequency |
 |:--|:--|:--|
-| Full | Encrypted logical snapshot of all companies + manifest | Nightly + on demand |
+| Full | Consistent logical snapshot of all companies + integrity manifest; production encryption and manifest signing are M13 | Nightly + on demand |
 | Incremental | WAL/log archive since the last full | Continuous (server) |
-| Company export | Single company archive with schema version, row counts, SHA-256 | On demand, portable |
+| Company export | Single company archive with schema version, row counts and SHA-256 integrity data; production encryption is M13 | On demand, portable |
 | Pre-migration | Full snapshot before any schema change | Automatic |
 
 A snapshot is taken through the database's online backup API, never by copying files: copying a live SQLite file yields a torn database that passes a size check and fails an integrity check later.
 
 ### 8.2 Manifest
 
-```
-{ schema_version, companies:[{id,name,row_counts,checksum}], created_at, tool_version, prev_snapshot }
-```
+The M1 manifest carries schema/version, company identity, row counts, creation metadata and integrity checksums. In M13 it also carries a cryptographic signature and required key identifier; it never contains key material. A checksum detects accidental change but does not establish authenticity.
 
-The manifest is signed; restore verifies signature, schema compatibility and per-company checksums before any data is admitted.
+M1 restore verifies the trusted integrity metadata, schema compatibility and per-company checksums before admission. M13 additionally verifies the signature and backup decryption before staging. Both paths fail closed and leave existing data untouched on verification failure.
 
 ### 8.3 Restore
 
-1. Validate signature and manifest.
+1. Validate the integrity manifest. In M13, also verify its cryptographic signature and required decryption metadata.
 2. Restore into a **staging** database, never over the live one.
 3. Run integrity checks: FK validity, audit chain verification, trial balance per company, row counts vs manifest.
 4. Only on success, swap; the swap is audited and notifies all sessions.
@@ -722,7 +721,7 @@ Accounting-adjacent systems (CRM, e-commerce, payroll bureaus) connect through t
 | `T-02` | B1/B2 | Malicious insider with accountant rights alters a posted voucher | Audit chain + reversal-only corrections + separation of duties | Collusion between two privileged users — detection only |
 | `T-03` | B4 | Privilege escalation via a crafted API call | Server-side policy evaluator; UI-independent enforcement | None identified |
 | `T-04` | B5 | Tenant crossover through a missed filter | Three-layer isolation, composite FKs, property tests | A new raw-SQL query — mitigated by forbidding raw SQL outside a reviewed allow-list |
-| `T-05` | B7 | Backup theft | Encrypted archive, signed manifest, key not on the media | Weak operator passphrase |
+| `T-05` | B7 | Backup theft | M1 baseline access/integrity controls; customer-controlled backup encryption and signed manifest before protected production use in M13 | Production protection is not accepted until explicit security acceptance |
 | `T-06` | B8 | Rogue device writes after takeover | Fencing token; epoch rejection | Loss of unacknowledged local work — by design |
 | `T-07` | B8 | Replay of a captured sync batch | `command_id` idempotency + token binding | None identified |
 | `T-08` | B6 | Portal credential theft | Vault storage, per-GSTIN scope, rotation, no logging | Compromised operator workstation |
@@ -758,7 +757,7 @@ Accounting-adjacent systems (CRM, e-commerce, payroll bureaus) connect through t
 | Two sites claim one company | Epoch check | Lower epoch rejected | Refresh checkout | Unacknowledged local work |
 | Clock skew | Server seq authoritative | Ordered application | — | None |
 | Token theft | Reuse detection on refresh | Family revoked | Re-authenticate | None |
-| Restore of wrong backup | Manifest signature + company name | Refused at staging | Choose correct snapshot | None |
+| Restore of wrong backup | M1 integrity/catalog and company-scope checks; M13 also verifies signature and decryption | Refused at staging | Choose correct snapshot | None |
 
 ---
 
@@ -793,18 +792,20 @@ Accounting-adjacent systems (CRM, e-commerce, payroll bureaus) connect through t
 | `REQ-API-001`…`003` | §9.4 |
 | `REQ-DMG-001`…`005` | §8 |
 | `REQ-MOB-001`…`002` | §11.3 |
-| `NFR-SEC-01`…`06` | §1, §4, §5, §12 |
-| `NFR-DAT-01`…`14` | §6, §7, §8 |
+| `NFR-SEC-01`…`03` | §1, §4, §5, §12 |
+| `NFR-DAT-01`…`05` | §6, §7, §8 |
 | `AD-04`…`AD-12` | throughout |
+| `AD-28`, `AD-31` | §4, §8, §12 |
 
 | # | Open item | Default |
 |:--|:--|:--|
-| `S-01` | Key escrow mandatory or optional | Optional, disclosed at setup |
 | `S-02` | MFA mandatory for which roles | `tax.file_return`, `admin.*` in multi-user installs |
 | `S-03` | Audit retention minimum | parameter `STAT.RETENTION.AUDIT`, `draft` |
 | `S-04` | Checkout validity window and renewal policy | 90-day `offline_window`, renewable online; read-only for new documents at expiry, never auto-posting |
 | `S-05` | Whether mobile may post vouchers | approve-only by default |
 | `S-06` | GSP vs direct portal channel | adapter-selected, not architectural |
+
+`D-07`/`S-01` key-custody alternatives are resolved by owner-approved `AD-28/31`: customer-controlled offline recovery, no universal master password and no mandatory vendor escrow. Production protection remains gated on M13 implementation and explicit security acceptance. "Tally-style" describes usability only; no proprietary internal behavior is asserted.
 
 ---
 

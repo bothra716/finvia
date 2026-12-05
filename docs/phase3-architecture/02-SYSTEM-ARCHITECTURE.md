@@ -2,8 +2,8 @@
 
 **Document ID**: `FINVIA-PHASE3.2-SYSTEM-ARCHITECTURE-v1.0`
 **Date**: 29 November 2026
-**Status**: **DRAFT for owner review.** Phase 3 (architecture and design) artifact. Contains no application code.
-**Inputs**: `01-REQUIREMENTS-BASELINE.md` v1.1 (210 functional + 26 non-functional requirements), `FEATURE-REGISTRY.md` v1.0, `PROJECT-HANDOVER.md` §1.2 (approved stack), `REGISTRY-REVIEW.md`.
+**Status**: **DRAFT for owner review.** Phase 3 (architecture and design) artifact. Contains no application code. Read encryption and backup scope with owner-approved `AD-28` and `AD-31` in `08` §§15/18; these decisions set M1 design and M13 implementation boundaries.
+**Inputs**: `01-REQUIREMENTS-BASELINE.md` v1.1 (210 functional + 27 non-functional requirements), `FEATURE-REGISTRY.md` v1.0, `PROJECT-HANDOVER.md` §1.2 (approved stack), `REGISTRY-REVIEW.md`.
 **Constraints honoured**: stack unchanged (C#/.NET 10, ASP.NET Core, WPF + WebView2, React + TypeScript, React Native/Expo, SQLite, PostgreSQL, modular monolith, XML/ODBC/APIs). No frozen document modified. No Tally operation. No automation restart. No application code written.
 
 ---
@@ -22,8 +22,8 @@ Every decision below is made here, not deferred. Where a baseline gate remains o
 | `AD-06` | **Outbox + at-least-once domain events** for everything after commit (audit fan-out, report invalidation, dispatch, webhooks). Consumers idempotent by event ID. | §7.3 |
 | `AD-07` | **Single-writer-per-company offline model.** A company is checked out to one site; divergent concurrent writes to the same company are not supported and are rejected, not merged. | §8; commercial reality |
 | `AD-08` | **Authentication on every network surface** (desktop session, web, API, XML listener, SQL endpoint): local accounts + optional OIDC, JWT access tokens, per-request company scope. | `REQ-SEC-005`; §9 |
-| `AD-09` | **Encryption: AES-256-GCM at rest, per-company data key wrapped by a key-encryption key.** SQLite files use SQLCipher; PostgreSQL relies on volume/TDE plus application-level column encryption for bank and identity fields. | D-07 recommendation; §10 |
-| `AD-10` | **Backup is a consistent logical snapshot with a SHA-256 manifest, taken online without stopping the service**, restored through a validation pipeline. | `REQ-DMG-001/002`, `NFR-DAT-05`; §10.4 |
+| `AD-09` | **Encryption: AES-256-GCM at rest, per-company data key wrapped by a key-encryption key.** SQLite files use SQLCipher; PostgreSQL relies on volume/TDE plus application-level column encryption for bank and identity fields. Production Vault implementation is M13 after explicit security acceptance (`AD-28/31`). | `08` AD-28/31; §10 |
+| `AD-10` | **Backup is a consistent logical snapshot with a SHA-256 integrity manifest, taken online without stopping the service**, restored through a validation pipeline. Production backup encryption and cryptographic manifest signing are M13 (`AD-28`). | `REQ-DMG-001/002`, `NFR-DAT-05`; `08` AD-28; §10.4 |
 | `AD-11` | **API is a REST/JSON command façade over the same in-process command bus as the desktop**, plus three compatibility adapters: XML-over-HTTP (port 9000), read-only SQL views, file import/export. | `REQ-API-*`, `REQ-IOX-*`; §11 |
 | `AD-12` | **Stateless API nodes behind a load balancer; state lives in PostgreSQL and object storage.** Reporting reads projections, never the posting path. | `NFR-PRF-04`; §12 |
 | `AD-13` | **Reporting uses read models refreshed inside the same transaction boundary or by the outbox**, never a second valuation or a nightly rebuild as the source of truth. | `REQ-RPT-001`, `NFR-INT-01`; §7.5 |
@@ -481,21 +481,21 @@ Anonymous access to company data is impossible on every surface — there is no 
 
 ### 10.1 Encryption decision (answers D-07)
 
-**Recommended and adopted as the design default:**
+**M1 architecture decision (`AD-28/31`):** retain the per-company DEK and AES-256-GCM direction in `AD-09`, with the existing Argon2id design parameters below. The customer controls encryption and recovery credentials. There is no universal master password and no mandatory vendor key escrow. Company authentication, user permissions, optional Finvia Vault protection and backup protection are separate controls. Tally-style usability is a product objective, not a claim about Tally's proprietary implementation.
 
 | Layer | Mechanism |
 |:--|:--|
 | Data at rest — SQLite | SQLCipher (AES-256) on the company file; key never written beside the file |
 | Data at rest — PostgreSQL | Volume/disk encryption at the infrastructure layer **plus** application-level column encryption for bank account numbers, IFSC, identity numbers and vault secrets |
-| Key hierarchy | Per-company **data key (DEK)** (AES-256-GCM) wrapped by a **key-encryption key (KEK)**; KEK derived from the master password with **Argon2id** (memory 64 MiB, iterations 3, parallelism 4) or held in the OS keystore where a password is not used |
+| Key hierarchy | Per-company **data key (DEK)** (AES-256-GCM) wrapped by a **key-encryption key (KEK)**; the existing Argon2id design uses 64 MiB, 3 iterations and parallelism 4. Any local OS keystore integration remains customer-controlled and must preserve offline recovery |
 | In transit | TLS 1.2+ everywhere, including loopback where practical |
-| Backups | Encrypted with the company DEK; manifest carries the key identifier, never the key |
+| Backups | M1 requires the consistent snapshot and integrity manifest. M13 encrypts production backup payloads and cryptographically signs manifests; manifests carry a key identifier, never key material |
 
-**Recovery policy — the commercial consequence.** Password-derived KEK with no vendor escrow is the default: losing the master password loses the data, which is the behaviour `REQ-SEC-003` states. D-07's option (b) — customer-managed key with escrow — is offered for enterprises that require it, and the installation records which policy is in force. **The decision must be made before the first company is encrypted**, because it cannot be changed retroactively without a re-encryption migration.
+**Recovery policy.** Customer-held encryption and recovery credentials must work offline. The customer is responsible for preserving them; loss can make protected data unrecoverable and is disclosed before Vault activation. There is no vendor-held recovery path or mandatory escrow. M1 records the key-provider and recovery interfaces, key identifiers and versions, rotation behavior, and refusal behavior for unknown versions. Protected production use waits for M13 implementation and explicit security acceptance.
 
 ### 10.2 Key lifecycle
 
-Rotation re-wraps the DEK under a new KEK and is a single metadata operation, not a data rewrite. Rotation is supported on schedule (annual) and on demand (personnel change). Vault key loss is a documented support procedure that ends in data loss by design — the warning in `REQ-SEC-004` exists for this reason.
+Each envelope records its format/key version and the algorithm/KDF identifiers and parameters required to read it. Unknown or unsupported versions fail closed; no downgrade or guessed interpretation is allowed. Rotation re-wraps the DEK under a new customer-controlled KEK and retains the prior version until the transition is verified. Recovery works without a network or vendor service. M13 verifies these behaviors against the approved M1 design.
 
 ### 10.3 Secrets
 
@@ -512,9 +512,9 @@ No secret in code, config files, logs or client assets (`NFR-SEC-03`). Installat
 | Schedule | Hourly incremental (WAL/oplog shipping) optional; nightly full; on-demand before upgrade |
 | Retention | 7 daily, 4 weekly, 12 monthly, configurable per installation |
 | Verification | Automatic restore-to-scratch of the latest backup weekly, comparing row counts and a sampled checksum |
-| Off-site | Object storage target (S3-compatible or SMB share), encrypted client-side before upload |
+| Off-site | Object storage target (S3-compatible or SMB share); baseline access and integrity controls remain mandatory. Production client-side backup encryption is delivered in M13 |
 
-Backup is designed in package 3.1 and shipped in 4.1 (baseline §4.6, `DG-07`), because `NFR-DAT-05` makes recoverability a schema property.
+Consistent backup, integrity manifests, restore validation and recoverability remain required by baseline §4.6 and `NFR-DAT-05`; they are not deferred. Production encrypted backups and cryptographically signed manifests are M13 deliverables under `AD-28`. A checksum does not authenticate a manifest.
 
 ### 10.5 Restore
 
@@ -642,7 +642,7 @@ Structured logs with `correlation_id` and `command_id`; metrics for command late
 | Gate | Status after 3.2 |
 |:--|:--|
 | `DG-01` persistence topology (D-06) | **Closed** — §6, shared database default, per-company escape hatch |
-| `DG-05` encryption and key recovery (D-07) | **Recommendation made** — §10.1; owner must confirm escrow policy before first encryption |
+| `DG-05` encryption and key recovery (D-07) | **Architecture closed in M1** — owner-approved `AD-28/31`; customer-controlled offline recovery, no universal master or mandatory vendor escrow. Production implementation and explicit acceptance remain M13 |
 | `DG-06` audit persistence mechanism | **Closed** — §7.1/§7.2 and `NFR-INT-05` atomicity boundary |
 | `DG-07` backup/restore/integrity design | **Closed** — §10.4/§10.5 |
 | `DG-02` drill contract | Open — design package 3.6 |
@@ -667,7 +667,7 @@ Structured logs with `correlation_id` and `command_id`; metrics for command late
 
 ### 13.3 Open items for the owner
 
-1. **D-07 escrow policy** — default is no vendor recovery (§10.1). Confirm before the first company is encrypted; it is not reversible without re-encryption.
+1. **Production security acceptance** — required before protected production use. M13 must implement and verify the customer-controlled offline key lifecycle and encrypted/signed backup path specified by the M1 architecture (`AD-28/31`).
 2. **Offline scope** — the design supports one writable site per company (§8). If branch-level concurrent posting to the same company is required, that is a different product decision and must be taken now, not retrofitted.
 3. **Sizing figures** — §12.5 are planning targets pending the performance suite.
 4. **XML listener exposure** — off by default; enabling it on a public interface should require an explicit acknowledgement.

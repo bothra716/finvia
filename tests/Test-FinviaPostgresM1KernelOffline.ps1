@@ -60,12 +60,14 @@ $admission = [IO.File]::ReadAllText((Join-Path $here 'FinviaPostgresM1KernelAdmi
 $launcher = [IO.File]::ReadAllText((Join-Path $here 'Test-FinviaPostgresM1Recovery.ps1')).Replace("`r`n", "`n")
 $restriction = @'
     $controlAcl = if ($kernel) { 'REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM PUBLIC;' }
+'@
+$grantOrder = @'
     $grants = @"
 BEGIN;
 $controlAcl
 SET LOCAL ROLE finvia_owner;
 '@
-if (-not $launcher.Contains($restriction.TrimEnd()) -or
+if (-not $launcher.Contains($restriction.TrimEnd()) -or -not $launcher.Contains($grantOrder.Replace("`r`n", "`n").TrimEnd()) -or
     $admission -cnotlike "*WHEN has_function_privilege(runtime_oid, 'pg_catalog.pg_control_system()', 'EXECUTE')*THEN 'runtime_control_system_execute'*") {
     throw 'Kernel provisioning must revoke PUBLIC execute as postgres and verify effective runtime denial at admission.'
 }
@@ -95,7 +97,7 @@ $inventory = '{"columns":[["t",1,"id","integer",true,null],["t",2,"note","text",
     '"constraints":[["t","pk","PRIMARY KEY (id)"],["t","ck","CHECK ((id > 0))"]],' +
     '"indexes":[["t","pk","CREATE UNIQUE INDEX pk ON public.t USING btree (id)"]]}'
 $expected = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($inventory))
-$catalog = [IO.File]::ReadAllText((Join-Path $here 'FinviaPostgresM1KernelCatalog.sql'))
+$catalog = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $here) 'scripts/FinviaPostgresM1Catalog.sql'))
 $bound = Complete-FinviaM1KernelAdmissionSql $admission $catalog $expected $expected
 $digest = [Security.Cryptography.SHA256]::Create()
 try {

@@ -54,7 +54,11 @@ param(
     [int]$PostPublishDelayMs = 0,
 
     [string]$ExpectedIsolatedSystemIdentifier = '',
-    [IO.FileStream]$IsolatedTrustAnchor
+    [IO.FileStream]$IsolatedTrustAnchor,
+
+    [int]$ExpectedMigrationProfile = 0,
+
+    [string]$ExpectedSchemaCatalogSha256 = ''
 )
 
 Set-StrictMode -Version Latest
@@ -93,6 +97,7 @@ if ($ExpectedIsolatedSystemIdentifier -cne '') {
     if ($PgUser -cne 'postgres') { throw 'Isolated M1 snapshot export requires the postgres administrator.' }
 }
 $databaseArgument = Get-FinviaM1LibpqDatabase $Database $ExpectedIsolatedSystemIdentifier $IsolatedTrustAnchor
+Assert-FinviaM1ProfileContract $ExpectedMigrationProfile $ExpectedSchemaCatalogSha256 $ExpectedIsolatedSystemIdentifier
 if ($ExpectedIsolatedSystemIdentifier -cne '') { $databaseArgument = '"' + $databaseArgument + '"' }
 if ($Database -notmatch '^[a-zA-Z0-9_]+$') {
     throw "Invalid PostgreSQL database identifier '$Database'."
@@ -159,13 +164,10 @@ if (Test-Path -LiteralPath $publishedDir) {
     throw "Refusing to overwrite pre-existing publication directory '$publishedDir'."
 }
 
-$expectedCurrentM1Migrations = @(
-    '20261130122056_InitialCreate',
-    '20261130130343_AddAuditCheckpoint',
-    '20261130134050_AddStatutoryParameterRangeChecks',
-    '20261201131502_AddSessionFamilyId',
-    '20261201134444_AddCommandIdempotencyRequestHash'
-)
+# Keep the previously approved five-migration compatibility command. The new
+# current profile and isolated historical profiles require an independent catalog.
+$migrationCount = if ($ExpectedMigrationProfile -eq 0) { 5 } else { $ExpectedMigrationProfile }
+$expectedMigrations = @((Get-FinviaM1MigrationIds)[0..($migrationCount - 1)])
 
 $previousPgPassword = [Environment]::GetEnvironmentVariable('PGPASSWORD', 'Process')
 $allocations = New-Object System.Collections.Generic.List[IntPtr]
@@ -316,7 +318,9 @@ try {
         -ExpectedIsolatedSystemIdentifier $ExpectedIsolatedSystemIdentifier `
         -IsolatedTrustAnchor $IsolatedTrustAnchor `
         -ExpectedUser $PgUser `
-        -ExpectedMigrations $expectedCurrentM1Migrations `
+        -ExpectedMigrations $expectedMigrations `
+        -ExpectedMigrationProfile $ExpectedMigrationProfile `
+        -ExpectedSchemaCatalogSha256 $ExpectedSchemaCatalogSha256 `
         -SnapshotId $snapshotId `
         -TimeoutSeconds $evTimeoutSec
 

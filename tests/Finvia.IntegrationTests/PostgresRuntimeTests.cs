@@ -89,6 +89,7 @@ public sealed class PostgresRuntimeTests
             "20261130134050_AddStatutoryParameterRangeChecks",
             "20261201131502_AddSessionFamilyId",
             "20261201134444_AddCommandIdempotencyRequestHash",
+            "20261205100000_RepairLegacySessionFamilies",
         };
 
         Assert.Empty(pending);

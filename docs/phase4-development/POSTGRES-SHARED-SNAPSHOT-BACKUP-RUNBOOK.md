@@ -583,7 +583,7 @@ removes the owner and runtime strings for its lifetime, and every variable is re
 
 ## Isolated M1 clean recovery acceptance
 
-This test covers the current five-migration PostgreSQL profile for `NFR-DAT-05`. It starts a new
+The current run covers PostgreSQL profile 6 for `NFR-DAT-05`. It starts a new
 PostgreSQL 18 cluster bound to `127.0.0.1:55433`, derives the expected system identifier from its
 own control file, and uses separate generated SCRAM credentials for the administrator, migration
 owner, and application role. The fixture seeds two companies through the application, with two
@@ -626,13 +626,15 @@ $options = @{
 .\tests\Test-FinviaPostgresM1Recovery.ps1 @options
 ```
 
-The harness gets all three trusted file hashes from the shared-snapshot publisher. It requires
-manifest-hash rejection with the target still absent, then runs the existing guarded restore
-against a new target. It verifies the exact restored company and checkpoint inventory and runs
-the strict audit command in read-only mode for both companies. Success requires
-`POSTGRES_M1_RECOVERY_PASSED` with `ValidChains=2/2` and zero invalid chains, execution errors, and
-skips. The same-run source and restored evidence, manifest, and audit summary are under
-`<runDirectory>\evidence`. The summary records the system identifier and CA hash. At exit the
+The harness gets the trusted manifest, archive and source-evidence hashes from the shared-snapshot
+publisher. An incorrect manifest hash must leave the target absent. The guarded restore checks the
+migration prefix, table digests, security metadata and independently derived catalog before releasing
+runtime CONNECT. The harness compares the admitted and upgraded evidence, then verifies both audit
+chains in strict read-only mode. Current-profile success starts with
+`POSTGRES_M1_RECOVERY_PASSED: Profile=6 Current=6 ValidChains=2/2 InvalidChains=0 ExecutionErrors=0 SkippedCompanies=0`.
+The six JSON files under `<runDirectory>\evidence` contain the manifest, source, staged restored,
+admitted and upgraded evidence, and the recovery summary. The summary records the file hashes,
+system identifier and CA hash. At exit the
 harness rechecks the control file and terminates only the retained Windows job for its own
 postmaster and descendants. This is forced shutdown of a disposable cluster. Keep its private
 run directory for inspection and use the retained archive and evidence for acceptance.
@@ -641,8 +643,9 @@ CI exposes **M1 PostgreSQL clean recovery** as an owner-approved manual dispatch
 `m1-postgres-recovery` environment with the required owner approval and supply an ephemeral Windows
 x64 runner labeled `finvia-pg18-disposable`. The runner needs PostgreSQL 18 binaries at the path
 above or at its configured `FINVIA_M1_PG18_BIN` Actions variable. Dispatch with the exact token
-above. CI checks process and evidence results and uploads the four JSON evidence files. Retain
-the existing conformance, ACL lifecycle, and guarded-restore evidence for their own scopes.
+above. The `current` selection checks and uploads the six JSON files. The `populated-prior` selection
+checks six complete sets and the batch summary with their distinct cluster identifiers and hashes.
+Retain the conformance, ACL lifecycle and original guarded-restore evidence at their recorded revisions.
 
 The workflow pins the upstream commits for checkout v4.2.2, setup-dotnet v4.3.1, and
 upload-artifact v4.6.2. Offline checks enforce the exact pins.
@@ -660,3 +663,36 @@ captured restore security. The four create-only evidence copies matched their or
 SHA-256. The GitHub Actions run on the configured disposable Windows runner is pending.
 [Preserved recovery summary](../../artifacts/postgres/20261203T200543Z-m1-recovery-828dfca969db4042b8c729c7e16e739a/recovery-summary.json)
 [Checkpoint and evidence hashes](../../DEVELOPMENT-CHECKPOINT.md#owner-executed-isolated-m1-recovery-evidence)
+
+### Populated recovery and upgrade verification
+
+After independent review and separate authorization, use the
+[consolidated M1 owner procedure](M1-ACCEPTANCE.md#owner-procedure) with
+`-VerifyPopulatedMigrations`. It runs profiles 1–6 serially in fresh clusters using the same
+guarded endpoint. It checks five populated direct upgrades, six rollback and retry cases, six
+shared-snapshot restores, and 12 strict audit chains. Profile 1 predates the checkpoint table.
+Its restore verifies 15 tables and its upgrade verifies the new empty append-only table.
+Profiles 2–6 verify 16 tables. A failure keeps the run directory. Local verification of this
+revision and hosted execution remain pending.
+
+Catalog-bound backup and restore require the exact ordered profile and an independent
+`ExpectedSchemaCatalogSha256`. The harness derives the reference from clean approved migrations
+before seeding, with a separate catalog hash for the destination profile. The collector hashes
+the schema and data in one read-only transaction. The catalog covers M1 namespaces, relations,
+column definitions, constraints, indexes, policy roles and expressions, functions, triggers and
+migration history. The ACL and role evidence checks apply separately. This contract requires
+PostgreSQL 18 and the pinned migrations. It compares canonical catalog definitions and EF history
+product versions.
+
+Use `ExpectedMigrationProfile` 6 and the independently trusted catalog hash for the ordinary
+guarded endpoint after the repair. The worked examples above document the five-migration run.
+The legacy five-migration backup contract and existing 3/5 restore paths retain their scope.
+Catalog-bound profiles 1–5 require the isolated endpoint, system identifier and locked TLS
+anchor. A catalog-bound receipt requires explicit profile verification.
+
+Administrator and role-membership quiescence is required throughout guarded restore and final
+verification. The test enforces endpoint, TLS, ownership, digest and privilege checks. It
+assumes a trusted runner and exclusive control of its private directory and binaries. Catalog
+locking alone cannot prevent all concurrent administrative changes. Protected production backup
+scope, encryption, manifest signatures, escrow and physical interruption are tracked in
+the [M1 closure checklist](M1-ACCEPTANCE.md#closure-checklist-and-decisions).

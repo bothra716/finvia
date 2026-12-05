@@ -3,7 +3,7 @@
 **Document ID**: `FINVIA-PHASE3.4-ROADMAP-v1.0`
 **Date**: 29 November 2026
 **Status**: **DRAFT for owner approval.** Planning artifact — no application code, no repository initialisation performed.
-**Inputs**: `01-REQUIREMENTS-BASELINE.md` v1.1 (210 functional + 3 constraint + 26 NFR), `02-SYSTEM-ARCHITECTURE.md` (`AD-01`…`AD-14`), `03-DATABASE-DESIGN.md`, `04-CORE-ENGINE-DESIGN.md`, `05-STATUTORY-BANKING-PAYROLL.md`, `06-SECURITY-SYNC-INTEGRATIONS.md`, `TESTING-STRATEGY.md`.
+**Inputs**: `01-REQUIREMENTS-BASELINE.md` v1.1 and §14 owner-approved amendments, `02-SYSTEM-ARCHITECTURE.md` (`AD-01`…`AD-14`), `08-ARCHITECTURE-DECISIONS-ADDENDUM.md` AD-28…AD-32, `03-DATABASE-DESIGN.md`, `04-CORE-ENGINE-DESIGN.md`, `05-STATUTORY-BANKING-PAYROLL.md`, `06-SECURITY-SYNC-INTEGRATIONS.md`, `TESTING-STRATEGY.md`.
 
 ---
 
@@ -11,7 +11,7 @@
 
 ### 0.1 What Phase 4 must deliver
 
-210 functional requirements across 16 groups, 26 non-functional requirements, and the gates `IG-01`…`IG-05` plus `AG-01`…`AG-03`. Design gates `DG-01`…`DG-07` are closed by documents 02, 04, 05 and 06 except where noted in §11.
+210 functional requirements across 16 groups, 27 non-functional requirements and 20 canonical gates: `DG-01`…`DG-07`, `IG-01`…`IG-07` and `AG-01`…`AG-06` (per `AD-19`). Design gates are closed by documents 02, 04, 05 and 06 except where noted in §11.
 
 | Group | Count | Group | Count |
 |:--|--:|:--|--:|
@@ -35,6 +35,7 @@
 | Single writer per company by durable checkout and epoch fencing (`AD-07`, doc 06 §6.2) | Sync is a milestone of its own, not a feature of the API; the checkout must support extended offline windows, so no design may depend on a heartbeat lease |
 | Legal verification pending (`L-01`…`L-10`) | Statutory modules can be *built* but not *released* until `IG-05` |
 | Database design owned separately | This roadmap consumes `03-DATABASE-DESIGN.md` as a contract, never edits it |
+| Owner-approved protection boundary (`AD-28/31`) | M1 finalizes interfaces, key versions and offline recovery; M13 implements production Vault and backup encryption/signing after explicit security acceptance |
 
 ### 0.3 Planning assumptions (recorded, not approved)
 
@@ -130,8 +131,11 @@ The single most leveraged milestone: nothing else is safe to build first.
 | Precision | `Money`, `Quantity`, `Rate` value types; `decimal(19,4)`/`(9,6)` mapping (`AD-14`) |
 | Period model | Fiscal year, period open/close with the exclusive lock (doc 06 §7.4) |
 | Dual provider | SQLite and PostgreSQL from day one (`A-3`), migrations applied by the same pipeline |
+| Protection architecture | Finalize customer-controlled key lifecycle, versioning, interfaces and offline recovery in M1; do not activate production Vault/backup protection before M13 security acceptance (`AD-28/31`) |
 
 **Exit:** a synthetic `PingCommand` proves: idempotent replay, audit entry with valid chain, permission denial, cross-company rejection **at the database constraint as well as the query filter**, parameter resolution by date, and identical behaviour on both providers.
+
+M1 also freezes the company-protection and backup-protection interfaces, key-version format, rotation behavior and customer-controlled offline recovery policy (`AD-28/31`). This is architecture work, not permission to activate production Vault encryption or signed/encrypted backups before M13 security acceptance.
 
 ### M2 — Masters and Configuration (16 days)
 
@@ -275,22 +279,23 @@ The single most leveraged milestone: nothing else is safe to build first.
 
 | Scope | Requirements |
 |:--|:--|
-| Encryption at rest and key management | `REQ-SEC-001`…`002`, `AD-09` |
-| Audit verification, checkpoints, signed export | `REQ-SEC-003` |
+| Production Vault encryption and key management | `REQ-SEC-003/004`, `NFR-SEC-01`, `AD-09`, `AD-28/31`; implement the M1-approved customer-controlled, versioned key lifecycle and require explicit security acceptance |
+| Encrypted backups and signed manifests | `REQ-DMG-001/002`, `NFR-DAT-03/05`, `AD-10`, `AD-28`; checksum/integrity and recoverability requirements remain in force before M13 |
+| Audit verification, checkpoints, signed export | `REQ-PLT-013`, `NFR-INT-02/05`; historical anomalies remain preserved (`AD-29`) |
 | Durable checkout, epoch fencing, extended-disconnection policy, conflict **refusal** (never auto-merge) | `REQ-PLT-*` sync subset, `AD-07`, doc 06 §6 |
-| Backup, restore validation, migration harness, crash recovery | `REQ-DMG-001`…`005`, doc 06 §8 |
-| Performance pass against `NFR-PRF-*` | `NFR-PRF-01`…`06` |
+| Backup, restore validation, migration harness, crash recovery | `REQ-DMG-001`…`005`, doc 06 §8; includes customer-facing repair/recovery/reconciliation and before-and-after exception reports without rewriting historical anomalies (`AD-29`) |
+| Performance pass against `NFR-PRF-*` | `NFR-PRF-*`; progressive 10,000/100,000/1,000,000-voucher workloads after reference hardware, representative workloads and measurable budgets are approved (`AD-30`) |
 | Packaging: signed installer, container images, Expo build | `REQ-PLT-*` deployment subset |
 | Threat-model tests (§12 of doc 06) | `NFR-SEC-*` |
 
-**Exit:** a superseded device is fenced at replay; a site offline 30 days posts throughout its window and reconciles with no lost or duplicated work; a conflicting financial edit is refused and preserved, never auto-merged or silently overwritten; restore of a corrupted installation loses ≤ 15 min; a killed process leaves a usable series; the installer runs on a clean machine with no developer tooling.
+**Exit:** a superseded device is fenced at replay; a site offline 30 days posts throughout its window and reconciles with no lost or duplicated work; a conflicting financial edit is refused and preserved, never auto-merged or silently overwritten; restore of a corrupted installation loses ≤ 15 min; a killed process leaves a usable series; the installer runs on a clean machine with no developer tooling; encrypted Vault/backup recovery and signature verification pass the approved security acceptance suite before production use.
 
 ### M14 — Full Parity and Audit (12 days)
 
 | Scope | Detail |
 |:--|:--|
 | Requirement closure | Every one of the 210 REQs has a passing test or a recorded, owner-approved deferral |
-| Gate closure | `IG-01`…`IG-05`, `AG-01`…`AG-03` evidenced |
+| Gate closure | All applicable canonical `IG` and `AG` gates in `AD-19` evidenced |
 | Parity sweep | Remaining `DC`/`RS` items from the feature registry either implemented or explicitly out of scope |
 | Data migration rehearsal | Realistic opening data, 1 M vouchers, measured timings |
 | Documentation | Operator guide, admin guide, integration guide, statutory parameter runbook |
@@ -348,7 +353,7 @@ M0 -> M1 -> M2 -> M3 -> M4 -> M5 -> M6 -> M7 -> M8 -> M9 -> M10
 | `REQ-SEC-001`…`005` | 5 | M1, M13 | |
 | `REQ-PLT-001`…`016` | 16 | M1, M13 | platform, sync, deployment |
 | `REQ-DMG-001`…`005` | 5 | M13 | migration and recovery |
-| `NFR-*` (26) | 26 | M1, M11, M13 | performance, integrity, security |
+| `NFR-*` (27) | 27 | M1, M11, M13 | performance, integrity, security |
 
 **Rule.** A requirement may appear in more than one milestone (built incrementally) but must have exactly one **closing** milestone, recorded in the traceability matrix maintained from M0. `REQ-UIK-*` closes with the last surface that uses it, which is M12.
 
@@ -467,14 +472,19 @@ Detailed levels and tooling live in `TESTING-STRATEGY.md`; this section fixes ho
 
 | Gate | Closed by | Evidence |
 |:--|:--|:--|
-| `IG-01` accounting engine implemented | M3 exit | trial balance and statement fixtures |
-| `IG-02` statutory mappings verified | M6 exit + legal | generated return vs verified mapping set |
-| `IG-03` integration contracts | M12 exit | contract tests on four surfaces |
-| `IG-04` offline sync | M13 exit | checkout/fencing, extended-offline, replay, rebuild tests |
-| `IG-05` statutory legal review | §11 `L-01`…`L-10` | signed review record |
-| `AG-01` functional acceptance | M14 | 210 REQs traced to passing tests |
-| `AG-02` isolation acceptance | M13 | two-tenant end-to-end |
-| `AG-03` performance acceptance | M13 | benchmark vs `NFR-PRF-*` |
+| `IG-01` export fidelity | M12 exit | Specified format validated against its consumer |
+| `IG-02` return-table mappings | M6 exit + legal review | Generated returns match the verified mapping set |
+| `IG-03` payroll statutory computation | M9 exit + legal review | `VAL-09` and `VAL-10` close with cited rule set and verified fixtures |
+| `IG-04` BRS persistence and instrument output | M7 exit | Restart, replay and instrument-output fixtures close `VAL-03`…`VAL-06` |
+| `IG-05` statutory legal basis | §11 `L-01`…`L-10` | Signed per-domain review record |
+| `IG-06` integration contract conformance | M12 exit | One contract rule enforced on API, XML, SQL and import surfaces |
+| `IG-07` offline sync durability | M13 exit | Checkout/fencing, extended-offline, replay, rebuild and recovery-workbook tests |
+| `AG-01` data safety | M14 | Financial balance, atomic audit under fault injection, and identical backup/restore checksums |
+| `AG-02` statutory correctness | M14 | Every released statutory result cites a source and matches an independent expected value |
+| `AG-03` parity claim | M14 | Claims limited to verified requirements or documented decisions |
+| `AG-04` company isolation | M13 | Two-company end-to-end and direct-SQL checks on both providers |
+| `AG-05` performance | M13 | Staged workloads after reference hardware, representative workload and measurable budgets are approved |
+| `AG-06` requirement closure | M14 | All 210 requirements traced to a passing test or owner-approved deferral |
 
 ### 7.3 Coverage policy
 
@@ -487,9 +497,13 @@ Detailed levels and tooling live in `TESTING-STRATEGY.md`; this section fixes ho
 
 Coverage is a floor, not a target: a statutory engine at 95% coverage with no cited parameter test is not tested, it is exercised.
 
+The 95% floor applies separately to each critical financial calculation engine; it does not replace complete documented worked examples or verification of every defined critical financial and security scenario. Reviewed M1 coverage denominators and floors remain as recorded in `M1-ACCEPTANCE.md`; they are not raised or narrowed by `AD-30`. No test may be skipped, weakened or removed to meet a threshold.
+
 ### 7.4 Statutory test policy
 
 Every statutory test declares its parameter provenance. A test using an `assumed` parameter asserts **arithmetic and rounding**, never a legal outcome, and its name says so. When a parameter is cited, the test is promoted and the `Draft` trait removed — that promotion is the visible signal that a legal review landed.
+
+Before production release, statutory calculations also require documented professional verification against applicable primary authority. Automated tests and cited fixtures are necessary but do not replace that sign-off (`AD-30`, `IG-05`).
 
 ---
 
@@ -513,6 +527,14 @@ commit -> restore -> build (warnaserror) -> unit+property -> architecture tests
 | Migrations | A forward migration without a tested rollback path |
 | Security | Secret-shaped string, vulnerable dependency above threshold, missing SBOM |
 | Smoke | Any staging check fails |
+
+### 8.5 Repository and runner controls (`AD-32`)
+
+- The GitHub repository is private and owner-controlled, with two-factor authentication required. Scan the complete Git history before the first upload.
+- Keep credentials, actual accounting data, backups, proprietary binaries and raw research captures out of Git and hosted artifacts.
+- Hosted CI runs in isolated environments. Never register the owner's main PC as a self-hosted runner. Specialized Windows PostgreSQL recovery runs only in a dedicated isolated environment.
+- No paid service is used without explicit owner approval.
+- Label local verification and hosted CI as distinct evidence. Local passes do not establish hosted verification.
 
 ### 8.2 Artifacts
 
@@ -566,7 +588,7 @@ M7–M9, plus M12's API and import/export. Completes banking, TDS/TCS and payrol
 
 ### 9.3 R3 — parity
 
-M10, M12's XML/ODBC/mobile, M13's sync and hardening, M14's parity sweep. This is where "TallyPrime parity" is claimed — and only with the `AG-01` matrix showing zero unexplained gaps.
+M10, M12's XML/ODBC/mobile, M13's sync and hardening, M14's parity sweep. This is where "TallyPrime parity" is claimed — and only with the `AG-03` matrix showing zero unexplained gaps.
 
 ### 9.4 What is deliberately not promised
 
@@ -636,7 +658,7 @@ Each unresolved item has a default so it cannot block progress; a default that i
 | 14 | M12 | Same rule enforced on four surfaces; ODBC cannot write; replay is a no-op |
 | 15 | M13 | Superseded device fenced at replay; 30-day offline window reconciles; conflict refused not merged; restore ≤ 15 min RPO; installer runs clean |
 | 16 | M14 | 210 REQs traced with zero unexplained gaps; independent accountant completes the scripted scenario |
-| 17 | **R3 release gate** | §9.3 criteria; `AG-01`…`03` evidenced |
+| 17 | **R3 release gate** | §9.3 criteria; all applicable `AG-01`…`AG-06` evidence reviewed |
 
 ### 12.1 Weekly cadence
 

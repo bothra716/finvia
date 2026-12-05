@@ -3,7 +3,7 @@
 One file per decision, immutable once accepted (`07-DEVELOPMENT-ROADMAP` §5.2). A decision is changed by
 superseding it with a new record, never by editing the old one.
 
-`AD-01`…`AD-14` are recorded in `02-SYSTEM-ARCHITECTURE.md` §0. `AD-15`…`AD-27` are recorded in
+`AD-01`…`AD-14` are recorded in `02-SYSTEM-ARCHITECTURE.md` §0. `AD-15`…`AD-32` are recorded in
 `08-ARCHITECTURE-DECISIONS-ADDENDUM.md` §0.4. Each file below is an index entry: the normative text,
 rationale and rejected alternatives live in the source document, so the two cannot drift apart.
 
@@ -36,3 +36,8 @@ rationale and rejected alternatives live in the source document, so the two cann
 | AD-25 | XML and read-only SQL surfaces; native ODBC stays unverified and unclaimed | `08-ARCHITECTURE-DECISIONS-ADDENDUM.md §11` |
 | AD-26 | Banking reconciliation computed from first principles with stated signs | `08-ARCHITECTURE-DECISIONS-ADDENDUM.md §12` |
 | AD-27 | An independent change log instead of the external AlterID counter | `08-ARCHITECTURE-DECISIONS-ADDENDUM.md §13` |
+| AD-28 | M1 security architecture, M13 protection implementation | `08-ARCHITECTURE-DECISIONS-ADDENDUM.md §15` |
+| AD-29 | Preserve historical audit anomalies and evidence | `08-ARCHITECTURE-DECISIONS-ADDENDUM.md §16` |
+| AD-30 | Critical-engine quality and staged performance acceptance | `08-ARCHITECTURE-DECISIONS-ADDENDUM.md §17` |
+| AD-31 | Separate customer-controlled offline security domains | `08-ARCHITECTURE-DECISIONS-ADDENDUM.md §18` |
+| AD-32 | Owner-controlled GitHub and isolated hosted CI | `08-ARCHITECTURE-DECISIONS-ADDENDUM.md §19` |
