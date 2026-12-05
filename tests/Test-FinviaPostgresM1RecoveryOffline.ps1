@@ -53,7 +53,7 @@ Assert-Rejected { Assert-FinviaPostgresM1Endpoint '127.0.0.1' 55433 '76749010204
 Assert-Rejected { Assert-FinviaPostgresM1Endpoint '127.0.0.1' 55433 '7715034975659633288' 'Source' $source } '*protected*'
 
 Assert-FinviaM1LibpqEnvironment -VariableNames @('SystemRoot', 'PGPASSWORD')
-foreach ($override in @('PGHOSTADDR', 'PGSERVICE', 'PGPASSFILE', 'PGOPTIONS', 'FINVIA_MOCK_EXPORT_FAILURE')) {
+foreach ($override in @('PGUSER', 'PGHOSTADDR', 'PGSERVICE', 'PGPASSFILE', 'PGOPTIONS', 'FINVIA_MOCK_EXPORT_FAILURE')) {
     Assert-Rejected { Assert-FinviaM1LibpqEnvironment -VariableNames @($override) } '*inherited connection or test override*'
 }
 

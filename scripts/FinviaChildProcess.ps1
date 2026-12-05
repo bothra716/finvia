@@ -12,23 +12,24 @@
 
     Nothing here relies on a variable being absent. Every child starts from an explicit environment
     dictionary built by New-FinviaSanitizedChildEnvironment: the caller's environment minus every
-    credential-bearing or connection-override name, plus only the additions the caller names for that
-    one operation. Clear-FinviaInheritedCredentialEnvironment also removes the inherited values from the
-    current process, so a call path that forgot to pass a dictionary still cannot leak them.
+    credential-bearing, connection-override or test-override name, plus only the additions the caller names
+    for that one operation. Clear-FinviaInheritedCredentialEnvironment also removes the inherited values
+    from the current process, so a call path that forgot to pass a dictionary still cannot leak them.
 
     Restoring the caller's environment is the caller's job, in finally, after every child has exited.
     Restore-FinviaSensitiveEnvironment removes whatever sensitive variable is present at that point before
     putting the captured snapshot back, so a value introduced after capture is not left behind.
 #>
 
-# Prefixes whose variables carry a credential or override a PostgreSQL connection. Windows environment
-# variable names are case-insensitive, and libpq and .NET configuration read them that way too, so a name
-# is sensitive when it *starts with* one of these prefixes in any casing. 'FINVIA_POSTGRES' covers the
-# runtime, owner, administrator, disposable and authorized names; 'PG' covers every libpq variable
-# (PGPASSWORD, PGPASSFILE, PGSERVICE, PGHOST, PGPORT, PGUSER, PGDATABASE, PGOPTIONS, PGSSLMODE,
-# PGTARGETSESSIONATTRS, ...); 'ConnectionStrings__' covers .NET connection strings.
+# Prefixes whose variables carry credentials, override a PostgreSQL connection, or control a test. Windows
+# environment variable names are case-insensitive, and libpq and .NET configuration read them that way too,
+# so a name is sensitive when it *starts with* one of these prefixes in any casing. 'FINVIA_POSTGRES' covers
+# runtime, owner, administrator, disposable and authorized names; 'FINVIA_MOCK_' covers test overrides; 'PG'
+# covers every libpq variable (PGPASSWORD, PGPASSFILE, PGSERVICE, PGHOST, PGPORT, PGUSER, PGDATABASE,
+# PGOPTIONS, PGSSLMODE, PGTARGETSESSIONATTRS, ...); 'ConnectionStrings__' covers .NET connection strings.
 $script:FinviaSensitiveEnvironmentPrefixes = @(
     'FINVIA_POSTGRES'
+    'FINVIA_MOCK_'
     'PG'
     'ConnectionStrings__'
 )
@@ -36,7 +37,7 @@ $script:FinviaSensitiveEnvironmentPrefixes = @(
 function Test-FinviaSensitiveEnvironmentName {
     <#
     .SYNOPSIS
-        Reports whether a variable name carries a credential or a connection override.
+        Reports whether a variable name carries a credential, connection override or test override.
 
     .DESCRIPTION
         Matching is a case-insensitive prefix test, because 'finvia_postgres_admin', 'pgpassword' and
@@ -76,7 +77,7 @@ function Get-FinviaSensitiveEnvironment {
 function Clear-FinviaInheritedCredentialEnvironment {
     <#
     .SYNOPSIS
-        Removes every credential-bearing and connection-override variable from the current scope.
+        Removes every credential-bearing, connection-override and test-override variable from the current scope.
 
     .DESCRIPTION
         Returns the names it removed, so the caller can report what it sanitised. The caller's values
@@ -134,9 +135,9 @@ function New-FinviaSanitizedChildEnvironment {
         Builds the explicit environment dictionary for one child process.
 
     .DESCRIPTION
-        Starts from the caller's environment with every credential-bearing and connection-override name
-        removed, then applies the additions. Nothing sensitive is inherited: an addition is the only way
-        a credential can reach the child, so the caller decides what one specific operation may see.
+        Starts from the caller's environment with every credential-bearing, connection-override and
+        test-override name removed, then applies the additions. Nothing sensitive is inherited: an addition
+        is the only way a credential can reach the child, so the caller decides what one specific operation may see.
     #>
     param(
         [hashtable]$Additions = @{}

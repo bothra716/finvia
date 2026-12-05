@@ -540,6 +540,7 @@ public sealed class ConformanceRunnerTests
                 "[Environment]::SetEnvironmentVariable('PgHost', 'ZZMIXEDCASEHOSTTOKEN')",
                 "[Environment]::SetEnvironmentVariable('PgSslMode', 'ZZMIXEDCASESSLMODETOKEN')",
                 "[Environment]::SetEnvironmentVariable('connectionstrings__default', 'ZZCONNECTIONTOKEN')",
+                "[Environment]::SetEnvironmentVariable('FINVIA_MOCK_TEST_OVERRIDE', 'ZZMOCKOVERRIDETOKEN')",
                 "$env:FINVIA_TEST_MARKER = 'marker-sentinel'",
                 // The snapshot is taken while the caller's values are still present, exactly as the runner does.
                 "$snapshot = Get-FinviaSensitiveEnvironment",
@@ -548,6 +549,7 @@ public sealed class ConformanceRunnerTests
                 "foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) {",
                 "  if (Test-FinviaSensitiveEnvironmentName -Name ([string]$entry.Key)) { throw ('Inherited ' + $entry.Key + ' survived sanitisation.') }",
                 "}",
+                "if (-not [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable('FINVIA_MOCK_TEST_OVERRIDE'))) { throw 'A Finvia test override survived sanitisation.' }",
                 "if ($env:FINVIA_TEST_MARKER -cne 'marker-sentinel') { throw 'A harmless variable was removed.' }",
                 // Restoration puts the captured values back, removes what was introduced after capture, and
                 // leaves unrelated variables alone. Twice: once normally, once out of a simulated failure.
@@ -556,6 +558,7 @@ public sealed class ConformanceRunnerTests
                 "Restore-FinviaSensitiveEnvironment -Snapshot $snapshot",
                 "if ([Environment]::GetEnvironmentVariable('FINVIA_POSTGRES_ADMIN') -cne 'ZZADMINTOKEN') { throw 'A caller administrator credential was not restored.' }",
                 "if ([Environment]::GetEnvironmentVariable('PGPASSWORD') -cne 'ZZPGPROBETOKEN') { throw 'A caller libpq password was not restored.' }",
+                "if ([Environment]::GetEnvironmentVariable('FINVIA_MOCK_TEST_OVERRIDE') -cne 'ZZMOCKOVERRIDETOKEN') { throw 'A caller test override was not restored.' }",
                 "if (-not [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable('PGPASSFILE'))) { throw 'A PGPASSFILE introduced after capture survived restoration.' }",
                 "if (-not [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable('PGSERVICE'))) { throw 'A PGSERVICE introduced after capture survived restoration.' }",
                 "if ($env:FINVIA_TEST_MARKER -cne 'marker-sentinel') { throw 'Restoration disturbed an unrelated variable.' }",

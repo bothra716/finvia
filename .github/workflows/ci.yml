@@ -67,7 +67,16 @@ jobs:
 
       - name: Verify M1 evidence and coverage gate checks
         shell: powershell
-        run: ./tests/Test-FinviaM1ClosureOffline.ps1
+        run: |
+          . ./scripts/FinviaChildProcess.ps1
+          $sensitiveEnvironment = Get-FinviaSensitiveEnvironment -Target 'Process'
+          try {
+            $null = Clear-FinviaInheritedCredentialEnvironment -Target 'Process'
+            ./tests/Test-FinviaM1ClosureOffline.ps1
+          }
+          finally {
+            Restore-FinviaSensitiveEnvironment -Snapshot $sensitiveEnvironment -Target 'Process'
+          }
 
       - name: Test and enforce M1 line coverage
         shell: pwsh

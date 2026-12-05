@@ -319,6 +319,32 @@ function Test-FinviaM1RollbackContractNegatives {
 }
 
 $script:checks = 0
+$ciWorkflow = Get-Content (Join-Path $root '.github/workflows/ci.yml') -Raw
+$ciStepMatch = [regex]::Match(
+    $ciWorkflow,
+    '(?ms)^\s{6}- name: Verify M1 evidence and coverage gate checks(?<step>.*?)(?=^\s{6}- name:|\z)')
+if (-not $ciStepMatch.Success) { throw 'CI must retain the M1 offline verification step.' }
+$ciStep = $ciStepMatch.Groups['step'].Value
+$sanitizationCommands = @(
+    '. ./scripts/FinviaChildProcess.ps1',
+    '$sensitiveEnvironment = Get-FinviaSensitiveEnvironment -Target ''Process''',
+    '$null = Clear-FinviaInheritedCredentialEnvironment -Target ''Process''',
+    './tests/Test-FinviaM1ClosureOffline.ps1',
+    'Restore-FinviaSensitiveEnvironment -Snapshot $sensitiveEnvironment -Target ''Process'''
+)
+$previousCommandIndex = -1
+foreach ($command in $sanitizationCommands) {
+    $commandIndex = $ciStep.IndexOf($command, [StringComparison]::Ordinal)
+    if ($commandIndex -le $previousCommandIndex) {
+        throw 'CI must capture, clear, run offline verification, and restore the complete sensitive environment in order.'
+    }
+    $previousCommandIndex = $commandIndex
+}
+if ($ciStep -notmatch '(?s)try\s*\{.*?Clear-FinviaInheritedCredentialEnvironment.*?Test-FinviaM1ClosureOffline\.ps1.*?\}\s*finally\s*\{.*?Restore-FinviaSensitiveEnvironment') {
+    throw 'CI must restore sensitive environment values in a finally block after offline verification.'
+}
+$script:checks++
+
 $coverage = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts/Test-FinviaM1Coverage.ps1'
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('finvia-m1-offline-' + [Guid]::NewGuid().ToString('N'))
 $null = [IO.Directory]::CreateDirectory($temp)
