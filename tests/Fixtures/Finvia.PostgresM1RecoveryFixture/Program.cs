@@ -33,7 +33,7 @@ internal static class Program
         "upgrade-restored-prior", "verify-restored-current", "seed", "audit",
         "migrate-reference",
     ];
-    private static string[] diagnosticSecrets = [];
+    private static string[] _diagnosticSecrets = [];
 
     private static async Task<int> Main(string[] args)
     {
@@ -101,7 +101,7 @@ internal static class Program
         {
             throw new InvalidOperationException("The application connection is outside the isolated M1 contract.");
         }
-        diagnosticSecrets = [connection.Password];
+        _diagnosticSecrets = [connection.Password];
 
         M1ClusterBinding.RequireTrustAnchor(connection.RootCertificate, clusterName);
         var services = new ServiceCollection();
@@ -279,7 +279,7 @@ internal static class Program
             @"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
             "[REDACTED_PRIVATE_KEY]",
             RegexOptions.IgnoreCase);
-        foreach (var secret in diagnosticSecrets.Where(secret => !string.IsNullOrEmpty(secret)))
+        foreach (var secret in _diagnosticSecrets.Where(secret => !string.IsNullOrEmpty(secret)))
         {
             var variants = new HashSet<string>(StringComparer.Ordinal) { secret };
             if (secret.Length <= 256)
@@ -334,7 +334,7 @@ internal static class Program
     private static void TestDiagnosticRedaction()
     {
         const string encodedSecret = "synthetic/encoded credential-84"; // secret-scan:allow synthetic redaction test fixture
-        diagnosticSecrets = [encodedSecret];
+        _diagnosticSecrets = [encodedSecret];
         var encodedUrl = Uri.EscapeDataString(encodedSecret);
         var encodedBase64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(encodedSecret));
         var samples = new[]

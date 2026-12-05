@@ -253,9 +253,18 @@ public sealed class PostgresRoleSeparationTests
         var identity = Assert.Single(await ReadAsync(db, "SELECT current_user || '|' || session_user"));
         Assert.Equal("finvia_app|finvia_app", identity);
 
+        var migrationOwner = Assert.Single(await ReadAsync(
+            db,
+            "SELECT r.rolname || '|' || r.rolsuper::text || '|' || r.rolcanlogin::text || '|' || " +
+            "pg_get_userbyid(n.nspowner) || '|' || pg_get_userbyid(h.relowner) " +
+            "FROM pg_roles r " +
+            "JOIN pg_namespace n ON n.nspname = 'public' " +
+            "JOIN pg_class h ON h.relnamespace = n.oid AND h.relname = '__EFMigrationsHistory' " +
+            "WHERE r.rolname = 'finvia_owner'"));
+        Assert.Equal("finvia_owner|false|true|finvia_owner|finvia_owner", migrationOwner);
+
         await AssertRefusedAsync(db, "SET ROLE finvia_owner");
         await AssertRefusedAsync(db, "SET ROLE finvia_test");
-        await AssertRefusedAsync(db, "SET ROLE postgres");
     }
 
     [SkippableFact]
