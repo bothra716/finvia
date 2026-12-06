@@ -1,8 +1,11 @@
 # Development checkpoint
 
-Updated 4 December 2026 (IST). The owner verified the live PostgreSQL shared-snapshot backup,
-guarded restore, final read-only verification, and separate isolated clean recovery. Formal M1
-acceptance remains open. See the [3 December owner evidence](#owner-executed-m1-acceptance-evidence-on-3-december-2026),
+Updated 6 December 2026 (IST). Hosted `ci.yml` Run #5 succeeded on `main` at
+`1373a8d16bb7ee6af710352d9f0d161995b28bf8`; all four jobs passed. The owner-run six-profile
+populated PostgreSQL recovery remains separate local evidence. The owner's formal M1 closure
+approval takes effect only after AD-33 and the final acceptance documentation are independently
+reviewed and committed; those conditions remain pending. See the [final owner-approved acceptance checkpoint](#final-m1-owner-approved-acceptance-record-6-december-2026),
+[3 December owner evidence](#owner-executed-m1-acceptance-evidence-on-3-december-2026),
 [isolated clean recovery](#owner-executed-isolated-m1-recovery-evidence), and
 [remaining acceptance checklist](#remaining-m1-acceptance-checklist).
 
@@ -20,7 +23,8 @@ acceptance remains open. See the [3 December owner evidence](#owner-executed-m1-
 | 1 December checkpoint | M1 role-separation preparation | Provisioning pending at that checkpoint |
 | `6d3c7831a4c9b8813750e99cc7d26aa7f39d182b` | Complete fail-closed PostgreSQL restore evidence validation | Owner verified conformance and live restore on 3 December |
 
-No remote is configured; nothing has been pushed.
+At the 4 December checkpoint, no remote was configured and nothing had been pushed. Current read-only
+verification confirms `origin/main` and live `origin/main` at `1373a8d16bb7ee6af710352d9f0d161995b28bf8`.
 
 ## M1 functionality
 
@@ -615,10 +619,14 @@ Combined with the retained six-profile PostgreSQL recovery evidence (`C:\Users\m
 
 ## Remaining M1 acceptance checklist
 
+The earlier checklist below records implementation and verification requirements; its open
+hosted-recovery, traceability and owner-approval statuses are superseded by the final owner-approved
+record below.
+
 The successful round trip establishes the current PostgreSQL checksum and guarded-restore result
 for the checkpoint. The frozen baseline governs requirements, the addendum governs gate
-definitions and the roadmap governs milestone sequencing. Formal M1 acceptance and full
-`AG-01` remain open. [01 §4.6, §6.1–6.2, §8.4](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
+definitions and the roadmap governs milestone sequencing. Formal M1 closure remains conditional on
+independent review and commitment; full `AG-01` remains open. [01 §4.6, §6.1–6.2, §8.4](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
 [08 §0.1, §5.2](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
 [07 §0.4, §2 M1, §12–13](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
 
@@ -635,19 +643,23 @@ definitions and the roadmap governs milestone sequencing. Formal M1 acceptance a
 
 ### Verification required
 
-- Retain the hosted npm licence and notice outcome from a clean checkout with the tracked
-  allowlist. Verify attribution against actual AAB/APK and IPA
-  release artifacts before any native release. [08 §6.1–6.4, AD-20](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md#64-enforcement)
-- Review and approve the [formal traceability and naming transition](docs/phase4-development/M1-ACCEPTANCE.md#requirements-traceability).
-  Retain the hosted coverage gate result and complete the owner procedure. The retained
+- Hosted clean-checkout web/mobile licence and notice checks passed in `ci.yml` Run #5. The mobile
+  audit reported three moderate npm vulnerabilities; their identities and impact remain unverified
+  and require assessment before release. Verify attribution against actual AAB/APK and IPA release
+  artifacts before any native release. [08 §6.1–6.4, AD-20](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md#64-enforcement)
+- The owner approved the [formal traceability and naming transition](docs/phase4-development/M1-ACCEPTANCE.md#requirements-traceability)
+  and M1/M13 backup boundary on 6 December. Hosted coverage passed all five floors in Run #5; complete the owner procedure. The retained
   dual-provider kernel checks include forced audit-write rollback. [07 §0.4, §2 M1, §4, §7.3, §12](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
   [08 §2.4–2.5, §5.2 AG-04](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
   [Focused kernel evidence](#owner-executed-isolated-m1-kernel-verification)
   [01 §5.1 REQ-PLT-013, §6.1 NFR-INT-03/05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
-- Record the authorized six-profile live PostgreSQL result and hosted `current` and
-  `populated-prior` dispatch results. SQLite's five prior profiles passed offline. Earlier
-  post-hoc recovery and empty-model rollback establish separate assertions. Physical restore
-  interruption and production snapshot rollback remain open where required.
+- The owner-run six-profile PostgreSQL result is retained at
+  `C:\Users\mukes\fvtest\e3431eda107a` (profiles 1–6, five upgrades, six rollback scenarios,
+  12/12 valid chains). Under owner-approved AD-33, this local evidence plus hosted PostgreSQL
+  role conformance is replacement assurance for M1 closure only. The specialized hosted `current`
+  and `populated-prior` workflow has no GitHub runs and remains mandatory before production
+  release. Never register the owner's main PC; paid runner services require separate approval.
+  Physical restore interruption and production snapshot rollback remain open where required.
   [Manual recovery workflow](.github/workflows/postgres-m1-recovery.yml)
   [01 §5.13 REQ-DMG-001/002, §6.2 NFR-DAT-03/04/05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
   [03 §19.1–19.3](docs/phase3-architecture/03-DATABASE-DESIGN.md)
@@ -658,31 +670,34 @@ definitions and the roadmap governs milestone sequencing. Formal M1 acceptance a
   [02 §10.1–10.2](docs/phase3-architecture/02-SYSTEM-ARCHITECTURE.md)
   [06 §8.2–8.3](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md)
 
-### Owner approval required
+### Owner decisions and remaining approval gates
 
-- Confirm the recommended preservation of the three December 3 negative-test fixtures and
-  approve the scope of the separate clean recovery evidence.
+- The owner approved preservation of the December 3 negative-test fixtures, both historical audit
+  groups and the orphaned audit head without deletion, repair, rewriting or integrity exceptions.
+  No further investigation is required for M1 closure; future customer-data recovery and
+  reconciliation remain under AD-29.
   [Restored audit-chain continuity](#restored-audit-chain-continuity)
-- Resolve the separate historical audit disposition for `finvia_restore_check`. Its report
-  reconciled 47/47 entries and rejected eight chains. Seven match historical corruption patterns,
-  with direct fixture attribution unproven. The orphaned head remains unexplained. Retain the protected snapshot as historical test evidence with failed
-  integrity verification. Record its exclusion from clean acceptance and decide whether the
-  orphan's origin needs further investigation.
+- Preserve the `finvia_restore_check` report and its 47/47 reconciliation with eight rejected
+  chains as historical evidence, retaining the failed-integrity classification and unresolved
+  attribution/orphaned head. The owner has determined that no further investigation is required
+  for M1 closure; future customer-data recovery and reconciliation remain under AD-29.
   [Existing historical reconciliation](#historical-audit-reconciliation-ca9f63d)
   [01 §6.1 NFR-INT-02](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
   [06 §5.3–5.7, §8.6](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md)
-- Confirm `DG-05` / `D-07` before the first company encryption. The recorded default is a
-  password-derived KEK with no vendor recovery. The owner can select the documented customer-managed
-  escrow option and record custody and recovery policy. This gate is conditionally closed and the
-  approval trigger is first encryption. [08 §5.2, §14.3](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
+- DG-05/D-07 approval remains mandatory before the first company encryption. Preserve the approved
+  Finvia Vault, optional encrypted backup and customer-controlled recovery architecture.
+  [08 §5.2, §14.3](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
   [02 §10.1–10.2, §13.3](docs/phase3-architecture/02-SYSTEM-ARCHITECTURE.md)
-- Approve formal M1 closure against the milestone criteria and the dated evidence. Phase 3
-  architecture approval was recorded on 30 November. M1 sign-off still needs the closed M1 checks
-  and a recorded scope decision for any overlap between the 4.1 backup obligations and M13 product
-  hardening. A gate relaxation requires an ADR stating the deferred assurance and its replacement.
-  A changed requirement requires an owner-approved baseline amendment. [Project handover §7](PROJECT-HANDOVER.md)
+- The owner approved [AD-33](docs/adr/AD-33.md), the hosted recovery disposition, and the documented M1/M13 backup
+  boundary. AD-33 is the explicit, narrow amendment to the AD-32 M1 acceptance requirement;
+  all other security and production release gates remain in force.
+- The owner's approval of formal M1 closure takes effect only after AD-33 and the final acceptance
+  documentation are independently reviewed and committed. Until then, closure has not taken effect.
+  [Project handover §7](PROJECT-HANDOVER.md)
   [08 §14.4–14.5](docs/phase3-architecture/08-ARCHITECTURE-DECISIONS-ADDENDUM.md)
   [07 §0.4, §1.1, §12–13](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
+- M2 planning and contract finalization are approved only after formal M1 closure. M2 implementation
+  is not authorized.
 
 ### Explicitly deferred by authoritative architecture
 
@@ -700,19 +715,122 @@ definitions and the roadmap governs milestone sequencing. Formal M1 acceptance a
   durability such as WAL recovery and the measured RPO. Production backup acceptance also retains
   the 100k-voucher concurrent-posting fixture and balanced restored trial balances. The roadmap
   sequence supplies the later delivery scope. Core recoverability and its per-version CI assurance
-  are required in 4.1. Any proposed exception to the protected-backup contract for formal M1
-  requires the scope decision above. [07 §2 M13, §12](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
+  remain required in 4.1. AD-33 permits only its stated M1 closure evidence substitution; it does
+  not waive the protected-backup contract or the specialized hosted recovery required before
+  production release. Any further exception requires an owner-approved decision.
+  [07 §2 M13, §12](docs/phase3-architecture/07-DEVELOPMENT-ROADMAP.md)
   [01 §4.6, §5.13 REQ-DMG-001, §6.2 NFR-DAT-05](docs/phase3-architecture/01-REQUIREMENTS-BASELINE.md)
   [02 §10.4–10.7](docs/phase3-architecture/02-SYSTEM-ARCHITECTURE.md)
   [06 §5.7 AC-SEC-11, §8.4, §8.7 AC-SEC-14–15](docs/phase3-architecture/06-SECURITY-SYNC-INTEGRATIONS.md)
 
 ## Resume
 
-Use the 3 and 4 December evidence for the passed PostgreSQL gates. Next, run the pinned
-GitHub Actions job on the disposable Windows runner and retain the current-profile CI evidence.
-Map the retained results to the named M1 criteria and fill the remaining CI coverage, audit
-atomicity, migration and licence evidence. Record the owner
-decisions, then obtain formal M1 sign-off and separate M2 authorisation. If the closure scope
-includes production backup acceptance, implement and verify the protected artefact requirements
-as part of that scope. The runbook governs any later authorised backup or verification.
+Run #5 supplies the hosted Windows, PostgreSQL role-conformance, coverage, licence and notice
+evidence. The owner has approved AD-33's M1-only replacement assurance and the documented
+traceability/naming and M1/M13 boundary. Final M1 closure remains conditional on independent
+review and commitment of the final acceptance documentation. M2 planning and contract finalization
+may follow formal closure; implementation remains unauthorized. The runbook governs any later
+authorized backup or verification.
 [PostgreSQL shared-snapshot runbook](docs/phase4-development/POSTGRES-SHARED-SNAPSHOT-BACKUP-RUNBOOK.md)
+
+## Final M1 owner-approved acceptance record (6 December 2026)
+
+### Revision and evidence boundary
+
+Read-only review confirms `HEAD`, `origin/main`, and live `origin/main` are
+`1373a8d16bb7ee6af710352d9f0d161995b28bf8`. The earlier acceptance review began with a clean
+tracked worktree and index. Its two documentation edits remain unstaged and are preserved here;
+pre-existing untracked scratch/M2 files were not changed. The owner supplied GitHub Actions run
+[47616401529](https://github.com/bothra716/finvia/actions/runs/47616401529) (`ci.yml`, Run #5) for
+this commit on `main`; run metadata confirms all four jobs succeeded. Relevant Windows,
+PostgreSQL, web and mobile job logs were independently inspected. A 202,976-byte
+`dotnet-test-results` artifact is listed by GitHub but was not downloaded or parsed here; evidence
+detail beyond job logs is not claimed as independently checked.
+
+### Hosted results
+
+| Lane | Passed | Failed | Skipped | Notes |
+|:--|--:|--:|--:|:--|
+| Windows .NET offline regression | 249 | 0 | 41 | Four projects; 41 live PostgreSQL integration cases intentionally skip in the offline job. |
+| PostgreSQL single-role | 29 | 0 | 43 | Skip totals remain separate from passes. |
+| PostgreSQL separated-role | 42 | 0 | 30 | Skip totals remain separate from passes. |
+| .NET licence verification | 4 | 0 | 0 | Windows job's licence architecture tests. |
+| Web licence regression | 34 | 0 | 0 | 70 locked dependencies and 5 bundled package notices verified. |
+| Mobile export regression | 33 | 0 | 0 | 475 locked dependencies, 6 host-only exceptions and 23 bundled package notices; Android/iOS JavaScript exports passed. |
+
+There were 391 cumulative successful test executions and zero failures across the reported lanes;
+this is a sum of executions, not a count of distinct tests. The 41
+Windows offline skips are exactly: `M1KernelVerificationTests` (5),
+`PostgresApiIntegrationTests` (3), `PostgresBackupSecurityInvariantsTests` (3),
+`PostgresConformanceTests` (1), `PostgresRoleSeparationTests` (10), and
+`PostgresRuntimeTests` (19). They are database-backed PostgreSQL cases withheld from the offline
+job, not successful tests. The separate PostgreSQL CI lanes exercise their selected single-role
+and separated-role scopes; the specialized populated-recovery workflow remains separate.
+
+Hosted M1 coverage passed all five floors: Kernel 81.78% / 80%, Platform 93.14% / 80%, Security
+91.35% / 80%, Persistence 83.10% / 70%, and `PingCommandHandler` 100% / 90%. The logs contain
+`FINVIA_M1_COVERAGE_PASSED`, `FINVIA_OFFLINE_TESTS_AND_EVIDENCE_PASSED`, and
+`M1_CLOSURE_OFFLINE_PASSED: Checks=91`. Mobile npm audit reported three moderate vulnerabilities;
+advisory identities and impact were not verified and must be assessed before release.
+
+### CI remediation history
+
+| Commit | Remediation scope |
+|:--|:--|
+| `cb526d984771b77bb38874a42f41b4eac38db335` | Corrected fixture naming and PostgreSQL role-conformance setup. |
+| `cb345bc7086c5c8c8170ceaea4e0dc1d16ff30d6` | Sanitized inherited database/credential environment for offline verification and added regressions. |
+| `518d30d4b3b6a6295792ef0e532d066d55e479b3` | Provisioned pinned SQLite CLI; hardened offline test orchestration, PowerShell compatibility, bounded test timeout, per-project TRX/coverage and evidence handling. |
+| `1373a8d16bb7ee6af710352d9f0d161995b28bf8` | Made the Windows filesystem-ownership fixture deterministic without weakening the production SID guard. |
+
+### Local recovery and hosted recovery disposition
+
+The owner-run populated PostgreSQL recovery remains local evidence at
+`C:\Users\mukes\fvtest\e3431eda107a`: six profiles, five direct upgrades, six rollback scenarios,
+and 12/12 valid audit chains. The six profile directories and `profile-summary.json` were inspected
+locally; its SHA-256 matches the acceptance record. This is owner-run local evidence, not a run
+performed during this documentation task. No live database was contacted for this checkpoint.
+
+The separate `postgres-m1-recovery.yml` GitHub workflow has no runs. The owner-approved AD-33
+disposition accepts retained isolated local six-profile recovery together with hosted PostgreSQL
+single-role/separated-role conformance as replacement assurance for M1 closure only. This does not
+claim hosted specialized execution or erase the local/hosted evidence distinction. Both specialized
+profiles remain mandatory before production release, on a dedicated isolated Windows runner; the
+owner's main PC is prohibited and any paid runner requires separate approval.
+
+### Owner-approved dispositions (6 December 2026)
+
+1. **AD-33 recovery deferral:** Approve deferral of hosted `current` and `populated-prior` recovery
+   for M1 closure, using local six-profile recovery plus hosted PostgreSQL conformance as
+   replacement assurance. Specialized hosted recovery remains a production-release gate.
+2. **Historical audit anomalies:** Preserve both anomaly groups, orphaned head, December 3
+   negative-test fixtures and all evidence unchanged. No further investigation is required for M1;
+   preserve future customer-data recovery under AD-29.
+3. **Traceability and backup scope:** Approve the documented traceability/naming transition and
+   M1/M13 backup boundary. Keep production security and durability requirements.
+4. **Mobile vulnerabilities:** Keep all three moderate npm vulnerabilities as pre-release
+   assessment obligations; identities and remediation remain outstanding.
+5. **Key custody:** DG-05/D-07 approval remains mandatory before first company encryption.
+   Preserve Finvia Vault, optional encrypted backup and customer-controlled recovery.
+6. **Formal M1 closure:** Owner approval is granted effective after AD-33 and final acceptance
+   documentation are independently reviewed and committed. Formal closure has not yet taken effect.
+7. **M2 authorization:** M2 planning and contract finalization are approved only after formal M1
+   closure. M2 implementation is not authorized.
+
+### Acceptance disposition
+
+- **Passed:** Hosted `ci.yml` Run #5, 91 offline closure checks, all five hosted coverage floors,
+  web/mobile regression checks and licence/notice gates, and both PostgreSQL role-conformance jobs.
+- **Passed with documented limitations:** Local six-profile recovery (not hosted); the 41
+  PostgreSQL-dependent offline skips; historical anomalies preserved without repair; specialized
+  hosted recovery deferred for M1 under AD-33; and later M3/M13/M14 and statutory/release gates
+  remain assigned to their existing milestones.
+- **Owner-approved, closure conditional:** Formal closure takes effect after independent review
+  and commitment of AD-33 and the final acceptance documentation.
+- **Outstanding pre-release/pre-activation obligations:** Assess and disposition the three mobile
+  vulnerabilities before release; obtain DG-05/D-07 approval before first company encryption;
+  execute both specialized hosted recovery profiles before production release; complete the
+  applicable M3/M13/M14 and statutory/native-release gates.
+- **M2 boundary:** Planning and contract finalization may proceed only after formal M1 closure.
+  Implementation is not authorized.
+
+See the [authoritative M1 acceptance reconciliation](docs/phase4-development/M1-ACCEPTANCE.md#final-m1-criteria-reconciliation-for-hosted-run-5).

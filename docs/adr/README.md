@@ -3,7 +3,7 @@
 One file per decision, immutable once accepted (`07-DEVELOPMENT-ROADMAP` §5.2). A decision is changed by
 superseding it with a new record, never by editing the old one.
 
-`AD-01`…`AD-14` are recorded in `02-SYSTEM-ARCHITECTURE.md` §0. `AD-15`…`AD-32` are recorded in
+`AD-01`…`AD-14` are recorded in `02-SYSTEM-ARCHITECTURE.md` §0. `AD-15`…`AD-33` are recorded in
 `08-ARCHITECTURE-DECISIONS-ADDENDUM.md` §0.4. Each file below is an index entry: the normative text,
 rationale and rejected alternatives live in the source document, so the two cannot drift apart.
 
@@ -41,3 +41,4 @@ rationale and rejected alternatives live in the source document, so the two cann
 | AD-30 | Critical-engine quality and staged performance acceptance | `08-ARCHITECTURE-DECISIONS-ADDENDUM.md §17` |
 | AD-31 | Separate customer-controlled offline security domains | `08-ARCHITECTURE-DECISIONS-ADDENDUM.md §18` |
 | AD-32 | Owner-controlled GitHub and isolated hosted CI | `08-ARCHITECTURE-DECISIONS-ADDENDUM.md §19` |
+| AD-33 | M1 hosted PostgreSQL recovery deferral and replacement assurance | `08-ARCHITECTURE-DECISIONS-ADDENDUM.md §20` |

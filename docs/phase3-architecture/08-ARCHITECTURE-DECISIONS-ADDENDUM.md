@@ -69,6 +69,7 @@ Phase 3 produced six design documents of high quality and one property that a st
 | `AD-30` | Reviewed M1 coverage floors remain; critical engines and defined scenarios receive explicit coverage, testing-method and staged-performance gates. | 17 |
 | `AD-31` | Company authentication, permissions, optional Finvia Vault and backup encryption are separate controls using customer-controlled credentials and offline recovery. | 18 |
 | `AD-32` | Source hosting is private and owner-controlled; hosted CI is isolated, separately evidenced and never runs on the owner's main PC. | 19 |
+| `AD-33` | Owner-approved M1 disposition for specialized hosted PostgreSQL recovery; local-plus-hosted replacement assurance is closure-only, with hosted recovery still required before production release. | 20 |
 
 ---
 
@@ -1213,7 +1214,7 @@ With this document, the thirteen requested architecture questions have a single 
 
 **Architecture approval remains the owner's decision.** On approval, Phase 4 begins at `M0` per `07` §2, with the §14.2 amendments as its first contract-freeze items — and with the statutory gates of §7 and the professional review of `L-01`…`L-10` running in parallel, as designed.
 
-This statement records the status of the original `AD-15`…`AD-27` addendum. On 6 December 2026 the owner separately approved `AD-28`…`AD-32` below. Those decisions amend only the identified requirement wording, delivery boundaries and acceptance evidence; they do not declare M1 formally accepted or close the remaining architecture or release gates.
+This statement records the status of the original `AD-15`…`AD-27` addendum. On 6 December 2026 the owner separately approved `AD-28`…`AD-33` below. Those decisions amend only the identified requirement wording, delivery boundaries and acceptance evidence. Under `AD-33`, formal M1 closure remains conditional on independent review and commitment of the final acceptance documentation; no other architecture or release gate is closed by that condition.
 
 ---
 
@@ -1265,8 +1266,68 @@ Finvia adopts Tally-style security usability as a product objective only. It mak
 
 The source repository is private and controlled by the owner; two-factor authentication is required. Before initial upload, scan the complete Git history. Do not upload credentials, actual accounting data, backups, proprietary binaries or raw research captures. Hosted CI uses isolated environments. The owner's main PC is never a self-hosted runner. Specialized Windows PostgreSQL recovery tests run only in a dedicated isolated environment. No paid service is adopted without explicit owner approval.
 
-Local test results and hosted CI results are separate evidence classes and must be labelled as such. A local pass cannot be reported as hosted verification; missing hosted artifacts remain a release/acceptance gap until collected from the isolated workflow.
+Local test results and hosted CI results are separate evidence classes and must be labelled as such. A local pass cannot be reported as hosted verification. Subject only to the M1-closure disposition in `AD-33` §20, missing hosted artifacts remain an acceptance or release gap until collected from the isolated workflow.
 
 ---
 
-*End of `FINVIA-PHASE3.8-ADDENDUM-v1.0`. Where this document and an earlier one disagree, this one governs and §14.1 names the clause.*
+*End of the original `FINVIA-PHASE3.8-ADDENDUM-v1.0` body. Where this document and an earlier one disagree, this one governs and §14.1 names the clause. The owner-approved amendment below is part of the authoritative addendum.*
+
+## 20. M1 Specialized Hosted PostgreSQL Recovery Disposition (`AD-33`, D6)
+
+### 20.1 Context
+
+The specialized `postgres-m1-recovery.yml` workflow has no hosted runs. The retained local
+six-profile recovery and hosted single-role/separated-role conformance provide complementary
+assurance, but neither proves that the specialized workflow executed. The owner defers that
+execution until a dedicated isolated Windows runner is used. The owner's main PC cannot be
+registered, and any paid runner requires separate approval.
+
+### 20.2 Decision
+
+The owner approves deferring hosted execution of both the `current` and `populated-prior`
+profiles in `postgres-m1-recovery.yml` for formal M1 closure. For this closure decision only,
+the accepted replacement assurance is the combination of:
+
+1. The retained owner-run, isolated six-profile PostgreSQL recovery evidence: profiles 1–6,
+   five direct upgrades, six rollback scenarios and 12/12 valid audit chains.
+2. Successful hosted PostgreSQL single-role and separated-role conformance in `ci.yml` Run
+   `47616401529` at commit `1373a8d16bb7ee6af710352d9f0d161995b28bf8`.
+
+This is a documented substitution for the M1 closure evidence requirement, not a claim that the
+specialized hosted recovery workflow ran or that local evidence is hosted evidence. The
+specialized hosted `current` and `populated-prior` recovery remains mandatory before production
+release.
+
+### 20.3 Amendment to AD-32 acceptance evidence
+
+This decision narrowly amends the final acceptance requirement in `AD-32` §19: the absence of
+hosted `current` and `populated-prior` recovery artifacts is accepted for M1 closure only when
+the replacement assurance in §20.2 is recorded and independently reviewed. The specialized
+hosted recovery remains a pre-production-release gate. All other AD-32 requirements remain
+unchanged, including private owner-controlled hosting, isolated hosted CI, separate evidence
+labelling, the prohibition on using the owner's main PC as a runner, use of a dedicated isolated
+Windows environment for specialized recovery, and separate approval before any paid service.
+
+### 20.4 Preserved requirements and consequences
+
+Historical audit anomalies, the orphaned audit head and the December 3 negative-test fixtures
+remain preserved without deletion, repair, rewriting or integrity exceptions. No further
+investigation is required for M1 closure. Customer-data recovery and reconciliation obligations
+remain under `AD-29` for the applicable later milestone.
+
+The owner approves the documented requirement traceability/naming transition and the M1/M13
+backup implementation boundary. M1 closure does not waive production durability, Vault
+encryption, encrypted backup, signed-manifest, security acceptance, operational RPO/RTO, or other
+M13 and release gates. The three moderate mobile npm vulnerabilities remain subject to assessment
+and documented disposition before release. `DG-05`/`D-07` approval remains mandatory before the
+first company is encrypted; the approved Finvia Vault, optional encrypted backup and
+customer-controlled recovery architecture remain in force.
+
+The owner's approval of formal M1 closure takes effect only after `AD-33` and the final acceptance
+documentation have received independent review and have been committed. The owner separately
+authorizes M2 planning and contract finalization only after formal M1 closure; this does not
+authorize M2 implementation.
+
+---
+
+*End of owner-approved `AD-33` amendment.*
