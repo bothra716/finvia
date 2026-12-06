@@ -1,6 +1,9 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -1829,6 +1832,7 @@ public sealed class BackupRestoreVerificationTests
         }
     }
 
+    [SupportedOSPlatform("windows")]
     [SkippableFact]
     public void Fix_A_through_F_structural_security_and_provenance_guards()
     {
@@ -1935,6 +1939,30 @@ public sealed class BackupRestoreVerificationTests
 
             var ownedFile = Path.Combine(tempDir, "owned.sql");
             File.WriteAllText(ownedFile, "SELECT 1;", Encoding.UTF8);
+            var currentUserSid = WindowsIdentity.GetCurrent().User;
+            Assert.NotNull(currentUserSid);
+            var ownedFileSecurity = new FileSecurity();
+            ownedFileSecurity.SetOwner(currentUserSid);
+            ownedFileSecurity.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            ownedFileSecurity.AddAccessRule(new FileSystemAccessRule(
+                currentUserSid,
+                FileSystemRights.FullControl,
+                AccessControlType.Allow));
+            FileSystemAclExtensions.SetAccessControl(new FileInfo(ownedFile), ownedFileSecurity);
+
+            var persistedSecurity = FileSystemAclExtensions.GetAccessControl(
+                new FileInfo(ownedFile),
+                AccessControlSections.Owner | AccessControlSections.Access);
+            Assert.Equal(currentUserSid, persistedSecurity.GetOwner(typeof(SecurityIdentifier)));
+            Assert.True(persistedSecurity.AreAccessRulesProtected);
+            var accessRule = Assert.Single(persistedSecurity.GetAccessRules(
+                includeExplicit: true,
+                includeInherited: false,
+                targetType: typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>());
+            Assert.Equal(currentUserSid, accessRule.IdentityReference);
+            Assert.Equal(FileSystemRights.FullControl, accessRule.FileSystemRights);
+            Assert.Equal(AccessControlType.Allow, accessRule.AccessControlType);
+
             var stageCheckDir = Path.Combine(tempDir, "stage-check");
             Directory.CreateDirectory(stageCheckDir);
             File.WriteAllText(Path.Combine(stageCheckDir, "a.dump"), "1");
