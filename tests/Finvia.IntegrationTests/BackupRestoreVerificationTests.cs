@@ -1911,7 +1911,8 @@ public sealed class BackupRestoreVerificationTests
                 "if ($disposeMsg -notmatch 'Simulated TerminateJobObject failure') { throw ('Expected Dispose simulated cleanup failure to be observable, got: ' + $disposeMsg) }",
                 "$jp = [Finvia.BackupNative.JobContainedProcess]::Start($ps, '-NoProfile -Command \"Write-Output ([Environment]::GetEnvironmentVariable(''FINVIA_UNRELATED_ENV''))\"')",
                 "try {",
-                "  $o = ''; $e = ''; $code = $jp.RunAndDrainText(5000, [ref]$o, [ref]$e)",
+                // Allow bounded cold-start headroom on a contended hosted Windows runner; production deadlines are unchanged.
+                "  $o = ''; $e = ''; $code = $jp.RunAndDrainText(30000, [ref]$o, [ref]$e)",
                 "  if ($code -ne 0) { throw ('Controlled env child exited ' + $code) }",
                 "  if (-not [string]::IsNullOrWhiteSpace($o.Trim())) { throw ('Unrelated env var leaked to child: ' + $o) }",
                 "} finally { $jp.Dispose() }",

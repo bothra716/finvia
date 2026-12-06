@@ -65,6 +65,77 @@ jobs:
       - name: Migration drift (PostgreSQL)
         run: dotnet ef migrations has-pending-model-changes -p src/Finvia.Persistence.Postgres -s src/Finvia.Persistence.Postgres
 
+      # SQLite backup validation must run the CLI's real integrity and foreign-key pragmas. The archive is
+      # pinned to SQLite's published version and SHA3-256; it is extracted only into this hosted run.
+      - name: Provision and verify SQLite CLI
+        shell: pwsh
+        run: |
+          $version = '3.54.1'
+          $archiveName = 'sqlite-tools-win-x64-3540100.zip'
+          $expectedSha3 = 'e171f3993a992edf076746926dd52b5e2ebfabaee38818e74987e1d8112ab987'
+          $directory = Join-Path $env:RUNNER_TEMP "finvia-sqlite-$version-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $directory) { throw 'SQLite provisioning directory must be new.' }
+          $null = New-Item -ItemType Directory -Path $directory
+          $archive = Join-Path $directory $archiveName
+          Invoke-WebRequest -Uri "https://www.sqlite.org/2026/$archiveName" -OutFile $archive
+
+          $python = Get-Command python.exe -ErrorAction Stop
+          $pythonVersion = (& $python.Source --version 2>&1 | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "Python SHA3 verifier could not start: $pythonVersion" }
+          $actualSha3 = (& $python.Source -c "import hashlib,sys; print(hashlib.sha3_256(open(sys.argv[1], 'rb').read()).hexdigest())" $archive).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Python SHA3-256 verification failed to run.' }
+          if ($actualSha3 -cne $expectedSha3) { throw "SQLite archive SHA3-256 mismatch: expected $expectedSha3, found $actualSha3." }
+          Write-Output "Verified SQLite $version archive with official SHA3-256 ($pythonVersion)."
+
+          $sqliteDirectory = Join-Path $directory 'tools'
+          Expand-Archive -LiteralPath $archive -DestinationPath $sqliteDirectory
+          $sqlitePath = Join-Path $sqliteDirectory 'sqlite3.exe'
+          if (-not (Test-Path -LiteralPath $sqlitePath -PathType Leaf)) { throw 'Verified SQLite archive did not contain sqlite3.exe at its expected path.' }
+          $env:PATH = "$sqliteDirectory;$env:PATH"
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $sqliteDirectory
+          $sqlite = Get-Command sqlite3.exe -ErrorAction Stop
+          if ([System.IO.Path]::GetFullPath($sqlite.Source) -cne [System.IO.Path]::GetFullPath($sqlitePath)) {
+            throw "Unexpected sqlite3.exe discovery path '$($sqlite.Source)'."
+          }
+          $sqliteVersion = (& $sqlite.Source --version 2>&1 | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sqliteVersion -notmatch '^3\.54\.1(?:\s|$)') {
+            throw "Expected SQLite $version, found '$sqliteVersion'."
+          }
+          Write-Output "SQLite CLI discovered at '$($sqlite.Source)': $sqliteVersion"
+
+      - name: Verify PowerShell 5.1 and 7 security modules
+        shell: pwsh
+        run: |
+          . ./scripts/FinviaChildProcess.ps1
+          $sensitiveEnvironment = Get-FinviaSensitiveEnvironment -Target 'Process'
+          try {
+            $null = Clear-FinviaInheritedCredentialEnvironment -Target 'Process'
+            if ($PSVersionTable.PSVersion.Major -lt 7) { throw "Expected PowerShell 7 host, found $($PSVersionTable.PSVersion)." }
+            Import-Module Microsoft.PowerShell.Security -ErrorAction Stop
+            $secure = ConvertTo-SecureString 'synthetic-only' -AsPlainText -Force
+            if ($secure -isnot [System.Security.SecureString]) { throw 'PowerShell 7 did not create a SecureString.' }
+            Write-Output "PowerShell 7 security module verified: $($PSVersionTable.PSVersion)."
+
+            $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $windowsModules = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'
+            if (-not (Test-Path -LiteralPath $windowsPowerShell -PathType Leaf) -or
+                -not (Test-Path -LiteralPath $windowsModules -PathType Container)) {
+              throw 'Windows PowerShell 5.1 or its module directory was not found.'
+            }
+            $probe = '$ErrorActionPreference = ''Stop''; Import-Module Microsoft.PowerShell.Security -ErrorAction Stop; $secret = ConvertTo-SecureString ''synthetic-only'' -AsPlainText -Force; if ($secret -isnot [System.Security.SecureString]) { throw ''SecureString was not created.'' }; Write-Output ''WINDOWS_POWERSHELL_51_SECURITY_MODULE_OK'''
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
+            $arguments = ConvertTo-FinviaArgumentString -Arguments @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)
+            $childEnvironment = New-FinviaSanitizedChildEnvironment -Additions @{ PSModulePath = $windowsModules }
+            $result = Invoke-FinviaSanitizedChildProcess -FilePath $windowsPowerShell -Arguments $arguments -ChildEnvironment $childEnvironment
+            if ($result.ExitCode -ne 0 -or $result.StandardOutput -notmatch 'WINDOWS_POWERSHELL_51_SECURITY_MODULE_OK') {
+              throw "Windows PowerShell 5.1 security-module check failed: $($result.StandardError) $($result.StandardOutput)"
+            }
+            Write-Output 'Windows PowerShell 5.1 security module verified with its native module path.'
+          }
+          finally {
+            Restore-FinviaSensitiveEnvironment -Snapshot $sensitiveEnvironment -Target 'Process'
+          }
+
       - name: Verify M1 evidence and coverage gate checks
         shell: powershell
         run: |
@@ -82,21 +153,26 @@ jobs:
         shell: pwsh
         run: |
           $results = Join-Path $env:RUNNER_TEMP "finvia-dotnet-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          if (Test-Path -LiteralPath $results) { throw 'Test results directory must be new.' }
-          $testArguments = @('test', 'Finvia.slnx', '--no-build', '--no-restore', '--configuration', 'Release',
-            '--logger', 'trx;LogFileName=tests.trx', '--results-directory', $results,
-            '--settings', 'tests/m1-coverage.runsettings', '--collect', 'XPlat Code Coverage')
-          & dotnet @testArguments
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./scripts/Test-FinviaM1Coverage.ps1 -ResultsDirectory $results
+          ./scripts/Invoke-FinviaOfflineTests.ps1 -ResultsDirectory $results
 
       # The licence gate reads the committed lock files, so it needs no network and no scanner binary
-      # (AD-20, 08 §6.3). It also runs inside the test step; naming it here makes a licence failure
-      # legible in the job log rather than buried in test output.
+      # (AD-20, 08 §6.3). Run it independently even if the full test step fails, so a licence failure
+      # remains visible in the job log.
       - name: Dependency licence allowlist
-        run: >
-          dotnet test tests/Finvia.ArchitectureTests --no-build --configuration Release
-          --filter "FullyQualifiedName~LicenseAllowlistTests"
+        if: always()
+        shell: pwsh
+        run: |
+          . ./scripts/FinviaChildProcess.ps1
+          $sensitiveEnvironment = Get-FinviaSensitiveEnvironment -Target 'Process'
+          try {
+            $null = Clear-FinviaInheritedCredentialEnvironment -Target 'Process'
+            & dotnet test tests/Finvia.ArchitectureTests --no-build --no-restore --configuration Release `
+              --filter "FullyQualifiedName~LicenseAllowlistTests"
+            if ($LASTEXITCODE -ne 0) { throw "NuGet licence allowlist failed with exit code $LASTEXITCODE." }
+          }
+          finally {
+            Restore-FinviaSensitiveEnvironment -Snapshot $sensitiveEnvironment -Target 'Process'
+          }
 
       - name: Upload test results
         if: always()
@@ -104,7 +180,7 @@ jobs:
         with:
           name: dotnet-test-results
           path: ${{ runner.temp }}/finvia-dotnet-${{ github.run_id }}-${{ github.run_attempt }}
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   # The second provider is a product promise (A-3, AD-15). It cannot run in the Windows job, so it runs
   # here against a real PostgreSQL: the suite self-skips without FINVIA_POSTGRES, and this job is what

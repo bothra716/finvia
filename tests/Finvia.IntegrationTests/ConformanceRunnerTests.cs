@@ -470,6 +470,43 @@ public sealed class ConformanceRunnerTests
         Assert.Contains("FINVIA_PSQL_PATH      = $PsqlPath", script, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    public void ExtractFunction_handles_lf_and_crlf_before_the_runner_main_block(string newline)
+    {
+        var script = string.Join(newline,
+            "function Invoke-AdminEvidencePhase {",
+            "    $phase = 'authorized'",
+            "}",
+            "try {",
+            "    Invoke-AdminEvidencePhase",
+            "}");
+
+        var extracted = ExtractFunction(script, "Invoke-AdminEvidencePhase");
+
+        Assert.Contains("$phase = 'authorized'", extracted, StringComparison.Ordinal);
+        Assert.DoesNotContain($"{newline}try {{", extracted, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Windows_PowerShell_loads_its_security_module_with_a_PowerShell_7_only_parent_module_path()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "Windows PowerShell module loading requires Windows.");
+
+        var inheritedModulePath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            "PowerShell",
+            "7",
+            "Modules");
+        var (exitCode, output) = RunPowerShell(
+            "$ErrorActionPreference = 'Stop'; Import-Module Microsoft.PowerShell.Security -ErrorAction Stop; $secret = ConvertTo-SecureString 'synthetic-only' -AsPlainText -Force; if ($secret -isnot [System.Security.SecureString]) { throw 'SecureString was not created.' }; Write-Output 'WINDOWS_POWERSHELL_SECURITY_MODULE_OK'",
+            inheritedModulePath);
+
+        Assert.True(exitCode == 0, $"Expected Windows PowerShell to load its security module, got {exitCode}: {output}");
+        Assert.Contains("WINDOWS_POWERSHELL_SECURITY_MODULE_OK", output, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void The_runner_clears_inherited_credentials_and_disposable_configuration_before_any_test_host_starts()
     {
@@ -672,19 +709,20 @@ public sealed class ConformanceRunnerTests
 
     private static string ExtractFunction(string script, string name)
     {
-        var start = script.IndexOf($"function {name} {{", StringComparison.Ordinal);
+        var normalizedScript = script.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+        var start = normalizedScript.IndexOf($"function {name} {{", StringComparison.Ordinal);
         Assert.True(start >= 0, $"Expected the runner to define {name}.");
 
-        var nextFunction = script.IndexOf("\nfunction ", start + 1, StringComparison.Ordinal);
+        var nextFunction = normalizedScript.IndexOf("\nfunction ", start + 1, StringComparison.Ordinal);
         // The runner's main block starts at column 0; a function-internal 'try {' is indented and must not
         // truncate the extracted text.
-        var mainBlock = script.IndexOf("\ntry {\n", start + 1, StringComparison.Ordinal);
+        var mainBlock = normalizedScript.IndexOf("\ntry {\n", start + 1, StringComparison.Ordinal);
         var end = nextFunction < 0
             ? mainBlock
             : (mainBlock < 0 ? nextFunction : Math.Min(nextFunction, mainBlock));
 
         Assert.True(end > start, $"Expected {name} to end before the runner's main block.");
-        return script[start..end];
+        return normalizedScript[start..end];
     }
 
     private static int CountOccurrences(string haystack, string needle)
@@ -772,7 +810,7 @@ public sealed class ConformanceRunnerTests
         return RunPowerShell(command);
     }
 
-    private static (int ExitCode, string Output) RunPowerShell(string command)
+    private static (int ExitCode, string Output) RunPowerShell(string command, string? inheritedModulePath = null)
     {
         var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(command));
 
@@ -785,6 +823,20 @@ public sealed class ConformanceRunnerTests
             UseShellExecute = false,
             CreateNoWindow = true,
         };
+
+        if (inheritedModulePath is not null)
+        {
+            startInfo.Environment["PSModulePath"] = inheritedModulePath;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            startInfo.Environment["PSModulePath"] = Path.Combine(
+                Environment.SystemDirectory,
+                "WindowsPowerShell",
+                "v1.0",
+                "Modules");
+        }
 
         using var process = Process.Start(startInfo);
         Assert.NotNull(process);
